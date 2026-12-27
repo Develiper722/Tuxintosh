@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <errno.h>
 #include <string.h>
+#include <math.h>
 
 static int blur;
 static uint32_t portalID;
@@ -162,6 +163,34 @@ static void input(unsigned key, const char *fmt, ...) {
     ssize_t sent=write(fd,line,n);close(fd);
     if(sent!=n || rename(tmp,dst)){ if(packet<8)perror("event queue");unlink(tmp); }
 }
+// The Wayland bridge uses 120 units per detent, or ten surface points.
+// Retain sub-unit remainders per view so slow scrolling does not drift or
+// disappear. AppKit already applies the user's chosen scroll direction.
+static int scrollUnits(double delta, double *carry) {
+    if(!delta)return 0;
+    double v=fmin(2400.,fmax(-2400.,delta+*carry));
+    int n=(int)lround(v);
+    *carry=v-n;
+    return n;
+}
+static void forwardScroll(unsigned key, NSEvent *e, NSPoint p, NSSize extent, double carry[2]) {
+    if(!isfinite(p.x) || !isfinite(p.y) || !(extent.width>=1 && extent.width<=16384) ||
+       !(extent.height>=1 && extent.height<=16384))return;
+    double x=e.scrollingDeltaX,y=e.scrollingDeltaY;
+    if(!x && !y && !e.hasPreciseScrollingDeltas){x=e.deltaX;y=e.deltaY;}
+    if(!isfinite(x) || !isfinite(y) || (!x && !y))return;
+    double factor=e.hasPreciseScrollingDeltas ? 12. : 120.;
+    int dx=scrollUnits(x*factor,carry),dy=scrollUnits(y*factor,carry+1);
+    if(!dx && !dy)return;
+    // A flipped AppKit origin can round the first row to height. That
+    // otherwise puts this event outside the compositor's hit rectangle.
+    int px=(int)fmax(0.,fmin(p.x,extent.width-1));
+    int py=(int)fmax(0.,fmin(p.y,extent.height-1));
+    if(!e.hasPreciseScrollingDeltas && dx%120==0 && dy%120==0)
+        input(key,"scroll %d %d %d %d",dx/120,dy/120,px,py);
+    else
+        input(key,"scroll120 %d %d %d %d",dx,dy,px,py);
+}
 #include "selection.inc"
 static NSData *load(NSString *path, NSUInteger limit) {
     int fd=open(path.fileSystemRepresentation,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
@@ -207,6 +236,7 @@ static NSSize logicalSize(NSDictionary *d){
     NSInteger minimized,dragged,resized,resizeEdges,raised;
     NSRect initialFrame;
     NSPoint initialPointer;
+    double scrollCarry[2];
 }
 @property(nonatomic) unsigned key, session;
 @property(nonatomic) long long sequence;
@@ -300,9 +330,7 @@ static NSSize logicalSize(NSDictionary *d){
 - (void)rightMouseDragged:(NSEvent *)e {[self mouseMoved:e];}
 - (void)otherMouseDragged:(NSEvent *)e {[self mouseMoved:e];}
 - (void)scrollWheel:(NSEvent *)e {
-    NSPoint p=[self point:e];
-    double x=e.scrollingDeltaX,y=e.scrollingDeltaY;
-    input(_key,"scroll %d %d %d %d",(x>0)-(x<0),(y>0)-(y<0),(int)p.x,(int)p.y);
+    forwardScroll(_key,e,[self point:e],extent,scrollCarry);
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {(void)n;input(_key,"focus 1");}
 - (void)windowDidResignKey:(NSNotification *)n {

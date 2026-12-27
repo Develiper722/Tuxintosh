@@ -453,11 +453,40 @@ void PanelView::mouseMoveEvent(QMouseEvent* e) { pointer(e); }
 
 void PanelView::mouseReleaseEvent(QMouseEvent* e) { pointer(e); }
 
-void PanelView::wheelEvent(QWheelEvent* e) {
+void PanelView::wheel(float x, float y) {
+  if (!on_ || image_.isNull() || (!x && !y)) return;
   spotlightCandidate_ = 0;
   endSpotlight(true);
-  // One wheel notch (120 units) is 10 scroll units. Positive scrolls down, as the link says.
-  link_->sendWheel(static_cast<float>(-e->angleDelta().y()) / 12.0f);
+  // A mechanical notch is one HID unit. The old Digital Crown conversion
+  // multiplied it by ten before the Mac applied its own acceleration.
+  link_->sendWheel(-y, -x);
+}
+
+void PanelView::wheelEvent(QWheelEvent* e) {
+  e->accept();
+  if (capture_.active() || !pictureRect().contains(e->position())) return;
+  const QPoint a = e->angleDelta(), p = e->pixelDelta();
+  if (!a.isNull()) wheel(a.x() / 120.f, a.y() / 120.f);
+  else wheel(p.x() / 40.f, p.y() / 40.f);
+}
+
+// HostCapture requests a core X11 grab. Qt's XI2 backend drops core wheel
+// buttons during it, even though the server sent them to our XID. Consume
+// only the grabbed window's 4-7 pair, once per press. The X server has
+// already mapped the physical buttons, including high-resolution wheels.
+bool PanelView::nativeEventFilter(const QByteArray& type, void* message, qintptr*) {
+  if (!capture_.active() || type != "xcb_generic_event_t" || !message) return false;
+  const auto* event = static_cast<const xcb_generic_event_t*>(message);
+  const auto kind = event->response_type & 0x7f;
+  if (kind != XCB_BUTTON_PRESS && kind != XCB_BUTTON_RELEASE) return false;
+  const auto* button = static_cast<const xcb_button_press_event_t*>(message);
+  if (button->event != window()->effectiveWinId() || button->detail < 4 || button->detail > 7)
+    return false;
+  if (kind == XCB_BUTTON_PRESS && isActiveWindow() && hasFocus()) {
+    const auto n = button->detail;
+    wheel((n == 6) - (n == 7), (n == 4) - (n == 5));
+  }
+  return true;
 }
 
 void PanelView::captureNotice(const QString& text) {
@@ -531,9 +560,19 @@ void PanelView::key(QKeyEvent* e, bool down) {
       releaseInput();
       f6Down_ = true;
       if (capture_.begin(this)) {
+        QCoreApplication::instance()->installNativeEventFilter(this);
         setHostCursorHidden(true);
         if (link_->supportsRelative() && !qEnvironmentVariableIntValue("TUX_ABSOLUTE_MOUSE")) {
           relative_.startGuest([this](double dx, double dy) {
+            if (link_->useHostMotion()) {
+              // Map a desktop pixel to the same distance in the guest
+              // image as ordinary absolute input, including letterboxing.
+              const QRectF r = pictureRect();
+              if (r.isEmpty()) return;
+              const double scale = image_.width() / (r.width() * devicePixelRatioF());
+              dx *= scale;
+              dy *= scale;
+            }
             link_->sendRelative(float(dx), float(dy), pointerButtons_);
           }, [this](uint32_t code, bool down) {
             const quint32 bit = code == 1 ? kPointerLeft : code == 2 ? kPointerMiddle : kPointerRight;
@@ -543,7 +582,7 @@ void PanelView::key(QKeyEvent* e, bool down) {
             endSpotlight(true);
             pointerButtons_ = buttons;
             link_->sendRelative(0, 0, buttons);
-          });
+          }, link_->useHostMotion());
         }
         captureNotice(tr("macOS has control  ·  F6 to release"));
       } else captureNotice(tr("Input capture unavailable  ·  Linux controls active"));
@@ -581,6 +620,7 @@ void PanelView::key(QKeyEvent* e, bool down) {
 void PanelView::releaseInput() {
   endSpotlight(false);
   const bool captured = capture_.active();
+  if (captured && QCoreApplication::instance()) QCoreApplication::instance()->removeNativeEventFilter(this);
   const bool relative = relative_.guestActive();
   relative_.cancel();
   capture_.end();

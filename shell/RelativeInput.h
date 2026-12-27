@@ -13,7 +13,7 @@ class RelativeInput : public QObject {
   ~RelativeInput();
   // F6 feeds the guest unless a live Linux surface owns relative motion.
   bool startGuest(std::function<void(double, double)> callback,
-                  std::function<void(uint32_t, bool)> button);
+                  std::function<void(uint32_t, bool)> button, bool hostMotion = false);
   bool guestActive() const { return x_ && bool(guest_); }
   bool locked() const { return x_ && allowed_() && !peer_.isEmpty() && age_.elapsed()<750; }
   void cancel();
@@ -31,6 +31,7 @@ class RelativeInput : public QObject {
   Axes& device(uint16_t source);
   std::function<void(double, double)> guest_;
   std::function<void(uint32_t, bool)> button_;
+  bool hostMotion_ = false;
   QByteArray buttonMap_;
   void send(const QByteArray& message);
   std::function<bool()> allowed_;

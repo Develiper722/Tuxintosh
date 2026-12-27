@@ -187,14 +187,16 @@ void* touch_main(void* arg) {
       memcpy(&in.y, &w[1], 4);
       in.a = w[2];
       if (magic == kPanelRelative) {
-        if (w[3] || (in.a & ~7u) || !(in.x >= -65535 && in.x <= 65535 &&
+        if (w[3] > 1 || (in.a & ~7u) || !(in.x >= -65535 && in.x <= 65535 &&
                                       in.y >= -65535 && in.y <= 65535)) continue;
-        in.b = 1;
+        in.b = 1 + w[3];
       }
       in.time_ns = at;
     } else if (magic == kWheelMagic) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
+      memcpy(&in.x, &w[1], 4);
+      in.time_ns = at;
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
@@ -347,6 +349,7 @@ void* serve_client(void* arg) {
       client.relative_query = false;
       hdr[0] = kPanelRelative;
       hdr[1] = 1;
+      hdr[2] = 1;  // accept host-accelerated relative pointer deltas
     } else if (sensor) {
       sent_sensor_us[sensor] = g_sensor_us[sensor];
       hdr[0] = kSensorRateMagic;

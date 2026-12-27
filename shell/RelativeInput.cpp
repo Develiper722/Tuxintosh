@@ -52,6 +52,7 @@ void RelativeInput::dropPeer() {
 void RelativeInput::cancel() {
   guest_ = {};
   button_ = {};
+  hostMotion_ = false;
   buttonMap_.clear();
   axes_.clear();
   timer_.stop();
@@ -61,7 +62,7 @@ void RelativeInput::cancel() {
   peer_.clear(); surface_.clear();
 }
 bool RelativeInput::startGuest(std::function<void(double, double)> callback,
-                               std::function<void(uint32_t, bool)> button) {
+                               std::function<void(uint32_t, bool)> button, bool hostMotion) {
   if (!allowed_() || !callback || !button) return false;
   if (!x_ && !begin()) { cancel(); return false; }
   auto* map = xcb_get_pointer_mapping_reply(x_, xcb_get_pointer_mapping(x_), nullptr);
@@ -72,6 +73,7 @@ bool RelativeInput::startGuest(std::function<void(double, double)> callback,
   }
   guest_ = std::move(callback);
   button_ = std::move(button);
+  hostMotion_ = hostMotion;
   return true;
 }
 bool RelativeInput::begin() {
@@ -177,13 +179,19 @@ void RelativeInput::motion() {
       }
       if (m->extension==opcode_ && m->event_type==XCB_INPUT_RAW_MOTION && m->valuators_len) {
         auto mask=xcb_input_raw_button_press_valuator_mask(m)[0];
-        const auto* v=xcb_input_raw_button_press_axisvalues_raw(m);
+        if (!(mask & 3)) {free(e);continue;}
+        // XI2 carries both vectors in one event. On Xwayland the first
+        // includes the compositor's live, per-device speed and acceleration.
+        // A locked Linux surface still gets the unmodified device counts.
+        const bool portal = locked();
+        const auto* v = hostMotion_ && !portal ? xcb_input_raw_button_press_axisvalues(m)
+                                              : xcb_input_raw_button_press_axisvalues_raw(m);
         auto read=[&](){double r=v->integral+std::ldexp(double(v->frac),-32);++v;return r;};
         auto& a = device(m->sourceid);
         const double dx = (mask & 1) ? a.delta(0, read()) : 0;
         const double dy = (mask & 2) ? a.delta(1, read()) : 0;
         if ((dx || dy) && std::abs(dx) <= 65535 && std::abs(dy) <= 65535) {
-          if (locked()) send("REL "+surface_+' '+QByteArray::number(dx,'g',12)+' '+QByteArray::number(dy,'g',12));
+          if (portal) send("REL "+surface_+' '+QByteArray::number(dx,'g',12)+' '+QByteArray::number(dy,'g',12));
           else if (guest_ && peer_.isEmpty()) guest_(dx, dy);
         }
       }

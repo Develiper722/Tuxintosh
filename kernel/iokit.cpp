@@ -1689,43 +1689,6 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
   moves = 0;
 }
 
-// IOSharedDataQueue::enqueue. Lock held. Nothing before the client has given its port: the
-// reader is only told when the queue goes from empty to not, so an event queued before then
-// would leave every later one unread.
-void hid_enqueue(HidService& d, const void* data, uint32_t size) {
-  if (!d.queue || !d.notify_port) return;
-  uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
-  uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
-  uint8_t* entries = reinterpret_cast<uint8_t*>(d.queue + 3);
-  uint32_t entry = size + 4, new_tail;
-  if (tail >= head) {
-    if (tail + entry <= kHidQueueSize) {
-      memcpy(entries + tail, &size, 4);
-      memcpy(entries + tail + 4, data, size);
-      new_tail = tail + entry;
-    } else if (head > entry) {  // wraps: the size at the old tail tells the reader so
-      memcpy(entries, &size, 4);
-      if (kHidQueueSize - tail >= 4) memcpy(entries + tail, &size, 4);
-      memcpy(entries + 4, data, size);
-      new_tail = entry;
-    } else {
-      return;  // full: the event is lost
-    }
-  } else if (head - tail > entry) {
-    memcpy(entries + tail, &size, 4);
-    memcpy(entries + tail + 4, data, size);
-    new_tail = tail + entry;
-  } else {
-    return;
-  }
-  __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
-  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
-    // Data available: an empty message to the notification port.
-    uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
-    ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
-  }
-}
-
 struct HidEventHeader {
   uint64_t timestamp, sender;
   uint32_t options, attribute_length, event_count;
@@ -1760,6 +1723,109 @@ struct HidPointerEventData {  // IOHIDPointerEventData, 48 bytes
 static_assert(sizeof(HidPointerEventData) == 48);
 
 constexpr uint32_t kHidOptAbsolute = 1;
+
+#include "hid_queue.h"
+
+bool hid_wake(HidService& d) {
+  uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
+  return ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg) == 0;
+}
+
+// A pointer service can receive thousands of reports per second. Keep native
+// packets on the fast path. Once the guest falls behind, combine only adjacent
+// motion in a bounded private queue while retaining wheel and button ordering.
+struct PointerDelivery {
+  static constexpr uint32_t highWater = 8192;
+  HidPending pending;
+  std::condition_variable changed;
+  bool armed = false;
+  int node = -1;
+  pid_t worker = 0;
+  // All operations and changes to g_hid are serialized by g_hid_lock.
+  bool post(HidService& d, const void* data, uint32_t size) {
+    const HidRing ring{d.queue};
+    if (ring.used() >= highWater) return false;
+    auto result = ring.push(data, size);
+    if (result == HidRing::Result::wake) hid_wake(d);
+    return result != HidRing::Result::full;
+  }
+  void drain(HidService& d) {
+    while (!pending.events.empty()) {
+      const auto& e = pending.events.front();
+      if (!post(d, e.data, e.size)) break;
+      pending.events.pop_front();
+    }
+  }
+  static void* monitor(void* arg) {
+    auto& self = *static_cast<PointerDelivery*>(arg);
+    std::unique_lock<std::mutex> lock(g_hid_lock);
+    for (;;) {
+      self.changed.wait(lock, [&] { return self.armed; });
+      // Check once after activity, never poll an idle desktop. Retry quickly
+      // while flushing a backlog and back off if the reader is suspended.
+      unsigned delay = self.pending.events.empty() ? 25 : 2;
+      unsigned stalled = 0;
+      uint32_t last = UINT32_MAX;
+      while (self.armed) {
+        self.changed.wait_for(lock, std::chrono::milliseconds(delay));
+        HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+        if (!d || d->node != self.node || !d->notify_port || !d->queue) {
+          self.pending.events.clear();
+          self.armed = false;
+          break;
+        }
+        const HidRing ring{d->queue};
+        uint32_t h = ring.head();
+        if (h == ring.tail() && self.pending.events.empty()) {
+          self.armed = false;
+          break;
+        }
+        if (h != last) { last = h; stalled = 0; }
+        else ++stalled;
+        // Retry a missed or failed wake, even when the ring is completely
+        // full or the last event was an up. A queued wake is already enough.
+        if (stalled && h != ring.tail() && !ipc::peek(d->notify_port, nullptr)) hid_wake(*d);
+        self.drain(*d);
+        delay = stalled >= 5 ? 250 : (stalled >= 2 || self.pending.events.empty()) ? 25 : 2;
+      }
+    }
+  }
+  void enqueue(HidService& d, const void* data, uint32_t size) {
+    if (worker != getpid()) {
+      pthread_t thread;
+      if (create_host_thread(&thread, nullptr, monitor, this) != 0) {
+        // Retain basic input and wake a stalled reader under thread pressure.
+        if (HidRing{d.queue}.push(data, size) != HidRing::Result::posted &&
+            !ipc::peek(d.notify_port, nullptr)) hid_wake(d);
+        return;
+      }
+      pthread_detach(thread);
+      worker = getpid();
+    }
+    if (node != d.node) { pending.events.clear(); node = d.node; }
+    const bool buffered = !pending.events.empty();
+    if (buffered) drain(d);
+    if (!pending.events.empty() || !post(d, data, size)) pending.append(data, size);
+    if (!armed || (!buffered && !pending.events.empty())) {
+      armed = true;
+      changed.notify_one();
+    }
+  }
+};
+
+// The HID client owns its queue and notification port for the life of this
+// process. Do not start workers in clients which never receive pointer input.
+void hid_enqueue(HidService& d, const void* data, uint32_t size) {
+  if (!d.queue || !d.notify_port) return;
+  if (d.usage_page == kUsagePageGenericDesktop && d.usage == kUsagePointer) {
+    static PointerDelivery* const pointer = new PointerDelivery();
+    pointer->enqueue(d, data, size);
+    return;
+  }
+  auto result = HidRing{d.queue}.push(data, size);
+  if (result == HidRing::Result::wake ||
+      (result == HidRing::Result::full && !ipc::peek(d.notify_port, nullptr))) hid_wake(d);
+}
 
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
@@ -1867,18 +1933,20 @@ struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
 };
 static_assert(sizeof(HidScrollEventData) == 28);
 
-void wheel_from_host(HidService& d, float turn) {
-  if (!(turn > -4096.f && turn < 4096.f)) return;
+void wheel_from_host(HidService& d, float turn, float horizontal = 0, uint64_t time_ns = 0) {
+  if (!(turn > -4096.f && turn < 4096.f && horizontal > -4096.f && horizontal < 4096.f)) return;
   struct {
     HidEventHeader h;
     HidScrollEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(d.input_time, 0);
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 6;  // scroll
+  q.e.x = static_cast<int32_t>(horizontal * 65536.f);
   q.e.y = static_cast<int32_t>(turn * 65536.f);
+  if (!q.e.x && !q.e.y) return;
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -2089,14 +2157,15 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
 // Apfelkern: absolute positions for normal input, relative counts when the host has
 // captured the mouse. Both paths share button history and real HID button children.
 void mouse_from_host(HidService& d, float x, float y, uint32_t button_mask, uint64_t time_ns,
-                     bool relative) {
+                     bool relative, bool host_scaled = false) {
   struct {
     HidEventHeader h;
     HidPointerEventData e;
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
-  q.h.options = relative ? 0 : kHidOptAbsolute;
+  // The x86 Tahoe SDK defines kIOHIDPointerEventOptionsNoAcceleration as bit 8.
+  q.h.options = relative ? (host_scaled ? 1u << 8 : 0) : kHidOptAbsolute;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 17;  // kIOHIDEventTypePointer
@@ -2159,7 +2228,7 @@ void input_from_host(const hostlink::Input& in) {
   }
   if (in.kind == hostlink::Input::kPointer) {
     if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
-      mouse_from_host(*p, in.x, in.y, in.a, in.time_ns, in.b != 0);
+      mouse_from_host(*p, in.x, in.y, in.a, in.time_ns, in.b != 0, in.b == 2);
       mouse_owner = in.a ? in.source : -1;
     }
     return;
@@ -2288,7 +2357,7 @@ void input_from_host(const hostlink::Input& in) {
     HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
     if (!d) d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
 #endif
-    if (d) wheel_from_host(*d, in.y);
+    if (d) wheel_from_host(*d, in.y, in.x, in.time_ns);
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;

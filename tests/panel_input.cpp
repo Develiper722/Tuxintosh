@@ -7,6 +7,7 @@
 #include <QCursor>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QWheelEvent>
 #include <QtTest/QTest>
 
 // Capture the outbound HID events without opening any connection.
@@ -15,11 +16,14 @@ struct Key {
   bool down;
 };
 static QList<Key> forwarded;
+static QList<QPointF> wheelTurns;
 PanelLink::PanelLink(QObject* parent) : QObject(parent) {}
 void PanelLink::sendKey(quint32 page, quint32 usage, bool down) { forwarded.append({page, usage, down}); }
 void PanelLink::sendPointer(float, float, quint32) {}
 void PanelLink::sendRelative(float, float, quint32) { QFAIL("Offscreen test has no relative input connection"); }
-void PanelLink::sendWheel(float) {}
+void PanelLink::sendWheel(float vertical, float horizontal) {
+  wheelTurns.append(QPointF(horizontal, vertical));
+}
 
 namespace {
 QImage picture() {
@@ -36,6 +40,7 @@ struct Fixture {
 
   Fixture() {
     forwarded.clear();
+    wheelTurns.clear();
     host.resize(480, 360);
     host.move(20, 20);
     view.setGeometry(host.rect());
@@ -64,6 +69,25 @@ struct Fixture {
 class PanelInputTest : public QObject {
   Q_OBJECT
  private slots:
+  void wheelWithoutPointerMotion() {
+    Fixture f;
+    f.view.setFrame(picture());
+    auto scroll = [&](QPoint local, QPoint pixels, QPoint angles) {
+      QWheelEvent event(local, f.view.mapToGlobal(local), pixels, angles, Qt::NoButton,
+                        Qt::NoModifier, Qt::NoScrollPhase, false);
+      QApplication::sendEvent(&f.view, &event);
+    };
+    const QPoint center(240, 180);
+    scroll(center, {}, {0, 120});
+    scroll(center, {40, 40}, {-240, 30});  // Prefer angle data when both are available.
+    scroll(center, {20, -40}, {});
+    scroll(center, {}, {});
+    scroll({240, 15}, {}, {120, 0});  // Outside the picture.
+    f.view.setPower(false);
+    scroll(center, {}, {0, 120});
+    QCOMPARE(wheelTurns, QList<QPointF>({{0, -1}, {2, -.25}, {-.5, 1}}));
+  }
+
   void activationAndCursor() {
     Fixture f;
     QVERIFY(f.view.isActiveWindow());

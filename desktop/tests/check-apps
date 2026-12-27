@@ -3,6 +3,7 @@
 """Use synthetic XDG trees and temporary guests only. No applications are started."""
 import hashlib, json, os, plistlib, runpy, shutil, stat, subprocess, tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 here=Path(__file__).resolve().parent
 src=here.parent
@@ -24,6 +25,33 @@ with tempfile.TemporaryDirectory(dir=here) as tmp:
                       XDG_DATA_HOME=str(local),XDG_DATA_DIRS="relative:"+str(usr)+":"+str(usr),
                       XDG_CURRENT_DESKTOP="COSMIC:GNOME")
     api=manager(src/"linux-apps",icons)
+    # Keep the host's OpenXR configuration out of this test.
+    guard=api["steam_openvr_environment"]
+    cfg=home/".config"
+    registry=cfg/"openvr/openvrpaths.vrpath"
+    registry.parent.mkdir(parents=True)
+    vr_env=dict(HOME=str(home),XDG_RUNTIME_DIR=str(d),XDG_CONFIG_DIRS=str(usr/"etc"))
+    real_file=Path.is_file
+    with patch.object(Path, "is_file", lambda path: path.is_relative_to(d) and real_file(path)):
+        for data in ("bad json", '{"runtime":["/opt/SteamVR"]}', '{"runtime":[42]}'):
+            registry.write_text(data)
+            assert not guard("steam",vr_env) and "VR_PATHREG_OVERRIDE" not in vr_env
+        raw='{"runtime":["/opt/xrizer"]}'
+        registry.write_text(raw)
+        assert not guard("other",vr_env)
+        for key in ("VR_OVERRIDE","VR_PATHREG_OVERRIDE","XR_RUNTIME_JSON","XR_RUNTIME_PATH",
+                    "PROTON_VR_RUNTIME","TUX_STEAM_VR"):
+            override=dict(vr_env,**{key:"1"})
+            assert not guard("steam",override) and override==dict(vr_env,**{key:"1"})
+        active=cfg/"openxr/1/active_runtime.x86_64.json"
+        active.parent.mkdir(parents=True)
+        active.write_text("{}")
+        assert not guard("steam",vr_env)
+        active.unlink()
+        selected=vr_env.copy()
+        assert guard("steam",selected) and set(selected)-set(vr_env)=={"VR_PATHREG_OVERRIDE"}
+        assert Path(selected["VR_PATHREG_OVERRIDE"]).parent==d and registry.read_text()==raw
+    print("PASS Steam VR selection, explicit overrides and unchanged registry",flush=True)
     assert api["desktop_dirs"]()==[apps,sysapps]
     def put(app_id,name,extra="",directory=sysapps):
         p=directory/(app_id+".desktop")

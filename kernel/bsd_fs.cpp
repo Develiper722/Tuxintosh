@@ -2137,10 +2137,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_utimes: case B_futimes: {
       struct timeval tv[2], *tp = nullptr;
       if (a[1]) {
-        int64_t v[4];
-        memcpy(v, gp<uint8_t>(a[1]), 32);
-        tv[0] = {v[0], static_cast<suseconds_t>(v[1])};
-        tv[1] = {v[2], static_cast<suseconds_t>(v[3])};
+        // Darwin LP64 timeval ends with 4 bytes of unspecified padding.
+        // Linux reads all 8 bytes of tv_usec, so copy only the actual field.
+        struct DarwinTimeval { int64_t sec; int32_t usec; int32_t pad; };
+        static_assert(sizeof(DarwinTimeval) == 16);
+        DarwinTimeval v[2];
+        if (!copy_in(v, a[1], sizeof v)) { *out = Sys::fail(d::EFAULT_); return true; }
+        for (int i = 0; i < 2; ++i) {
+          if (v[i].usec < 0 || v[i].usec >= 1000000) { *out = Sys::fail(d::EINVAL_); return true; }
+          tv[i] = {v[i].sec, v[i].usec};
+        }
         tp = tv;
       }
       if (n == B_futimes) {

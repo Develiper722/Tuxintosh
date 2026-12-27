@@ -13,14 +13,16 @@
 //     and width * height * 4 tightly packed BGRX bytes, top row first. Ignore X. The first
 //     update and each new screen size cover the whole screen. 'IDFB' may still be in flight.
 //   'IDSR' sensor interval 0
-//   'IDRM' 1 0 0 (relative mouse version 1, only in reply to a query)
+//   'IDRM' 1 features 0 (relative mouse version 1, feature bit 0 accepts host-tracked pixels)
 // Client to server, 20 bytes each:
 //   'IDTC' finger phase(0 down, 1 move, 2 up, 3 cancel) f32 x, f32 y (0..1, origin top left)
 //   'IDKY' HID usage page, usage, down, 0
-//   'IDCR' f32 distance, then zeros
+//   'IDCR' f32 vertical turn, f32 horizontal turn (zero for older clients), then zeros
 //   'IDPR' f32 x, f32 y (0..1, origin top left), buttons down (1 left, 2 right, 4 middle), 0
 //   'IDBX' 0 'IDRM' 0 0 (query mouse support on an IDBX server, old servers ignore it)
-//   'IDRM' f32 dx, f32 dy (signed counts, positive right and down), buttons down, 0
+//   'IDRM' f32 dx, f32 dy (positive right and down), buttons down, flags
+//     Flags 0 gives raw counts. Bit 0 marks host-tracked guest pixels and suppresses
+//     a second acceleration curve. Set it only if the server advertised support.
 //     Send only after the server replies. Buttons match 'IDPR'. A zero delta is valid.
 //   'IDBX' 1 0 0 0 (only after the server advertises 'IDBX', for this connection only)
 //

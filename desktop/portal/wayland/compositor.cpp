@@ -16,12 +16,14 @@
 #include <QtWaylandCompositor/QWaylandView>
 #include <QtWaylandCompositor/QWaylandBufferRef>
 #include <QtWaylandCompositor/QWaylandSeat>
+#include <QtWaylandCompositor/QWaylandPointer>
 #include <QtWaylandCompositor/QWaylandKeyboard>
 #include <QtWaylandCompositor/QWaylandXdgShell>
 #include <QtWaylandCompositor/QWaylandXdgDecorationManagerV1>
 #include <QtWaylandCompositor/QWaylandClient>
 #include <QtWaylandCompositor/QWaylandKeymap>
 #include <wayland-server.h>
+#include <QtWaylandCompositor/private/qwayland-server-wayland.h>
 #include <xkbcommon/xkbcommon.h>
 #include <algorithm>
 #include <array>
@@ -462,6 +464,40 @@ struct Portal : QObject {
         if(!w.published)fprintf(stderr,"wayland toplevel %d mapped %dx%d\n",w.id,w.size.width(),w.size.height());
         w.published=true;w.metadata=false;
     }
+    void sendScroll(Window& w,int x120,int y120) {
+        // Qt 6.4 divides angleDelta by 12 using integer arithmetic. Sending
+        // 1..11 through its convenience method silently produces a zero axis.
+        // Keep the fractional distance in the protocol's signed 24.8 format.
+        auto* pointerDevice=seat->pointer();
+        if(!pointerDevice || seat->mouseFocus()!=w.view)return;
+        auto* focused=pointerDevice->focusResource();
+        auto* client=w.surface->waylandClient();
+        if(!focused || !client || wl_resource_get_client(focused)!=client)return;
+        auto* ref=QtWaylandServer::wl_pointer::Resource::fromResource(focused);
+        if(!ref || !ref->object())return;
+        const uint32_t now=comp.currentTimeMsecs();
+        const auto resources=ref->object()->resourceMap();
+        auto range=resources.equal_range(client);
+        for(auto it=range.first;it!=range.second;++it){
+            auto* r=it.value()->handle;
+            const int v=wl_resource_get_version(r);
+            if(v>=WL_POINTER_AXIS_SOURCE_SINCE_VERSION)
+                wl_pointer_send_axis_source(r,WL_POINTER_AXIS_SOURCE_WHEEL);
+            auto axis=[&](uint32_t id,int amount){
+                if(!amount)return;
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+                if(v>=WL_POINTER_AXIS_VALUE120_SINCE_VERSION)
+                    wl_pointer_send_axis_value120(r,id,-amount);
+#endif
+                if(v>=WL_POINTER_AXIS_DISCRETE_SINCE_VERSION && v<8 && !(amount%120))
+                    wl_pointer_send_axis_discrete(r,id,-amount/120);
+                wl_pointer_send_axis(r,now,id,wl_fixed_from_double(-amount/12.0));
+            };
+            axis(WL_POINTER_AXIS_HORIZONTAL_SCROLL,x120);
+            axis(WL_POINTER_AXIS_VERTICAL_SCROLL,y120);
+            if(v>=WL_POINTER_FRAME_SINCE_VERSION)wl_pointer_send_frame(r);
+        }
+    }
     void route(QByteArray line) {
         const auto args=line.simplified().split(' ');
         if(args.size()<2 || args.size()>6)return;
@@ -518,7 +554,12 @@ struct Portal : QObject {
         }
         const bool move=op=="move" && args.size()==4;
         const bool button=op=="button" && args.size()==6 && n[2]>=272 && n[2]<=276 && (n[3]==0||n[3]==1);
-        const bool scroll=op=="scroll" && args.size()==6 && n[2]>=-20 && n[2]<=20 && n[3]>=-20 && n[3]<=20;
+        // Both paths have the same physical bound. Existing SurfaceHost
+        // sends whole detents. Newer peers can preserve 1/120 turns.
+        const int units=op=="scroll120" ? 1 : 120;
+        const int maxTurn=2400/units;
+        const bool scroll=(op=="scroll" || op=="scroll120") && args.size()==6 &&
+            n[2]>=-maxTurn && n[2]<=maxTurn && n[3]>=-maxTurn && n[3]<=maxTurn && (n[2] || n[3]);
         if((!move && !button && !scroll) || w.size.isEmpty())return;
         const int x=n[move?2:4],y=n[move?3:5];
         if(seat->drag() && seat->drag()->origin()){
@@ -547,18 +588,18 @@ struct Portal : QObject {
         }
         if(!pointer.captured()){
             if(mouse!=w.id){releaseButtons();mouse=w.id;}
-            pointerPosition={x*double(w.destination.width())/w.size.width(),y*double(w.destination.height())/w.size.height()};
-            seat->sendMouseMoveEvent(w.view,pointerPosition,pointerPosition);
+            const QPointF pos{x*double(w.destination.width())/w.size.width(),y*double(w.destination.height())/w.size.height()};
+            if(!scroll || pointerPosition!=pos || seat->mouseFocus()!=w.view) {
+                pointerPosition=pos;
+                seat->sendMouseMoveEvent(w.view,pointerPosition,pointerPosition);
+            }
             syncPointer();
         }
         if(button) {
             if(n[3]){if(!w.popup)focus(root(w.id));activation.gesture();if(buttons.insert(n[2]).second)seat->sendMousePressEvent(mapButton(n[2]));}
             else if(buttons.erase(n[2]))seat->sendMouseReleaseEvent(mapButton(n[2]));
         }
-        if(scroll){
-            if(n[2])seat->sendMouseWheelEvent(Qt::Horizontal,n[2]*120);
-            if(n[3])seat->sendMouseWheelEvent(Qt::Vertical,n[3]*120);
-        }
+        if(scroll)sendScroll(w,n[2]*units,n[3]*units);
     }
     void readEvents(){
         if(fifo<0)return;

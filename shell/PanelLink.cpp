@@ -39,7 +39,7 @@ void PanelLink::stop() {
 void PanelLink::resetInput() {
   receiving_ = displayed_ = QImage();
   patchBytes_.clear();
-  negotiated_ = queriedRelative_ = relative_ = false;
+  negotiated_ = queriedRelative_ = relative_ = hostMotion_ = false;
   canvas_ = {};
   area_ = {};
   payloadRead_ = payloadSize_ = 0;
@@ -73,8 +73,9 @@ bool PanelLink::beginMessage() {
         queriedRelative_ = true;
       }
       emit power(h[1] != 0, h[2]);
-    } else if (h[0] == kPanelRelative && queriedRelative_ && h[1] == 1 && !h[2] && !h[3]) {
+    } else if (h[0] == kPanelRelative && queriedRelative_ && !relative_ && h[1] == 1 && !h[3]) {
       relative_ = true;
+      hostMotion_ = (h[2] & 1u) && !qEnvironmentVariableIntValue("TUX_RAW_MOUSE");
     }
     return true;
   }
@@ -163,7 +164,7 @@ void PanelLink::sendPointer(float x, float y, quint32 buttons) {
 
 void PanelLink::sendRelative(float dx, float dy, quint32 buttons) {
   if (!supportsRelative()) return;
-  quint32 m[5] = {kPanelRelative, 0, 0, buttons, 0};
+  quint32 m[5] = {kPanelRelative, 0, 0, buttons, useHostMotion() ? 1u : 0u};
   memcpy(&m[1], &dx, 4);
   memcpy(&m[2], &dy, 4);
   send(m);
@@ -174,8 +175,9 @@ void PanelLink::sendKey(quint32 page, quint32 usage, bool down) {
   send(m);
 }
 
-void PanelLink::sendWheel(float distance) {
+void PanelLink::sendWheel(float vertical, float horizontal) {
   quint32 m[5] = {kPanelWheel, 0, 0, 0, 0};
-  memcpy(&m[1], &distance, 4);
+  memcpy(&m[1], &vertical, 4);
+  memcpy(&m[2], &horizontal, 4);
   send(m);
 }

@@ -38,6 +38,8 @@ The host keeps the index and Finder metadata in the user's XDG state directory u
 | `TUX_XWAYLAND=0` | Skip the per-app X11 helper. |
 | `TUX_DIRECT=0` | Disable the direct GPU transfer path for troubleshooting. |
 | `TUX_ABSOLUTE_MOUSE=1` | Keep absolute pointer positioning during F6 handoff if an app has trouble with relative input. |
+| `TUX_RAW_MOUSE=1` | Use raw mouse counts during F6 handoff instead of Linux pointer speed. Locked Linux windows already receive raw input. |
+| `TUX_STEAM_VR=1` | Keep Steam's usual VR detection. By default the bridge skips a stale xrizer registration for the Steam session when no OpenXR runtime is selected. Explicit VR overrides take precedence. |
 | `TUX_GPU_DEFAULT_PAGES=1` | Let the GPU host use the default Linux page policy for this launch. |
 | `APFELKERN_RENDER_NODE` | Override NVIDIA device selection with a DRM render node. |
 | `TUX_MIC_SOURCE` | Select a PipeWire Audio/Source by exact node name. Unset means no host microphone forwarding. The bridge never falls back to a different microphone. |

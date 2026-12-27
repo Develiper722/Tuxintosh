@@ -201,6 +201,39 @@ def read_regular(path, limit):
         return data
 
 
+def steam_openvr_environment(desktop_id, env):
+    """Skip a stale xrizer registration only for Steam in this private desktop."""
+    if desktop_id != "steam" or env.get("TUX_STEAM_VR") == "1":
+        return False
+    if any(key in env for key in ("VR_OVERRIDE", "VR_PATHREG_OVERRIDE", "PROTON_VR_RUNTIME",
+                                  "XR_RUNTIME_JSON", "XR_RUNTIME_PATH")):
+        return False
+    config = Path(env.get("XDG_CONFIG_HOME") or Path(env.get("HOME") or Path.home()) / ".config")
+    try:
+        registry = json.loads(read_regular(config / "openvr/openvrpaths.vrpath", 64 * 1024))
+        runtimes = registry.get("runtime") if isinstance(registry, dict) else None
+        if (not isinstance(runtimes, list) or not runtimes or not isinstance(runtimes[0], str)
+                or Path(runtimes[0]).name.casefold() != "xrizer"):
+            return False
+        # Khronos Linux loader order. Preserve any active runtime, including
+        # architecture-specific selections and symlinks to vendor manifests.
+        extra = (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(os.pathsep)
+        for root in (config, *map(Path, filter(None, extra)), Path("/etc")):
+            if not root.is_absolute():
+                continue
+            folder = root / "openxr/1"
+            for suffix in (".x86_64", ".i686", ""):
+                if (folder / ("active_runtime" + suffix + ".json")).is_file():
+                    return False
+    except (OSError, ValueError, RecursionError):
+        return False
+    # xrizer #480: Proton probes VR during ordinary 2D startup. A missing
+    # private registry makes setup_openvr_paths return before choosing xrizer.
+    # Do not edit the user's OpenVR file or keep this beyond this Steam run.
+    env["VR_PATHREG_OVERRIDE"] = str(Path(env["XDG_RUNTIME_DIR"]) / ".tuxintosh-openvr.vrpath")
+    return True
+
+
 def parse_desktop(path, strict=False):
     try:
         text = read_regular(path, 512 * 1024).decode("utf-8-sig")
@@ -1836,6 +1869,8 @@ class Manager:
         app_env.update(NVIDIA_ENV)
         app_env.update(WAYLAND_ENV)
         app_env["XDG_RUNTIME_DIR"] = str(app_rt)
+        if steam_openvr_environment(key, app_env):
+            self._log("Steam portal: no OpenXR runtime selected, skipping xrizer for this launch")
         if os.getenv("TUX_XWAYLAND","1")!="0":
             inst.satellite=satellite(PORTAL/"xwayland-satellite",comp_env)
             if inst.satellite.listener:

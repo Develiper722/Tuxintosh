@@ -5,6 +5,7 @@
 #pragma once
 #include "HostCapture.h"
 #include "RelativeInput.h"
+#include <QAbstractNativeEventFilter>
 #include <QElapsedTimer>
 #include <QImage>
 #include <QSet>
@@ -20,7 +21,7 @@ class QDragEnterEvent;
 class QDragMoveEvent;
 class QDropEvent;
 
-class PanelView : public QWidget {
+class PanelView : public QWidget, private QAbstractNativeEventFilter {
   Q_OBJECT
  public:
   explicit PanelView(PanelLink* link, bool unpaced, QWidget* parent = nullptr);
@@ -50,6 +51,7 @@ class PanelView : public QWidget {
   void mouseMoveEvent(QMouseEvent*) override;
   void mouseReleaseEvent(QMouseEvent*) override;
   void wheelEvent(QWheelEvent*) override;
+  bool nativeEventFilter(const QByteArray&, void*, qintptr*) override;
   void keyPressEvent(QKeyEvent*) override;
   void keyReleaseEvent(QKeyEvent*) override;
   void focusOutEvent(QFocusEvent*) override;
@@ -60,6 +62,7 @@ class PanelView : public QWidget {
   void refreshHostCursor();
   void setHostCursorHidden(bool hidden);
   void pointer(QMouseEvent* event);
+  void wheel(float x, float y);
   void key(QKeyEvent* event, bool down);
 
   friend class GpuPanel;

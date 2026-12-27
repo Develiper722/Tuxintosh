@@ -21,8 +21,9 @@ class PanelLink : public QObject {
   void sendTouch(quint32 finger, quint32 phase, float x, float y);
   void sendKey(quint32 page, quint32 usage, bool down);
   void sendPointer(float x, float y, quint32 buttons);
-  void sendWheel(float distance);
+  void sendWheel(float vertical, float horizontal = 0);
   bool supportsRelative() const { return relative_ && connected(); }
+  bool useHostMotion() const { return hostMotion_ && supportsRelative(); }
   void sendRelative(float dx, float dy, quint32 buttons);
 
  signals:
@@ -50,6 +51,6 @@ class PanelLink : public QObject {
   quint16 port_ = 0;
   bool wanted_ = false;
   bool native_ = false, directImages_ = false, negotiated_ = false;
-  bool queriedRelative_ = false, relative_ = false;
+  bool queriedRelative_ = false, relative_ = false, hostMotion_ = false;
   QSize canvas_;
 };

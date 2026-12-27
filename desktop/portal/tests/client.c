@@ -121,6 +121,25 @@ static void delta(void* data,struct zwp_relative_pointer_v1* p,uint32_t hi,uint3
 }
 static const struct zwp_relative_pointer_v1_listener motion={delta};
 #include "selection.inc"
+static void enter_pointer(void *ctx, struct wl_pointer *p, uint32_t seq, struct wl_surface *s, wl_fixed_t x,wl_fixed_t y) {
+ (void)ctx;(void)p;(void)seq;(void)s;(void)x;(void)y;
+}
+static void leave_pointer(void *ctx, struct wl_pointer *p, uint32_t seq, struct wl_surface *s) {
+ (void)ctx;(void)p;(void)seq;(void)s;
+}
+static void moved_pointer(void *ctx, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+ (void)ctx;(void)p;(void)t;(void)x;(void)y;
+}
+static void button_pointer(void *ctx, struct wl_pointer *p, uint32_t seq, uint32_t t, uint32_t b, uint32_t d) {
+ (void)ctx;(void)p;(void)seq;(void)t;(void)b;(void)d;
+}
+static void wheel_axis(void *ctx, struct wl_pointer *p, uint32_t t, uint32_t axis,wl_fixed_t delta) {
+ (void)ctx;(void)p;(void)t;
+ static int locked_axes;
+ printf("axis %u %.3f\n",axis,wl_fixed_to_double(delta));
+ if (locked && ++locked_axes == 5) xdg_toplevel_set_title(windows->top,"Scrolled");
+}
+static const struct wl_pointer_listener events_pointer={enter_pointer,leave_pointer,moved_pointer,button_pointer,wheel_axis};
 int main(void){
     setvbuf(stdout,NULL,_IONBF,0);
     display=wl_display_connect("apfelkern-0");assert(display);
@@ -130,6 +149,7 @@ int main(void){
     assert(comp && shell && shm && seat && constraints && manager);
     xdg_wm_base_add_listener(shell,&pong,NULL);
     pointer=wl_seat_get_pointer(seat);
+    wl_pointer_add_listener(pointer,&events_pointer,NULL);
     clipboard=wl_data_device_manager_get_data_device(device_manager,seat);
     wl_data_device_add_listener(clipboard,&device_events,NULL);
     wl_keyboard_add_listener(wl_seat_get_keyboard(seat),&keyboard_events,NULL);

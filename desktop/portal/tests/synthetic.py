@@ -46,9 +46,16 @@ with tempfile.TemporaryDirectory(prefix="portal-test-") as tmp:
                 host.sendto(message,addr)
             wait(lambda:info(1)['title']=='Retitled')
             assert info(1)['seq']==1,info(1)
+            pipe.write(b'1 scroll 1 0 20 22\n1 scroll 0 -1 20 22\n')
+            pipe.write(b'1 scroll120 30 -90 20 22\n1 scroll120 0 1 20 22\n')
+            # Wait for the client before cancelling on the independent control socket.
+            wait(lambda:info(1)['title']=='Scrolled')
             host.sendto(b'CANCEL 1',addr)
             host.sendto(b'REL 1 7 7',addr)
             wait(lambda:host.recvfrom(128)[0]==f'UNLOCK {server.pid} 1'.encode())
+            pipe.write(b'1 scroll -1 0 20 22\n1 scroll 0 1 20 22\n')
+            pipe.write(b'1 scroll120 -30 90 20 22\n1 scroll120 0 -1 20 22\n')
+            pipe.write(b'1 scroll120 0 2401 20 22\n1 scroll 0 -21 20 22\n1 scroll 0 0 20 22\n')
             copy = os.open(base/'input/clip-out',os.O_RDONLY|os.O_NONBLOCK)
             pipe.write(b'1 copy 308\n1 key 29 1\n1 key 46 1\n1 key 46 0\n1 key 29 0\n')
             assert select.select([copy],[],[],2)[0],"no copy response"
@@ -65,6 +72,11 @@ with tempfile.TemporaryDirectory(prefix="portal-test-") as tmp:
             pipe.write(b'2 close\n')
         output = client.communicate(timeout=3)[0].decode()
         print(output,end='')
+        assert [o for o in output.splitlines() if o.startswith('axis ') or o=='unlocked']==[
+            'axis 1 -10.000','axis 0 10.000','axis 1 -2.500','axis 0 7.500','axis 0 -0.082',
+            'unlocked',
+            'axis 1 10.000','axis 0 -10.000','axis 1 2.500','axis 0 -7.500','axis 0 0.082'],output
+        print('PASS Wayland both axes with and without pointer lock, v120, bounds')
         assert output.count('native-frame')>=2
         assert output.count('sent-clipboard')==1 and output.count('received-clipboard')==1
         assert output.count('delta')==1 and 'delta 1.50 -2.25' in output and 'unlocked' in output

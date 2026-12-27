@@ -1,6 +1,27 @@
 --- a/src/server/event.rs
 +++ b/src/server/event.rs
-@@ -1003,7 +1003,12 @@
+@@ -838,6 +838,20 @@
+                 }
+             }
+         }
++
++        // Version 4 has no grouping. Complete each old-style event as soon
++        // as it is forwarded. A v5+ parent sends its own boundaries.
++        let Ok((source, sink)) = state
++            .world
++            .query_one_mut::<(&client::wl_pointer::WlPointer, &WlPointer)>(target)
++        else {
++            return;
++        };
++        if source.version() < client::wl_pointer::EVT_FRAME_SINCE
++            && sink.version() >= client::wl_pointer::EVT_FRAME_SINCE
++        {
++            sink.frame();
++        }
+     }
+ }
+
+@@ -1003,7 +1017,12 @@
  pub(super) struct OnOutput(pub Entity);
  struct OutputName(String);
  fn get_output_name(output: Option<&OnOutput>, world: &World) -> Option<String> {
@@ -14,7 +35,7 @@
  }
 
  #[derive(Copy, Clone, PartialEq, Debug)]
-@@ -1209,7 +1214,9 @@
+@@ -1209,7 +1228,9 @@
          }
      }
 
@@ -25,7 +46,7 @@
      drop(query);
 
      update_window_output_offsets(output, global_output_offset, world, connection);
-@@ -1401,11 +1408,20 @@
+@@ -1401,11 +1422,20 @@
                      xdg.logical_size(dimensions.width, dimensions.height);
                  }
              }
@@ -219,8 +240,22 @@
              Output {
 --- a/src/server/mod.rs
 +++ b/src/server/mod.rs
-@@ -502,14 +502,14 @@
-         let (global_list, queue) = registry_queue_init::<MyWorld>(&connection).unwrap();
+@@ -360,6 +360,14 @@
+     globals: impl IntoIterator<Item = &'a Global>,
+ ) {
+     for global in globals {
++        // Qt 6.4 exposes wl_seat v4. Xwayland defers its axis batch until a
++        // frame or a subsequent motion. Adapt this specific pre-frame seat on
++        // the Xwayland side, while still negotiating v4 with the compositor.
++        if global.interface == WlSeat::interface().name && global.version == 4 {
++            let id = dh.create_global::<InnerServerState<S>, WlSeat, Global>(5, global.clone());
++            globals_map.insert(GlobalName(global.name), (global.clone(), id));
++            continue;
++        }
+         macro_rules! server_global {
+             ($($global:ty),+) => {
+                 match global.interface {
+@@ -503,12 +511,12 @@
          let qh = queue.handle();
 
          let xdg_wm_base = global_list
@@ -235,4 +270,19 @@
              );
          }
 
-         let compositor = global_list
+--- a/src/server/dispatch.rs
++++ b/src/server/dispatch.rs
+@@ -1444,7 +1444,12 @@
+             .world
+             .global_list
+             .registry()
+-            .bind::<client::wl_seat::WlSeat, _, _>(data.name, server.version(), &state.qh, entity);
++            .bind::<client::wl_seat::WlSeat, _, _>(
++                data.name,
++                server.version().min(data.version),
++                &state.qh,
++                entity,
++            );
+
+         state.selection_states.seat_created(&state.qh, &client);
+         state.world.spawn_at(entity, (server, client));
