@@ -13,6 +13,8 @@
 
 #include "battery.h"
 #include "bsd_aio.h"
+#include "sysv_sem.h"
+#include "guest_tcp.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -389,6 +391,7 @@ bool app_observe_ended(int slot, int32_t pid, pid_t host) {
 void mark_exited(Proc& p) {
   if (p.exited) return;
   p.exited = true;
+  sysv_sem::process_exit(p.pid);
   auto& init = g->procs[0];
   if (!g->subreaper || p.pid <= 1 || !init.used || init.exited) return;
   for (auto& child : g->procs) {
@@ -563,6 +566,8 @@ void* shared_slot(const char* name, size_t size) {
 
 void init_first(int32_t pid) {
   g = shm::make<Table>();
+  sysv_sem::init();
+  guest_tcp::init();
   g->next_pid = pid + 1;
   // Apfelkern: keep detached descendants in the guest's wait hierarchy.
   // Linux otherwise adopts them into a host ancestor outside this table.
@@ -637,6 +642,7 @@ void app_exit_fence() {
 }
 
 int32_t self_pid() { return self().pid; }
+int self_slot() { return g_self; }
 Transfers& transfers() { return g->transfers; }
 std::atomic<int32_t>& will_shutdown() { return g->will_shutdown; }  // Apfelkern
 
@@ -787,6 +793,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   th->suspend_count = 0;
   th->stopped = 0;
   guest_signals_on_exec(th);
+  th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
 
   uint64_t lo, hi;
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
@@ -1453,6 +1460,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 
   // Child (or exec in place).
   if (!setexec) {
+    const int parent_slot = g_self;
     g_self = pslot;
 #ifdef __x86_64__
     apfelkern::accounting::reset();  // Apfelkern: never transfer TTY access to the child.
@@ -1473,6 +1481,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     iokit::reset_after_fork();
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
+    guest_tcp::after_fork(parent_slot);
   }
   // File actions.
   bool keep[1025] = {};
@@ -1579,7 +1588,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // Without this, a request of the new image wakes an idle work thread of the old image, and
   // that thread writes to its stack, which the exec unmapped. xpcproxy has such a thread
   // after it asks xpcroleaccountd for the place of a service with a role account.
-  if (setexec) threads::reset_after_fork();
+  if (setexec) {
+    threads::kill_others();
+    threads::reset_after_fork(false);
+  }
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image(gpath, argv, envp);
 }
@@ -1636,6 +1648,7 @@ trap::Sys fork() {
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
+  const int parent_slot = g_self;
   g_self = pslot;
 #ifdef __x86_64__
   apfelkern::accounting::reset();  // Apfelkern: never transfer TTY access to the child.
@@ -1659,8 +1672,10 @@ trap::Sys fork() {
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
     th->reply_port = 0;
     guest_signals_on_fork(th);
+    th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
   }
   trap::necp_reset(trap::NecpReset::Fork);
+  guest_tcp::after_fork(parent_slot);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
 }
 
@@ -1695,7 +1710,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
   threads::kill_others();
-  threads::reset_after_fork();
+  threads::reset_after_fork(false);
   kevent::reset_after_fork(false);  // Apfelkern: exec in place
   gpu::reset_after_fork();
   iosurface::reset_after_fork(false);  // Apfelkern: exec, unchanged process
@@ -2151,82 +2166,182 @@ void finish_reboot() {
   service_boundary("end");
 }
 
+// Resolve a guest child before either wait syscall. Never pass a guest PID
+// directly to Linux. A group may have only an unreaped zombie remaining.
+static bool child_host_pid(int32_t gpid, pid_t& hpid) {
+  // Apfelkern: SIGKILL can orphan this process before any observer
+  // collects its old parent. Establish adoption without reaping either.
+  bool check_adoption = false;
+  apfelkern::host_pid::Identity expected{};
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    // A reserved fork slot must never become Linux waitpid(0).
+    if (!p || p->host_pid <= 0) return false;
+    hpid = p->host_pid;
+    if (p->ppid != self().pid) {
+      if (self().pid != 1 || !g->subreaper || p->ppid <= 1)
+        return false;
+      check_adoption = true;
+      expected = p->host_identity;
+    }
+  }
+  if (check_adoption) {
+    namespace hp = apfelkern::host_pid;
+    if (hp::mode != hp::Mode::Verified || expected.error || !expected.inode)
+      return false;
+    // record(..., true) checks WNOWAIT on the very same process handle.
+    // No process-table lock spans the temporary pidfd or its fork guard.
+    const auto observed = hp::record(hpid, true);
+    if (observed.error || expected.inode != observed.inode || expected.device != observed.device)
+      return false;
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    if (!p || p->host_pid != hpid || p->host_identity.inode != observed.inode ||
+        p->host_identity.device != observed.device) return false;
+    p->ppid = 1;
+  }
+  return true;
+}
+
+// A terminal event collected by wait4 or waitid has the same resource
+// lifetime. A WNOWAIT observation must never reach this function.
+static int32_t collect_wait(pid_t r, int st, const char* source, uint32_t* uid = nullptr) {
+  int32_t out_pid = 0;
+  int reap_task = -1, surface_task = -1;  // Apfelkern
+  AppEvent observed;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_host_pid(r);
+    if (p) {
+      out_pid = p->pid;
+      if (uid) *uid = p->cred.ruid;
+      if (WIFEXITED(st) || WIFSIGNALED(st)) {
+        observed = app_terminal(*p);
+        record_reap(*p, st);  // Apfelkern: retain the result for existing watchers.
+        surface_task = p->task;
+        reap_task = take_task(*p);
+      }
+    }
+  }
+  app_log(observed, source, 0, 0, 0, st);
+  if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
+  // Apfelkern: ordinary exit already retired IPC. This is the first point
+  // where no thread of the old image can still be initializing a surface.
+  if (surface_task >= 0) iosurface::task_gone(surface_task, out_pid);  // when the child could not (killed)
+  if (WIFEXITED(st) || WIFSIGNALED(st)) {
+    if (surface_task >= 0) iosurface::after_wait(out_pid);  // Apfelkern
+    torch::release_process(static_cast<int32_t>(r));
+  }
+  return out_pid;
+}
+
+// Darwin waitid(idtype, id, siginfo*, options). Forward only translated
+// selectors and event flags. Linux siginfo_t has a different layout and
+// contains a host PID and UID, neither of which belongs in the guest.
+trap::Sys wait_for_event(trap::Ctx& c, const uint64_t* a) {
+  using trap::Sys;
+  constexpr int nohang = 1, exited = 4, stopped = 8, continued = 16, nowait = 32;
+  constexpr int events = exited | stopped | continued;
+  const int kind = static_cast<int>(a[0]), id = static_cast<int>(a[1]), flags = static_cast<int>(a[3]);
+  if (!(flags & events) || (flags & ~(nohang | nowait | events))) return Sys::fail(d::EINVAL_);
+  struct Info {
+    int32_t signo, error, code, pid;
+    uint32_t uid;
+    int32_t status;
+    uint64_t reserved[10];
+  } result{};
+  static_assert(sizeof(Info) == 104);
+  if (!vm::range_in_guest(a[2], sizeof result)) return Sys::fail(d::EFAULT_);
+
+  const bool autoreap = guest_sigchld_autoreap();
+  if (autoreap) reap_auto_reaped_children();
+  idtype_t type = P_ALL;
+  pid_t target = 0;
+  if (kind == 1) {  // P_PID
+    if (id <= 0) return Sys::fail(d::EINVAL_);
+    if (!child_host_pid(id, target)) return Sys::fail(d::ECHILD_);
+    type = P_PID;
+  } else if (kind == 2) {  // P_PGID
+    if (id < 0) return Sys::fail(d::EINVAL_);
+    shm::Hold h(g->lock);
+    const int group = id ? id : self().pgid;
+    for (const auto& p : g->procs) {
+      if (p.used && p.ppid == self().pid && p.pgid == group && p.host_pgid > 0) {
+        target = p.host_pgid;
+        break;
+      }
+    }
+    if (!target) return Sys::fail(d::ECHILD_);
+    type = P_PGID;
+  } else if (kind != 0) {
+    return Sys::fail(d::EINVAL_);
+  }
+
+  const int options = ((flags & nohang) ? WNOHANG : 0) | ((flags & nowait) ? WNOWAIT : 0) |
+                      ((flags & exited) ? WEXITED : 0) | ((flags & stopped) ? WSTOPPED : 0) |
+                      ((flags & continued) ? WCONTINUED : 0);
+  for (;;) {
+    siginfo_t info{};
+    if (::waitid(type, static_cast<id_t>(target), &info, options) < 0) {
+      const int error = errno;
+      if (error == EINTR && !retiring_on_exec() && !guest_signal_has_pending(c.th)) continue;
+      return Sys::fail(d::err(error));
+    }
+    if (!info.si_pid) break;  // WNOHANG with live children. Return a zeroed record.
+    int status = info.si_status;
+    int st = 0;
+    bool terminal = true;
+    switch (info.si_code) {
+      case CLD_EXITED: result.code = 1; st = (status & 255) << 8; break;
+      case CLD_KILLED: result.code = 2; st = status & 127; break;
+      case CLD_DUMPED: result.code = 3; st = (status & 127) | 128; break;
+      case CLD_TRAPPED: result.code = 4; terminal = false; break;
+      case CLD_STOPPED: result.code = 5; terminal = false; break;
+      case CLD_CONTINUED: result.code = 6; terminal = false; break;
+      default: return Sys::fail(d::EINVAL_);
+    }
+    if (terminal && !(flags & nowait)) {
+      result.pid = collect_wait(info.si_pid, st, "waitid", &result.uid);
+    } else {
+      shm::Hold h(g->lock);
+      Proc* child = by_host_pid(info.si_pid);
+      if (!child) return Sys::fail(d::ECHILD_);
+      result.pid = child->pid;
+      result.uid = child->cred.ruid;
+    }
+    if (terminal && autoreap) {
+      if (flags & nowait) reap_auto_reaped_children();
+      result = {};
+      continue;
+    }
+    if (!result.pid) return Sys::fail(d::ECHILD_);
+    result.signo = 20;  // Darwin SIGCHLD
+    result.status = info.si_code == CLD_EXITED ? status : linux_signal_to_darwin(status);
+    break;
+  }
+  return trap::copy_out(a[2], &result, sizeof result) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
 // wait4(pid, status*, options, rusage*)
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   const bool autoreap = guest_sigchld_autoreap();
   if (autoreap) reap_auto_reaped_children();
   int32_t gpid = static_cast<int32_t>(a[0]);
   pid_t hpid = -1;
-  if (gpid > 0) {
-    // Apfelkern: SIGKILL can orphan this process before any observer
-    // collects its old parent. Establish adoption without reaping either.
-    bool check_adoption = false;
-    apfelkern::host_pid::Identity expected{};
-    {
-      shm::Hold h(g->lock);
-      Proc* p = by_pid(gpid);
-      // A reserved fork slot must never become Linux waitpid(0).
-      if (!p || p->host_pid <= 0) return trap::Sys::fail(d::ECHILD_);
-      hpid = p->host_pid;
-      if (p->ppid != self().pid) {
-        if (self().pid != 1 || !g->subreaper || p->ppid <= 1)
-          return trap::Sys::fail(d::ECHILD_);
-        check_adoption = true;
-        expected = p->host_identity;
-      }
-    }
-    if (check_adoption) {
-      namespace hp = apfelkern::host_pid;
-      if (hp::mode != hp::Mode::Verified || expected.error || !expected.inode)
-        return trap::Sys::fail(d::ECHILD_);
-      // record(..., true) checks WNOWAIT on the very same process handle.
-      // No process-table lock spans the temporary pidfd or its fork guard.
-      const auto observed = hp::record(hpid, true);
-      if (observed.error || expected.inode != observed.inode || expected.device != observed.device)
-        return trap::Sys::fail(d::ECHILD_);
-      shm::Hold h(g->lock);
-      Proc* p = by_pid(gpid);
-      if (!p || p->host_pid != hpid || p->host_identity.inode != observed.inode ||
-          p->host_identity.device != observed.device) return trap::Sys::fail(d::ECHILD_);
-      p->ppid = 1;
-    }
-  }
+  if (gpid > 0 && !child_host_pid(gpid, hpid)) return trap::Sys::fail(d::ECHILD_);
   int options = static_cast<int>(a[2]) & (WNOHANG | WUNTRACED);
   for (;;) {
     int st = 0;
     pid_t r;
     do {
       r = waitpid(hpid, &st, options);
-      if (r < 0 && errno == EINTR && guest_signal_has_pending(c.th))
+      if (r < 0 && errno == EINTR && (retiring_on_exec() || guest_signal_has_pending(c.th)))
         return trap::Sys::fail(d::EINTR_);
     } while (r < 0 && errno == EINTR);
     if (r < 0) return trap::Sys::fail(d::err(errno));
     if (r == 0) return trap::Sys::ok(0);
-    int32_t out_pid = 0;
-    int reap_task = -1, surface_task = -1;  // Apfelkern
-    AppEvent observed;
-    {
-      shm::Hold h(g->lock);
-      Proc* p = by_host_pid(r);
-      if (p) {
-        out_pid = p->pid;
-        if (WIFEXITED(st) || WIFSIGNALED(st)) {
-          observed = app_terminal(*p);
-          record_reap(*p, st);  // Apfelkern: retain the result for existing watchers.
-          surface_task = p->task;
-          reap_task = take_task(*p);
-        }
-      }
-    }
-    app_log(observed, "wait4", 0, 0, 0, st);
-    if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
-    // Apfelkern: ordinary exit already retired IPC. This is the first point
-    // where no thread of the old image can still be initializing a surface.
-    if (surface_task >= 0) iosurface::task_gone(surface_task, out_pid);  // when the child could not (killed)
-    if (WIFEXITED(st) || WIFSIGNALED(st)) {
-      if (surface_task >= 0) iosurface::after_wait(out_pid);  // Apfelkern
-      torch::release_process(static_cast<int32_t>(r));
-    }
+    int32_t out_pid = collect_wait(r, st, "wait4");
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
     int dst = wait_status_to_darwin(st);
     if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
@@ -2551,6 +2666,8 @@ bool info_of_pid(int32_t pid, Info* out) {
   out->ppid = p->ppid;
   out->cred = p->cred;
   out->exited = p->exited;
+  out->slot = static_cast<int>(p - g->procs);
+  out->host = p->host_pid;
   return true;
 }
 

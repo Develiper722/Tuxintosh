@@ -34,6 +34,7 @@ The goal is a full Linux desktop environment alongside GNOME and KDE. Today, Tux
 | [Graphics](graphics/) | Metal-to-Vulkan translation, GPU compositing and a 72 Hz desktop target. Recent changes cover texture sampling, tessellation, resource lifetime and GPU memory reclamation. |
 | [Mouse capture](shell/RelativeInput.cpp) | F6 follows Linux pointer speed and lets native Mac apps lock and recenter the cursor. The input queue retries missed notifications and combines motion during bursts. |
 | [ZIP extraction](tests/intel_zip.sh) | The Mac extractor can restore file and folder timestamps without failing on unused bytes in Darwin's timestamp fields. The fix preserves existing permission checks. |
+| [Steam for macOS](tests/intel_tcp_owner.c) | The native Mac client updated and reached the sign-in screen on a fresh install and a relaunch. Signing in and running games through the Mac client remain untested. |
 | [Apple Account](desktop/guest/README.md#apple-account-support) | The sign-in pane opens and three additional Apple services register on demand. Sign-in and sync still need testing. |
 
 A Linux launch from Spotlight was verified with Sober alongside the native Mac Roblox client. This check covered the application windows and navigation. Gameplay, complete glass effects, iCloud sign-in and reliable calls or streaming remain unverified.

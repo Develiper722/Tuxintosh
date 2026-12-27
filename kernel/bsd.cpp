@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "bsd_aio.h"
+#include "sysv_sem.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
@@ -1231,8 +1232,17 @@ Sys psynch_rw_lock(int kind, const uint64_t* a) {
 
   rw_enqueue(*q, kind, &self);
   rw_table_unlock();
-  while (!self.granted.load(std::memory_order_acquire))
+  while (!self.granted.load(std::memory_order_acquire)) {
+    if (retiring_on_exec()) {
+      rw_table_lock();
+      RwWaiter** at = &q->first[kind];
+      while (*at && *at != &self) at = &(*at)->next;
+      if (*at) { *at = self.next; --q->count[kind]; }
+      rw_table_unlock();
+      return Sys::fail(d::EINTR_);
+    }
     syscall(SYS_futex, &self.granted, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+  }
   return Sys::ok(self.bits);
 }
 
@@ -1321,6 +1331,7 @@ Sys psynch_mutexwait(uint64_t m) {
   MutexGrant* g = mutex_slot(m);
   if (!g) return Sys::fail(d::ENOMEM_);
   while (true) {
+    if (retiring_on_exec()) return Sys::fail(d::EINTR_);
     uint32_t v = g->grants.load();
     if (v > 0) {
       if (g->grants.compare_exchange_weak(v, v - 1)) return Sys::ok(0);
@@ -2151,12 +2162,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_msync: return host(msync(reinterpret_cast<void*>(a[0]), a[1], MS_SYNC));
 
+    case B_semget: return sysv_sem::get(a);
+    case B_semctl: return sysv_sem::control(a);
+    case B_semop: return sysv_sem::operate(a);
     case B_getpid: return Sys::ok(static_cast<uint64_t>(proc::self_pid()));
     case B_getppid: return proc::getppid();
     case B_posix_spawn: return proc::posix_spawn(c, a);
     case B_execve: return proc::execve(c, a);
     case B_fork: return proc::fork();
     case B_wait4: case B_wait4_nocancel: return proc::wait4(c, a);
+    case B_waitid: case B_waitid_nocancel: return proc::wait_for_event(c, a);
     case B_pid_suspend: return proc::suspend_resume(static_cast<int32_t>(a[0]), true);
     case B_pid_resume: return proc::suspend_resume(static_cast<int32_t>(a[0]), false);
     case B_getuid: return Sys::ok(proc::cred().ruid);

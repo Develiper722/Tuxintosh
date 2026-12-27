@@ -74,6 +74,18 @@ const char* share_host();  // "" with no shared folder
 // The guest path of a host path of the root or of the shared folder. False for another one.
 bool to_guest(const char* host, char* guest_out);
 
+// Private, case-preserving compatibility trees. Each has an independent
+// guest volume identity so NSURL can query its capabilities by filesystem ID.
+// The parent of each tree retains its native lookup rules. An .app must
+// remain a regular bundle on Data: Finder opens a mounted root as a folder.
+inline constexpr const char* kFoldedTrees[] = {
+    "/Users/darwin/Library/Application Support/Steam",
+    "/private/var/root/Library/Application Support/Steam",
+};
+inline constexpr int kFoldedCount = sizeof kFoldedTrees / sizeof kFoldedTrees[0];
+// Return the index of the tree containing a resolved guest path, or -1.
+int folded_tree(const char* guest);
+
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS).
 // unlink_file follows unlink(2)'s return convention.

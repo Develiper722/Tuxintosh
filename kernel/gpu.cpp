@@ -26,6 +26,7 @@
 #include "iosurface.h"
 #include "log.h"
 #include "shm.h"
+#include "signals.h"
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -278,6 +279,7 @@ using PacketClock = std::chrono::steady_clock;
 bool wait_packet(int fd, PacketClock::time_point deadline) {
   pollfd pfd{fd, POLLIN, 0};
   for (;;) {
+    if (retiring_on_exec()) return false;
     const auto left = deadline - PacketClock::now();
     if (left <= PacketClock::duration::zero()) return false;
     const int ms = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(left).count());
@@ -302,8 +304,13 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   const bool ram = rq.op == gpulink::kSurfaceRam;
   PacketClock::time_point deadline{};
   if (ram) deadline = PacketClock::now() + std::chrono::milliseconds(500);
-  do n = sendmsg(fd, &msg, MSG_NOSIGNAL | (ram ? MSG_DONTWAIT : 0));
-  while (n < 0 && errno == EINTR && (!ram || PacketClock::now() < deadline));
+  // A completion wait can depend on the old GPU client being closed by
+  // exec. Unwind the exchange first so the caller discards this socket
+  // before the old image is unmapped. Ordinary signals still retry.
+  do {
+    if (retiring_on_exec()) return false;
+    n = sendmsg(fd, &msg, MSG_NOSIGNAL | (ram ? MSG_DONTWAIT : 0));
+  } while (n < 0 && errno == EINTR && (!ram || PacketClock::now() < deadline));
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
   const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
   alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
@@ -323,7 +330,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   reply.msg_control = control;
   reply.msg_controllen = sizeof control;
   do {
-    if (ram && !wait_packet(fd, deadline)) return false;
+    if (retiring_on_exec() || (ram && !wait_packet(fd, deadline))) return false;
     n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC | (ram ? MSG_DONTWAIT : 0));
   } while (n < 0 && (errno == EINTR || (ram && errno == EAGAIN)));
   if (n < 0) return false;  // No ancillary data was received.
@@ -812,7 +819,7 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
         if (g_slot < 0) return kIOReturnNotOpen;
         closes = g_closes.load();
       }
-      while (g_closes.load() == closes) shm::wait(&g_closes, closes, -1);
+      while (g_closes.load() == closes && !retiring_on_exec()) shm::wait(&g_closes, closes, -1);
       return kIOReturnNotOpen;
     }
     default:

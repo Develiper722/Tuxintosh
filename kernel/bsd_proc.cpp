@@ -15,6 +15,7 @@
 #include "log.h"
 #include "trap.h"
 #include "proc.h"
+#include "guest_tcp.h"
 #include "vm.h"
 
 namespace idroid {
@@ -81,7 +82,7 @@ Sys proc_info(Ctx&, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a) {
   uint32_t flags = static_cast<uint32_t>(a[3]);
   if ((flags & 3) == 3) return Sys::fail(d::EINVAL_);
-  if (static_cast<int>(a[0]) == 2) {
+  if (static_cast<int>(a[0]) == 2 || static_cast<int>(a[0]) == 3) {
     int32_t pid = static_cast<int32_t>(a[1]) ? static_cast<int32_t>(a[1]) : proc::self_pid();
     if (((flags & 1) && a[4] != 1) || ((flags & 2) && a[4] != static_cast<uint64_t>(pid))) return Sys::fail(d::ESRCH_);
   }
@@ -96,6 +97,11 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
   int flavor = static_cast<int>(a[2]);
   uint64_t buf = a[4], cap = a[5];
   int self = proc::self_pid();
+  if (call == 3 && flavor == 3) {  // PROC_PIDFDSOCKETINFO
+    const int fd = static_cast<int>(a[3]);
+    if (fd < 0) return Sys::fail(d::EBADF_);
+    return guest_tcp::query(pid, fd, buf, cap);
+  }
   int32_t target_ppid = 0;
   char target_path[512] = {};
   if (call == 2) {
@@ -159,6 +165,8 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
         strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
         strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
         uint32_t pgid = static_cast<uint32_t>(self);
+        uint32_t nfiles = guest_tcp::count(pid);
+        memcpy(b + 96, &nfiles, 4);
         memcpy(b + 100, &pgid, 4);
         uint64_t start = static_cast<uint64_t>(g_start);
         memcpy(b + 120, &start, 8);
@@ -170,6 +178,7 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
         task_counters(pid, b);
       };
       switch (flavor) {
+        case 1: return guest_tcp::query(pid, -1, buf, cap);  // PROC_PIDLISTFDS
         case 2: {  // PROC_PIDTASKALLINFO: proc_bsdinfo, then proc_taskinfo
           uint8_t b[136 + 96] = {};
           bsdinfo(b);

@@ -417,6 +417,57 @@ void fork_child() {
   t_cwd.clear();
 }
 
+int folded_tree(const char* guest) {
+  if (!darwin::g_macos_ssv || !guest || guest[0] != '/' ||
+      (guest[1] != 'U' && guest[1] != 'p')) return -1;
+  if (g_share_guest_len && under(guest, g_share_guest, g_share_guest_len)) return -1;
+  for (int i = 0; i < kFoldedCount; ++i) {
+    const char* tree = kFoldedTrees[i];
+    if (guest[1] == tree[1] && under(guest, tree, strlen(tree))) return i;
+  }
+  return -1;
+}
+
+// The mount point itself belongs to its original, case-sensitive parent.
+static bool folded_leaf(const char* guest) {
+  const int index = folded_tree(guest);
+  return index >= 0 && guest[strlen(kFoldedTrees[index])] == '/';
+}
+
+// Exact spelling wins. For an ordinary miss, look for a unique equivalent in
+// the already-walked parent. Keep the on-disk spelling for F_GETPATH and
+// relative resolution, and route symlinks back through the normal guest walk.
+// A directory imported with two conflicting names must never be resolved by
+// readdir order. Never cache a miss in a tree the updater can change.
+static int folded_lookup(char* host, char* guest, size_t len, bool& found) {
+  found = false;
+  if (!len || len > 255) return 0;
+  char* leaf = host + strlen(host) - len;
+  leaf[-1] = 0;
+  int fd = open(host, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+  leaf[-1] = '/';
+  if (fd == -1) return errno == ENOENT || errno == ENOTDIR ? 0 : darwin::err(errno);
+  DIR* dir = fdopendir(fd);
+  if (!dir) { int e = errno; close(fd); return darwin::err(e); }
+  char match[256];
+  int error = 0;
+  for (;;) {
+    errno = 0;
+    dirent* de = readdir(dir);
+    if (!de) { if (errno) error = darwin::err(errno); break; }
+    if (strcasecmp(de->d_name, leaf)) continue;
+    if (found) { error = darwin::EEXIST_; break; }
+    memcpy(match, de->d_name, len + 1);
+    found = true;
+  }
+  closedir(dir);
+  if (!error && found) {
+    memcpy(leaf, match, len + 1);
+    memcpy(guest + strlen(guest) - len, match, len + 1);
+  }
+  return error;
+}
+
 static int resolve_impl(const char* guest, bool follow_last, char* host_out, char* guest_out,
                         const char* base, bool no_link_anywhere,
                         struct stat* st_out, bool* have_st) {
@@ -482,7 +533,10 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     size_t saved = olen;
     if (!append(out, &olen, pending + pos, n)) return darwin::ENAMETOOLONG_;
     pos = end;
-    if (last && !follow_last) break;
+    // An operation on the leaf itself (rename, unlink, O_EXCL, lstat)
+    // must resolve its spelling but must not follow a final symbolic link.
+    const bool leaf_only = last && !follow_last;
+    if (leaf_only && !folded_leaf(out)) break;
     // A lookup that may pass through no link is left to the walk below, which answers it.
     const bool cacheable = !prefixed && !no_link_anywhere && is_cacheable_system_prefix(out, olen) &&
                            darwin::is_macos_sealed_guest_path(out) &&
@@ -504,7 +558,14 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     }
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
-    if (lstat(tmp, &st) != 0) { parent.slot = nullptr; continue; }  // Apfelkern: never cache misses
+    if (lstat(tmp, &st) != 0) {
+      parent.slot = nullptr;
+      if (errno != ENOENT || !folded_leaf(out)) continue;
+      bool found;
+      if (int e = folded_lookup(tmp, out, n, found)) return e;
+      if (!found || lstat(tmp, &st) != 0) continue;
+    }
+    if (leaf_only) break;
     if (!S_ISLNK(st.st_mode)) {
       if (!S_ISDIR(st.st_mode)) parent.slot = nullptr;  // Apfelkern
       if (cacheable && !last && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);

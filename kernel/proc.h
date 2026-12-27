@@ -17,6 +17,7 @@ void init_first(int32_t pid);
 void app_exit_fence();
 void app_exit_phase(int phase);  // Apfelkern: diagnostic lab marker only
 int32_t self_pid();
+int self_slot();
 void finish_reboot();  // Apfelkern: accepted launchd reboot only
 
 // A kernel object shared by every process, created in the first one (names are fixed in
@@ -44,6 +45,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
+trap::Sys wait_for_event(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route = 1);
 // Apfelkern: record service activity and select the signal for a termination request.
 trap::Sys process_activity(trap::Ctx& c, int32_t pid, int operation, uint32_t flags, bool terminate, int route = 7);
@@ -168,6 +170,7 @@ struct Info {
   int32_t ppid;
   Cred cred;
   bool exited;
+  int slot, host;  // Internal lookup only, never copied to guest memory.
 };
 bool info_of_pid(int32_t pid, Info* out);
 trap::Sys suspend_resume(int32_t pid, bool suspend);

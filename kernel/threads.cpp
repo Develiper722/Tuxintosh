@@ -38,6 +38,10 @@ long futex(void* addr, int op, int val, const struct timespec* ts = nullptr) {
 }
 
 struct Worker;
+// start_worker runs under g_wq_lock, but a detached worker may not yet
+// have registered its ThreadHost when the exec thread takes that lock.
+std::atomic<unsigned> g_starting_workers{0};
+bool g_exec_closing = false;  // g_wq_lock
 thread_local Worker* t_worker = nullptr;
 
 // Apfelkern: Darwin sys/signal.h workq_threadmask. A new workqueue
@@ -75,11 +79,14 @@ void* host_thread_main(void* arg) {
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
   if (s.worker) {
+    g_starting_workers.fetch_sub(1, std::memory_order_release);
+    check_exec_retirement();
     t_worker = s.worker;
     // A new workqueue thread: build its upcall here, where waiting is allowed.
     bool first = true;
     while (!wq_start_regs(s.worker, s.kevent_flags, &s.regs)) {
       park_until_request(s.worker);
+      check_exec_retirement();
       sync_worker_port(th, s.worker);
       first = false;
       s.kevent_flags = 0;
@@ -91,6 +98,7 @@ void* host_thread_main(void* arg) {
   *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
   // Apfelkern: thread_info and pthread_join can run as soon as creation returns.
   if (s.ready) sem_post(s.ready);
+  check_exec_retirement();
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -243,6 +251,7 @@ Worker* new_worker() {
 
 // Called with g_wq_lock held: hands the request to an idle worker or starts one.
 void start_worker(const Request& rq) {
+  if (g_exec_closing) return;
   bool constrained = is_constrained(rq);
   if (constrained && g_constrained >= kMaxConstrained) {
     if (g_npending < kMaxPending) g_pending[g_npending++] = rq;
@@ -280,7 +289,12 @@ void start_worker(const Request& rq) {
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
-  if (create_host_thread(&t, &attr, host_thread_main, s) != 0) logf("ikernel: workqueue: thread failed");
+  g_starting_workers.fetch_add(1, std::memory_order_relaxed);
+  if (create_host_thread(&t, &attr, host_thread_main, s) != 0) {
+    g_starting_workers.fetch_sub(1, std::memory_order_release);
+    delete s;
+    logf("ikernel: workqueue: thread failed");
+  }
   pthread_attr_destroy(&attr);
   ILOG(kTrap, "  workq: new worker port %#x flags %#x", init_port, rq.upcall_flags);
 }
@@ -336,7 +350,8 @@ void park_until_request(Worker* w) {
     w->next_idle = g_idle;
     g_idle = w;
   }
-  while (w->wake.load(std::memory_order_acquire) == 0) futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  while (w->wake.load(std::memory_order_acquire) == 0 && !retiring_on_exec())
+    futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
 }
 
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
@@ -391,6 +406,7 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     w->serving_wl = 0;
     while (true) {
       park_until_request(w);
+      if (retiring_on_exec()) return false;
       sync_worker_port(c.th, w);
       if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
     }
@@ -408,6 +424,7 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
   }
   while (true) {
     park_until_request(w);
+    if (retiring_on_exec()) return false;
     sync_worker_port(c.th, w);
     if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
   }
@@ -438,10 +455,13 @@ trap::Sys preserve_worker_signals(uint32_t mask) {
   return trap::Sys::ok();
 }
 
-void reset_after_fork() {
+void reset_after_fork(bool forked) {
   t_worker = nullptr;
   g_preserved_signals.store(0, std::memory_order_relaxed);  // Apfelkern
-  new (&g_wq_lock) Lock();
+  if (forked) new (&g_wq_lock) Lock();
+  Hold h(g_wq_lock);
+  g_starting_workers.store(0);
+  g_exec_closing = false;
   g_idle = nullptr;
   g_nworkers = 0;
   g_constrained = 0;
@@ -449,11 +469,16 @@ void reset_after_fork() {
   g_kevent_requested[0].store(false);
   g_kevent_requested[1].store(false);
   g_manager_busy.store(false);  // The parent's event manager cannot collect for the child.
-  threads_retired_reset();
+  if (forked) threads_retired_reset();
 }
 
 void kill_others() {
-  ILOG(kMissing, "execve: other threads of the old image are not stopped");
+  {
+    Hold h(g_wq_lock);
+    g_exec_closing = true;
+  }
+  while (g_starting_workers.load(std::memory_order_acquire)) sched_yield();
+  retire_exec_peers();
 }
 
 void kevent_request(bool manager) {
@@ -535,6 +560,7 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
     ipc::port_deallocate(static_cast<uint32_t>(a[2]));
   }
   if (gettid() == getpid()) {
+    thread_retire();
     // The main thread (dispatch_main): a host leader that exits turns the process into
     // a zombie in /proc while its threads run on. Park it instead.
     while (true) pause();

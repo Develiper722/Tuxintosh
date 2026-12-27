@@ -27,9 +27,9 @@ target_link_options(p0probe PRIVATE ${APFELKERN_LINK})
 # arch/x86_64, and kept as the reference for merges) and isa_compat.cpp (arm64 only).
 add_executable(ikernel
   main.cpp log.cpp darwin.cpp vm.cpp loader.cpp path.cpp identity.cpp signals.cpp
-  bsd.cpp bsd_lock.cpp bsd_fd.cpp bsd_sysctl.cpp bsd_proc.cpp bsd_fs.cpp bsd_net.cpp
+  bsd.cpp bsd_lock.cpp bsd_fd.cpp bsd_sysctl.cpp bsd_proc.cpp guest_tcp.cpp bsd_fs.cpp bsd_net.cpp
   bsd_if.cpp bsd_misc.cpp bsd_aio.cpp codesign.cpp mach.cpp mig.cpp ipc.cpp iosurface.cpp gpu.cpp
-  shm.cpp proc.cpp memobj.cpp iokit.cpp battery.cpp torch.cpp hostlink.cpp threads.cpp
+  shm.cpp sysv_sem.cpp proc.cpp memobj.cpp iokit.cpp battery.cpp torch.cpp hostlink.cpp threads.cpp
   kevent.cpp
   arch/x86_64/trap.cpp arch/x86_64/commpage.cpp arch/x86_64/entry.S arch/x86_64/hostnet.cpp
   arch/x86_64/fsevents.cpp arch/x86_64/hosttime.cpp arch/x86_64/rootless.cpp arch/x86_64/script.cpp arch/x86_64/mappedpath.cpp arch/x86_64/sidt.cpp arch/x86_64/cloexec.cpp

@@ -34,7 +34,7 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a);
 
 // In a new process (fork) or after exec: forget the workqueue and workers of
 // the old image (their host threads are gone).
-void reset_after_fork();
+void reset_after_fork(bool forked = true);
 // exec: other guest threads of the process end.
 void kill_others();
 

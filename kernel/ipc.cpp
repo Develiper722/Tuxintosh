@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <vector>
 #include <ctime>
 
@@ -1308,9 +1310,44 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   return meta;
 }
 
-// Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
-// buffer, map/copy OOL buffers, and free arena storage.
-void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options) {
+// After prepare_copyout_msg the descriptors contain receiver names, not port
+// IDs. Unwind only the references added by this delivery (a send can have
+// merged into a name the receiver already owned).
+void discard_copyout_rights(const Msg* m, const CopyoutMeta& meta) {
+  auto discard = [](uint32_t name, uint8_t right) {
+    if (!name || name == kDead) return;
+    if (right == R_RECEIVE) port_mod_refs(name, 1, -1);
+    else if (right == R_SEND || right == R_SEND_ONCE) port_deallocate(name);
+  };
+  discard(meta.reply_name, m->reply_right);
+  for (uint32_t i = 0; i < m->ndesc; ++i) {
+    const Desc& d = m->descs[i];
+    if (d.type == 0 || d.type == 4) discard(d.port, d.right);
+    else if (d.type == 2)
+      for (uint32_t k = 0; k < d.count; ++k) discard(d.ports[k], d.rights[k]);
+  }
+}
+
+// Phase 2 runs without the IPC lock. The receive buffer may have disappeared
+// during the wait. Assemble one packet locally, then use a checked guest write
+// for the entire message and trailer. Keep small replies on the host stack.
+uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* buf, uint64_t options,
+                            DeallocList& mappings) {
+  uint8_t local[512];
+  const size_t bytes = static_cast<size_t>(meta.size) + trailer_size(options);
+  std::unique_ptr<uint8_t[]> large;
+  if (bytes > sizeof local) {
+    large.reset(new (std::nothrow) uint8_t[bytes]);
+    if (!large) return MACH_RCV_BODY_ERROR | MACH_MSG_VM_KERNEL;
+  }
+  auto* out = large ? large.get() : local;
+  auto map_data = [&](uint64_t& addr, const void* data, uint64_t len) {
+    if (!len) return true;
+    if (vm::map_anon(&addr, len, 0, 1, 3) != 0) return false;
+    mappings.add(addr, len);
+    memobj::note_region(addr, len);
+    return trap::copy_out(addr, data, len);
+  };
   uint32_t bits = m->bits | (static_cast<uint32_t>(m->dest_right) << 8) |
                   (meta.reply_name ? m->reply_right : 0);
   uint32_t h[6] = {bits, meta.size, meta.reply_name, meta.local_name, 0, m->id};
@@ -1336,10 +1373,7 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
         }
       } else if (d.type == 1 || d.type == 3) {
         uint64_t addr = 0;
-        if (d.size) {
-          if (vm::map_anon(&addr, d.size, 0, 1, 3) == 0) memobj::note_region(addr, d.size);
-          memcpy(reinterpret_cast<void*>(addr), d.data, d.size);
-        }
+        if (!map_data(addr, d.data, d.size)) return MACH_RCV_BODY_ERROR | MACH_MSG_VM_SPACE;
         uint32_t sz = static_cast<uint32_t>(d.size);
         memcpy(raw, &addr, 8);
         raw[8] = d.copy == 1;  // deallocate: a virtual copy belongs to the receiver
@@ -1348,10 +1382,7 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
         memcpy(raw + 12, &sz, 4);
       } else if (d.type == 2) {
         uint64_t addr = 0;
-        if (d.count) {
-          vm::map_anon(&addr, d.count * 4ull, 0, 1, 3);
-          memcpy(reinterpret_cast<void*>(addr), d.ports, d.count * 4ull);
-        }
+        if (!map_data(addr, d.ports, d.count * 4ull)) return MACH_RCV_BODY_ERROR | MACH_MSG_VM_SPACE;
         memcpy(raw, &addr, 8);
         raw[10] = d.count ? d.rights[0] : R_SEND;
         raw[11] = 2;
@@ -1383,6 +1414,7 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
   }
   memcpy(tr + 52, &meta.context, 8);
   memcpy(out + meta.size, tr, tsize);
+  if (!trap::copy_out(reinterpret_cast<uint64_t>(buf), out, bytes)) return MACH_RCV_INVALID_DATA;
   if (log_on(Log::kTrap)) {
     char hex[3 * 160 + 1] = {};
     uint32_t nshow = meta.size < 160 ? meta.size : 160;
@@ -1408,7 +1440,7 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
       (void)key;
     }
   }
-  free_msg_storage(m);
+  return MACH_MSG_SUCCESS;
 }
 
 uint32_t ready_port(uint32_t name, bool* bad) {
@@ -1436,8 +1468,10 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
   }
   while (true) {
     uint32_t seq = 0;
+    if (retiring_on_exec()) return MACH_RCV_INTERRUPTED;
     Port* waitp_ptr = nullptr;
     Msg* got = nullptr;
+    uint32_t retry_size = 0, retry_name = 0;
     CopyoutMeta meta{};
     {
       IpcHold h;
@@ -1457,25 +1491,18 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           uint32_t idx = rev(g_task)[id];
           *out_member = idx ? name_of(idx) : name;
         }
-        if (need > cap) {
-          if (options & 0x4 /*MACH_RCV_LARGE*/) {
-            // The message stays queued. The header gets the size to come back with
-            // (trailer included) and, with MACH_RCV_LARGE_IDENTITY, the name of the
-            // port it waits on: a receiver on a port set retries on that port.
-            if (cap >= 8) memcpy(buf + 4, &need, 4);
-            if ((options & 0x8) && cap >= 16) {
-              uint32_t idx = rev(g_task)[id];
-              uint32_t on = idx ? name_of(idx) : 0;
-              memcpy(buf + 12, &on, 4);
-            }
-            *out_size = need;
-            if (out_more) *out_more = true;
-            return MACH_RCV_TOO_LARGE;
-          }
+        if (need > cap && (options & 0x4 /*MACH_RCV_LARGE*/)) {
+          // Snapshot the retry fields while the message is still queued.
+          // Writes to guest memory happen only after dropping the IPC lock.
+          retry_size = need;
+          const uint32_t idx = rev(g_task)[id];
+          retry_name = idx ? name_of(idx) : 0;
+          *out_size = need;
+          if (out_more) *out_more = true;
+        } else {
           p.head = m->next;
           if (!p.head) p.tail = nullptr;
           --p.count;
-          consume_destination_send(m, id);  // Apfelkern: irrevocable discard.
           if (out_more) {
             bool more = p.head != nullptr;
             if (!more && e->pset) {
@@ -1485,24 +1512,15 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
             }
             *out_more = more;
           }
-          destroy_msg(m);
-          return MACH_RCV_TOO_LARGE;
-        }
-        p.head = m->next;
-        if (!p.head) p.tail = nullptr;
-        --p.count;
-        if (out_more) {
-          bool more = p.head != nullptr;
-          if (!more && e->pset) {
-            const Port& s = g->ports[e->port];
-            for (uint32_t i = 0; i < s.nmembers; ++i)
-              if (g->ports[s.members[i]].head) { more = true; break; }
+          if (need > cap) {
+            consume_destination_send(m, id);
+            destroy_msg(m);
+            return MACH_RCV_TOO_LARGE;
           }
-          *out_more = more;
+          meta = prepare_copyout_msg(m, id);
+          *out_size = meta.size;
+          got = m;
         }
-        meta = prepare_copyout_msg(m, id);
-        *out_size = meta.size;
-        got = m;
       } else {
         if (out_more) *out_more = false;
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
@@ -1512,8 +1530,24 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
       }
     }
+    if (retry_size) {
+      const uint64_t dst = reinterpret_cast<uint64_t>(buf);
+      if (cap >= 8 && !trap::copy_out(dst + 4, &retry_size, sizeof retry_size))
+        return MACH_RCV_INVALID_DATA;
+      if ((options & 0x8 /*MACH_RCV_LARGE_IDENTITY*/) && cap >= 16 &&
+          !trap::copy_out(dst + 12, &retry_name, sizeof retry_name)) return MACH_RCV_INVALID_DATA;
+      return MACH_RCV_TOO_LARGE;
+    }
     if (got) {
-      finish_copyout_msg(got, meta, buf, options);
+      DeallocList mappings;
+      uint64_t result = finish_copyout_msg(got, meta, buf, options, mappings);
+      if (result) {
+        mappings.run();
+        discard_copyout_rights(got, meta);
+        *out_size = 0;
+      }
+      free_msg_storage(got);
+      if (result) return result;
       if (meta.io_interest) {
         IpcHold h;
         activate_io_interest(meta.io_interest);
@@ -2363,6 +2397,7 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
         if (claimed) p->el_waiting = false;
         return kr;
       };
+      if (retiring_on_exec()) return done(14);
       if (!p->el_peer) return done(37);  // the eventlink ended
       if (!waited) {
         if (p->el_assoc == kEventlinkNoThread) return 4;  // KERN_INVALID_ARGUMENT

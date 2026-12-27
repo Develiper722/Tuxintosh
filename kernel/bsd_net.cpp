@@ -34,6 +34,7 @@
 #include "necp_dns.h"  // Apfelkern: real Linux DNS state for NECP clients.
 #include "darwin.h"
 #include "gen/trap_names.inc"
+#include "guest_tcp.h"
 #include "identity.h"
 #include "kevent.h"
 #include "log.h"
@@ -1235,13 +1236,16 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   int flags = fcntl(fd, F_GETFL);
   if (flags >= 0 && (flags & O_NONBLOCK)) fcntl(conn, F_SETFL, fcntl(conn, F_GETFL) | O_NONBLOCK);
   if (dst) peer.write(gp<void>(dst), gp<uint32_t>(len));
+  guest_tcp::opened(conn);
   return Sys::ok(static_cast<uint64_t>(conn));
 }
 
 Sys connect_socket(int fd, Address& dst) {
   Sys result = host(connect(fd, dst.ptr(), dst.len));
-  if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
-  else kevent::socket_ready(fd);
+  if (!result.err || result.err == d::EINPROGRESS_) {
+    kevent::socket_connecting(fd);
+    if (loopback(dst.storage)) guest_tcp::opened(fd);
+  } else kevent::socket_ready(fd);
   return result;
 }
 
@@ -2345,6 +2349,7 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
 }
 
 void net_fd_closed(int fd) {
+  guest_tcp::closing(fd);
   packet_info::assign(fd, 0);  // Apfelkern: forget datagram flags on reuse.
   set_inert_ctl(fd, false);
   ctl_close(fd);
@@ -2366,6 +2371,7 @@ void net_fd_closed(int fd) {
 }
 
 void necp_duplicated(int from, int to, bool clofork) {
+  guest_tcp::duplicated(from, to);
   packet_info::assign(to, packet_info::flags(from));  // Apfelkern: preserve receive flags.
   if (!g_has_necp || from == to) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
@@ -2610,6 +2616,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         r = n == B_getpeername ? getpeername(fd, addr.ptr(), &addr.len)
                               : getsockname(fd, addr.ptr(), &addr.len);
       }
+      // A nonblocking connect may have completed since connectx returned.
+      if (r == 0 && n == B_getpeername && loopback(addr.storage)) guest_tcp::opened(fd);
       if (r >= 0 && dst) addr.write(gp<void>(dst), gp<uint32_t>(len));
       *out = host(r);
       return true;
@@ -2700,6 +2708,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     }
     case B_listen:
       *out = listen_socket(fd, static_cast<int>(a[1]));
+      if (!out->err) guest_tcp::opened(fd, true);
       if (!out->err) kevent::socket_ready(fd);
       return true;
     case B_accept: case B_accept_nocancel: *out = accept_socket(fd, a[1], a[2]); return true;

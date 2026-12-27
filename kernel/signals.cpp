@@ -32,6 +32,7 @@
 #include "darwin.h"
 #include "isa_compat.h"
 #include "kevent.h"
+#include "ipc.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -96,7 +97,7 @@ static bool is_deliverable_darwin_sig(int dsig) {
 
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
-      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal)
+      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal || lsig == kExecSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -109,6 +110,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kExecSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -127,6 +129,7 @@ static void dump_signal_mask(int how) {
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kExecSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
@@ -205,11 +208,11 @@ void park(ThreadHost* th, ucontext_t* uc) {
     th->stopped_uc = uc;
     __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
     futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
-    for (int32_t c; (c = load(&th->suspend_count)) > 0;) futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+    for (int32_t c; (c = load(&th->suspend_count)) > 0 && !retiring_on_exec();) futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
     __atomic_store_n(&th->stopped, 0, __ATOMIC_SEQ_CST);
     // A suspend between the count reaching 0 and `stopped` clearing saw the thread stopped:
     // it stays so.
-    if (load(&th->suspend_count) == 0) break;
+    if (load(&th->suspend_count) == 0 || retiring_on_exec()) break;
   }
   errno = saved;
 }
@@ -743,14 +746,33 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
 // The system call a thread is in: entered, and left (where it stops if suspended meanwhile).
 // call_state is 1 in a call, 2 once a suspender has taken the call's registers as the
 // thread's (the thread is then stopped without a signal, which would interrupt the call).
+// Only leave a host thread at a guest boundary, outside the kernel's locks.
+// A blocked syscall may first need to release waiters or other resources.
+[[noreturn]] void leave_old_image(ThreadHost* th) {
+  const uint32_t port = __atomic_exchange_n(&th->thread_port, 0, __ATOMIC_ACQ_REL);
+  if (port && th->thread_port_key &&
+      ipc::kobject_key(port, mig::Kobj::kThread) == th->thread_port_key) {
+    ipc::kobject_destroy(port);
+    ipc::port_deallocate(port);
+  }
+  thread_retire();
+  if (gettid() == getpid()) for (;;) pause();
+  pthread_exit(nullptr);
+}
+
 inline void call_enter(ThreadHost* th, ucontext_t* uc) {
+  if (__builtin_expect(__atomic_load_n(&th->retiring_image, __ATOMIC_ACQUIRE), 0)) leave_old_image(th);
   th->in_call = uc;
   __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
 }
 
 inline void call_leave(ThreadHost* th, ucontext_t* uc) {
+  if (__builtin_expect(__atomic_load_n(&th->retiring_image, __ATOMIC_ACQUIRE), 0)) leave_old_image(th);
   int32_t was = __atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST);
-  if (__builtin_expect(was == 2 || load(&th->suspend_count) > 0, 0)) park(th, uc);
+  if (__builtin_expect(was == 2 || load(&th->suspend_count) > 0, 0)) {
+    park(th, uc);
+    check_exec_retirement();
+  }
   th->in_call = nullptr;
   // Fast path after the SEQ_CST exchange above: skip atomic RMWs and signal delivery when
   // no pending signal, autoreap state, or syscall restart/sigsuspend restore is active.
@@ -1123,6 +1145,42 @@ void thread_retire() {
   if (g_nretired < kMaxRetired) g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), static_cast<int32_t>(gettid())};
 }
 
+void check_exec_retirement() {
+  if (retiring_on_exec()) leave_old_image(g_tls_th);
+}
+
+bool retiring_on_exec() {
+  return g_tls_th && __atomic_load_n(&g_tls_th->retiring_image, __ATOMIC_ACQUIRE);
+}
+
+// A Mach receive can be sleeping on an old stack at exec. Stop it *before*
+// replacing mappings, even when the new image later reuses the same addresses.
+// Only guest threads are in g_live. Internal timer and service threads survive.
+void retire_exec_peers() {
+  for (unsigned pass = 0; pass < 500; ++pass) {
+    unsigned peers = 0;
+    {
+      RetiredHold h;
+      for (auto& slot : g_live) {
+        ThreadHost* th = slot.load(std::memory_order_acquire);
+        if (!th || th == g_tls_th || th->host_tid == gettid()) continue;
+        __atomic_store_n(&th->retiring_image, 1, __ATOMIC_RELEASE);
+        ++peers;
+        syscall(SYS_tgkill, getpid(), th->host_tid, kExecSignal);
+      }
+    }
+    if (!peers) return;
+    // Retry if the first interrupt landed just before a blocking wait.
+    struct timespec nap{0, 1000000};
+    nanosleep(&nap, nullptr);
+  }
+  // Exec is committed and some peers may already have exited. Never
+  // replace memory underneath a kernel call still using the previous image.
+  logf("ikernel: exec: guest thread failed to retire (%s)", g_exe_path);
+  proc::on_exit(127 << 8);
+  _exit(127);
+}
+
 void threads_retired_reset() {
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
@@ -1159,6 +1217,7 @@ ThreadHost* thread_prepare() {
   asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
   th->host_tpidr = tpidr;
 #endif
+  th->retiring_image = 0;
   th->host_tid = static_cast<int32_t>(gettid());
   th->suspend_count = 0;
   th->stopped = 0;
@@ -1218,7 +1277,9 @@ ThreadHost* current_thread() {
 void log_guest_frames(uint64_t fp) {
   // Frame-pointer walk through guest frames.
   for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
-    uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
+    uint64_t f[2];
+    if (!trap::copy_in(f, fp, sizeof f)) break;
+    uint64_t next = f[0], ret = f[1];
 #ifdef __x86_64__
     logf("  frame %2d %#llx", i, (unsigned long long)ret);  // Apfelkern: no signature bits to drop
 #else
@@ -1231,8 +1292,8 @@ void log_guest_frames(uint64_t fp) {
 
 namespace {
 
-// Reads guest memory that may not be mapped: false where any of it is not.
-bool read_guest(uint64_t addr, void* out, size_t n) {
+// Read a diagnostic frame or image without taking another fault in the signal handler.
+bool read_for_log(uint64_t addr, void* out, size_t n) {
   iovec local = {out, n}, remote = {reinterpret_cast<void*>(addr), n};
   return process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) ==
          static_cast<ssize_t>(n);
@@ -1244,7 +1305,7 @@ void read_guest_string(uint64_t addr, char* out, size_t cap) {
   while (n + 1 < cap) {
     // To the end of the page, so that a string that ends before unmapped memory is read.
     size_t want = std::min<size_t>(cap - 1 - n, vm::kPage - (addr + n) % vm::kPage);
-    if (!read_guest(addr + n, out + n, want)) break;
+    if (!read_for_log(addr + n, out + n, want)) break;
     if (void* nul = memchr(out + n, 0, want)) {
       n = static_cast<char*>(nul) - out;
       break;
@@ -1266,15 +1327,15 @@ void read_guest_string(uint64_t addr, char* out, size_t cap) {
 void log_crash_messages() {
   const uint64_t base = loader::g_cache.base;
   uint32_t images[2];  // imagesOffset, imagesCount
-  if (!base || !read_guest(base + 0x1c0, images, sizeof images) || images[1] > 20000) return;
+  if (!base || !read_for_log(base + 0x1c0, images, sizeof images) || images[1] > 20000) return;
   for (uint32_t i = 0; i < images[1]; ++i) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
-    if (!read_guest(base + images[0] + i * sizeof info, &info, sizeof info)) return;
+    if (!read_for_log(base + images[0] + i * sizeof info, &info, sizeof info)) return;
     uint32_t mh[8];  // mach_header_64: magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds
-    if (!read_guest(info.address, mh, sizeof mh) || mh[0] != 0xfeedfacf || mh[5] > (1u << 20)) continue;
+    if (!read_for_log(info.address, mh, sizeof mh) || mh[0] != 0xfeedfacf || mh[5] > (1u << 20)) continue;
     static uint8_t cmds[1u << 16];
     const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
-    if (!read_guest(info.address + sizeof mh, cmds, size)) continue;
+    if (!read_for_log(info.address + sizeof mh, cmds, size)) continue;
     for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
       uint32_t cmd, len;
       memcpy(&cmd, cmds + at, 4);
@@ -1288,7 +1349,7 @@ void log_crash_messages() {
           if (strncmp(reinterpret_cast<const char*>(sect), "__crash_info", 16) != 0) continue;
           uint64_t addr, fields[5];
           memcpy(&addr, sect + 32, 8);
-          if (!read_guest(addr, fields, sizeof fields)) continue;
+          if (!read_for_log(addr, fields, sizeof fields)) continue;
           static const char* const kNames[] = {nullptr, "message", "signature", "backtrace", "message 2"};
           for (int f = 1; f < 5; ++f) {
             if (!fields[f]) continue;
@@ -1560,6 +1621,13 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     }
   }
 #endif
+  if (sig == kExecSignal) {
+    if (retiring_on_exec()) {
+      if (vm::in_guest(pc)) leave_old_image(g_tls_th);
+      kevent::interrupt_wait();
+    }
+    return;
+  }
   if (sig == kDumpSignal) {
     dump_guest_threads(si, uc);
     return;
@@ -1569,7 +1637,10 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // takes the call's registers (call_state); elsewhere (on the way in or out of a call)
     // the suspender sends again.
     ThreadHost* th = current_thread();
-    if (th && vm::in_guest(pc)) stop_if_suspended(th, uc);
+    if (th && vm::in_guest(pc)) {
+      stop_if_suspended(th, uc);
+      check_exec_retirement();
+    }
     return;
   }
   if (int dsig = deliverable_linux_to_darwin(sig)) {
@@ -1660,7 +1731,9 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     uint64_t fp = UC_FP(uc);
     for (int i = 0; i < 12 && fp && !(fp & 7); ++i) {
       uint64_t f[2];
-      memcpy(f, reinterpret_cast<void*>(fp), 16);
+      // Optimized code can use the frame register as a general-purpose register.
+      // Stop the walk if it is not a readable host frame.
+      if (!read_for_log(fp, f, sizeof f)) break;
       logf("  host frame %d %#llx", i, (unsigned long long)f[1]);
       if (f[0] <= fp) break;
       fp = f[0];
@@ -1800,6 +1873,9 @@ void install_signal_handlers() {
   sigemptyset(&sa.sa_mask);
   for (int s : {SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE})
     if (sigaction(s, &sa, nullptr) != 0) fatal("sigaction %d", s);
+  sa.sa_flags &= ~SA_NODEFER;
+  if (sigaction(kExecSignal, &sa, nullptr) != 0) fatal("sigaction %d", kExecSignal);
+  sa.sa_flags |= SA_NODEFER;
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
@@ -1997,7 +2073,7 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
   apply_darwin_mask_to_sigset(dmask, &lmask);
   g_sigsuspend_waiters.fetch_add(1, std::memory_order_seq_cst);
   int result = d::EINTR_;
-  for (;;) {
+  while (!retiring_on_exec()) {
     const int32_t observed = load(&g_sigwait_sequence);
     if (g_need_reap_children.exchange(false, std::memory_order_acq_rel) ||
         (g_sigchld_autoreap.load(std::memory_order_acquire) &&
@@ -2216,7 +2292,7 @@ int guest_sigwait(ThreadHost* th, uint32_t mask, int* result) {
   if (error) return d::err(error);
   const timespec recheck{0, 100000000};
   int found = 0;
-  for (;;) {
+  while (!retiring_on_exec()) {
     uint32_t pending = g_pending_guest_sigs.load(std::memory_order_acquire);
     if (th) pending |= thread_pending(th);
     for (uint32_t avail = pending & selected; avail; avail &= avail - 1) {
@@ -2251,6 +2327,7 @@ int guest_sigwait(ThreadHost* th, uint32_t mask, int* result) {
 }
 
 bool guest_signal_has_pending(ThreadHost* th) {
+  if (th && __atomic_load_n(&th->retiring_image, __ATOMIC_ACQUIRE)) return true;
   if (exiting(th)) return false;  // Apfelkern
   uint32_t mask = th ? th->guest_sigmask : 0;
   uint32_t th_pend = th ? thread_pending(th) : 0;
@@ -2290,6 +2367,14 @@ void guest_signals_on_fork(ThreadHost* th) {
   g_need_reap_children.store(false, std::memory_order_relaxed);
   memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
+    // A forked task has a new thread port. A suspension held by a
+    // parent's peer cannot follow it here. The separate process-level
+    // POSIX_SPAWN_START_SUSPENDED gate remains in effect.
+    th->suspend_count = 0;
+    th->stopped = 0;
+    th->stopped_uc = nullptr;
+    if (th->call_state == 2) th->call_state = 1;
+    th->retiring_image = 0;
     // Apfelkern: fork/exec preserve the ordinary mask, not a parent's exit state.
     if (__atomic_exchange_n(&th->exiting, 0, __ATOMIC_ACQ_REL)) sync_host_sigmask(th->guest_sigmask);
     th->pending_sigs = 0;

@@ -130,6 +130,31 @@ const Mount kIntelMacMounts[] = {
     {"/Volumes/Linux", "linuxfs", "Linux", 0x8 | 0x10 | 0x1000, path::kLinuxFsid},
 };
 
+// NSURL discovers volume capabilities by looking up the root for the
+// file's fsid. Use hidden subvolumes for the case-folded trees, so this
+// capability never leaks to the shared Linux mount or the rest of Data.
+constexpr int32_t kFoldedBase = 0x10000c1;
+constexpr bool folded_id(int32_t id) {
+  return id >= kFoldedBase && id < kFoldedBase + path::kFoldedCount;
+}
+const Mount& folded_mount(int tree) {
+  static constexpr uint32_t flags = 0x1000 | 0x8000 | 0x100000 | 0x800000;
+  static const Mount volumes[] = {
+      {path::kFoldedTrees[0], "apfs", "TuxintoshCase0", flags, kFoldedBase},
+      {path::kFoldedTrees[1], "apfs", "TuxintoshCase1", flags, kFoldedBase + 1},
+  };
+  static_assert(sizeof volumes / sizeof volumes[0] == path::kFoldedCount);
+  return volumes[tree];
+}
+// Only include directories that exist in this boot. A symlink redirects
+// into its target's own volume and never adds a mount for the target.
+bool present_folded_tree(int tree, char* host) {
+  struct stat st;
+  const char* on = path::kFoldedTrees[tree];
+  return !path::resolve(on, false, host, nullptr, nullptr, true) &&
+         !path::in_share(host) && !lstat(host, &st) && S_ISDIR(st.st_mode);
+}
+
 const Mount* active_mounts(int* count) {
   if (d::g_macos_ssv && !strcmp(identity::get().apfs_container, "disk1")) {
     *count = sizeof kIntelMacMounts / sizeof kIntelMacMounts[0] - !*path::linux_host();
@@ -144,6 +169,7 @@ const Mount* active_mounts(int* count) {
 }
 
 const Mount& mount_of(const char* guest) {
+  if (const int tree = path::folded_tree(guest); tree >= 0) return folded_mount(tree);
   int n_mounts = 0;
   const Mount* ms = active_mounts(&n_mounts);
   const Mount* best = &ms[0];
@@ -670,7 +696,10 @@ bool document_volume_fd(int fd) {
 }
 int32_t tracking_mount(const char* file) {
   char guest[path::kMax];
-  return path::to_guest(file, guest) ? mount_dev(guest) : 0;
+  if (!path::to_guest(file, guest)) return 0;
+  // A rename from a staging directory still lives on the same backing Data tree.
+  const int32_t dev = mount_dev(guest);
+  return folded_id(dev) ? apfelkern::macdata::kRoot : dev;
 }
 
 // The caller holds the inode stripe. Older Data trees may already have
@@ -1045,6 +1074,7 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
         case 0x2000: {
           const char* vn = (d::g_macos_ssv && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
           if (mnt.fsid == path::kLinuxFsid) vn = "Linux";
+          if (folded_id(mnt.fsid)) vn = strrchr(mnt.on, '/') + 1;
           if (images::image_id(mnt.fsid)) vn = mnt.on + 9;  // Apfelkern
           o.ref(vn, static_cast<uint32_t>(strlen(vn) + 1));
           break;
@@ -1065,6 +1095,7 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
                               0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 |
                                   0x80000,
                               0, 0, 0xffffffffu, 0xffffffffu, 0, 0};
+          if (folded_id(mnt.fsid)) caps[0] &= ~0x100u;  // CASE_SENSITIVE only
           if (mnt.fsid == path::kLinuxFsid) {
             // The projection has real file data and metadata sidecars, but no
             // hard links, decmpfs, volume rename, extended ACLs or clonefile.
@@ -1733,6 +1764,7 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
 // Returns true if n is one of the calls here, with its result in *out.
 // The mount point of the volume with this fsid (nullptr: none).
 const char* mount_point(int32_t fsid, char* buf) {
+  if (d::g_macos_ssv && folded_id(fsid)) return folded_mount(fsid - kFoldedBase).on;
   if (images::image_id(fsid)) {
     buf[0] = 0;
     images::enumerate([&](const images::Volume& v) {
@@ -1829,6 +1861,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int n_mounts = 0;
       const Mount* ms = active_mounts(&n_mounts);
       if (!a[0]) {
+        if (d::g_macos_ssv)
+          for (int i = 0; i < path::kFoldedCount; ++i)
+            if (present_folded_tree(i, hp)) ++n_mounts;
         images::enumerate([&](const images::Volume&) { ++n_mounts; return true; });
         *out = Sys::ok(static_cast<uint64_t>(n_mounts)); return true;
       }
@@ -1837,6 +1872,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         path::resolve(ms[k].on, true, hp);
         fill_statfs(ms[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
       }
+      if (d::g_macos_ssv)
+        for (int i = 0; i < path::kFoldedCount && k < max; ++i)
+          if (present_folded_tree(i, hp))
+            fill_statfs(folded_mount(i), hp, gp<uint8_t>(a[0] + (k++) * 2168ull));
       if (k < max) images::enumerate([&](const images::Volume& v) {
         if (!path::resolve(v.on, true, hp))
           fill_statfs(image_mount(v), hp, gp<uint8_t>(a[0] + (k++) * 2168ull));
@@ -1963,6 +2002,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~0x6u) ILOG(kMissing, "renameatx_np flags %#x", fl);
+      // Ordinary case-only renames resolve to the same spelling. Restore the
+      // requested leaf while refusing to overwrite a concurrent arrival.
+      if (!lf && !strcmp(hp, hp2) && folded_id(volume_dev(hp))) {
+        if ((e = copy_in_path(a[isat ? 3 : 1], gpath))) { *out = Sys::fail(e); return true; }
+        const char* leaf = strrchr(gpath, '/');
+        leaf = leaf ? leaf + 1 : gpath;
+        char* actual = strrchr(hp2, '/') + 1;
+        if (strcmp(actual, leaf) && !strcasecmp(actual, leaf) && strlen(actual) == strlen(leaf)) {
+          strcpy(actual, leaf);
+          lf = 1u;
+        }
+      }
       *out = rename_files(hp, hp2, lf);  // Apfelkern: preserve tracked identity on replacement.
       if (!out->err && mac_hints) {
         bool moved_dir = remember_moved(hp2);
@@ -2323,6 +2374,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // _PC_LINK_MAX 1, NAME_MAX 4, PATH_MAX 5, PIPE_BUF 6, CASE_SENSITIVE 11, ...
       static const int64_t kVals[] = {0, 32767, 255, 255, 255, 1024, 512, 1, 0, 0, 0, 1, 1, 64};
       int64_t name = static_cast<int64_t>(a[1]);
+      if (d::g_macos_ssv && name == 11 /* _PC_CASE_SENSITIVE */) {
+        if (n == B_fpathconf) e = fd_guest_path(static_cast<int>(a[0]), gpath);
+        else if (!(e = copy_in_path(a[0], hp2))) e = path::resolve(hp2, true, hp, gpath);
+        if (e) { *out = Sys::fail(e); return true; }
+        *out = Sys::ok(path::folded_tree(gpath) < 0);
+        return true;
+      }
       // Apfelkern: the transfer sizes, which XNU answers from the mount's statfs (its I/O size
       // and block size, as statfs64 above gives them). libarchive divides by the alignment:
       // tar -cj ended on a division by 0. Not specific to x86_64: a fix for iDroid too.
@@ -2475,6 +2533,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::ok();
       } else {
         while (true) {
+          if (retiring_on_exec()) { *out = Sys::fail(d::EINTR_); break; }
           uint32_t v = w->load();
           if (v > 0) {
             if (w->compare_exchange_weak(v, v - 1)) { *out = Sys::ok(); break; }

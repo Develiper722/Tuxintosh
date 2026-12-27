@@ -65,6 +65,7 @@ struct ThreadHost {
   uint64_t restart_pstate;
   // Stable IPC key of this thread's kThread port (restores send rights without leaking ports).
   uint64_t thread_port_key;
+  uint8_t retiring_image;  // Set on the other guest threads before exec replaces their address space.
 };
 #ifdef __x86_64__  // Apfelkern: the offsets arch/x86_64/entry.S uses
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 80);
@@ -107,6 +108,9 @@ ThreadHost* thread_prepare();
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
+void retire_exec_peers();
+void check_exec_retirement();
+bool retiring_on_exec();
 void threads_retired_reset();  // in a forked child
 ThreadHost* current_thread();  // valid inside the signal handler
 
@@ -121,6 +125,7 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 // in guest code stands still in kSuspendSignal's handler; one in a system call stands with the
 // call's guest registers and stops where the call returns to guest code, so it never stops
 // inside the kernel holding a lock.
+inline constexpr int kExecSignal = 62;  // interrupt blocking calls only during exec
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);

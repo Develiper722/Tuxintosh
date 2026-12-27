@@ -58,42 +58,20 @@ uint64_t vm_allocate(uint64_t addr_ptr, uint64_t size, uint64_t flags, uint64_t 
 uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
   uint64_t options = a[1];
   ipc::MsgArgs m{};
-  uint64_t aux_rcv = 0;
+  uint64_t aux_rcv = 0, receive_address = 0;
   if (options & 0x100000000ull) {
-    // MACH64_MSG_VECTOR: a[0] -> mach_msg_vector_t[] {data, rcv_addr, send_size, rcv_size};
-    // [0] is the message, [1] auxiliary data (none is ever produced here).
-    uint32_t nsend = static_cast<uint32_t>(a[2] >> 32), nrcv = static_cast<uint32_t>(a[6]);
-    uint32_t n = nsend > nrcv ? nsend : nrcv;
-    uint64_t v0[3];
-    memcpy(v0, reinterpret_cast<void*>(a[0]), 24);
-    m.buf = v0[0];
-    m.send_size = static_cast<uint32_t>(v0[2]);
-    m.rcv_size = static_cast<uint32_t>(v0[2] >> 32);
-    if (n > 1) {
-      uint64_t v1[3];
-      memcpy(v1, reinterpret_cast<void*>(a[0] + 24), 24);
-      aux_rcv = v1[1] ? v1[1] : v1[0];
-      if (static_cast<uint32_t>(v1[2] >> 32) < 8) aux_rcv = 0;
-    }
-    if (v0[1]) {
-      // A separate receive address: send from data, receive there.
-      m.options = options & ~2ull;
-      m.bits = static_cast<uint32_t>(a[2]);
-      m.remote = static_cast<uint32_t>(a[3]);
-      m.local = static_cast<uint32_t>(a[3] >> 32);
-      m.voucher = static_cast<uint32_t>(a[4]);
-      m.id = static_cast<uint32_t>(a[4] >> 32);
-      m.timeout_ms = a[7];
-      if (options & 1) {
-        uint64_t r = ipc::mach_msg(c, m);
-        if (r) return r;
-      }
-      m.options = options & ~1ull;
-      m.buf = v0[1];
-      m.rcv_name = static_cast<uint32_t>(a[5] >> 32);
-      if (aux_rcv) memset(reinterpret_cast<void*>(aux_rcv), 0, 8);
-      return (options & 2) ? ipc::mach_msg(c, m) : 0;
-    }
+    // MACH64_MSG_VECTOR: a[0] -> mach_msg_vector_t[] {data, rcv_addr, send_size, rcv_size}.
+    // Snapshot the vectors once. A send-only vector never supplies a receive buffer.
+    const uint32_t nrcv = (options & 2) ? static_cast<uint32_t>(a[6]) : 0;
+    uint64_t v[2][3];
+    if (!copy_in(v, a[0], nrcv > 1 ? sizeof v : sizeof v[0]))
+      return options & 1 ? ipc::MACH_SEND_INVALID_DATA : ipc::MACH_RCV_INVALID_DATA;
+    m.buf = v[0][0];
+    m.send_size = static_cast<uint32_t>(v[0][2]);
+    m.rcv_size = static_cast<uint32_t>(v[0][2] >> 32);
+    if (nrcv) receive_address = v[0][1];
+    if (nrcv > 1 && static_cast<uint32_t>(v[1][2] >> 32) >= 8)
+      aux_rcv = v[1][1] ? v[1][1] : v[1][0];
   } else {
     m.buf = a[0];
     m.send_size = static_cast<uint32_t>(a[2] >> 32);
@@ -107,7 +85,16 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
   m.id = static_cast<uint32_t>(a[4] >> 32);
   m.rcv_name = static_cast<uint32_t>(a[5] >> 32);
   m.timeout_ms = a[7];
-  if (aux_rcv) memset(reinterpret_cast<void*>(aux_rcv), 0, 8);  // no auxiliary data
+  if (receive_address || aux_rcv) {
+    if (options & 1) {
+      m.options = options & ~2ull;
+      if (uint64_t r = ipc::mach_msg(c, m)) return r;
+    }
+    m.options = options & ~1ull;
+    if (receive_address) m.buf = receive_address;
+    const uint64_t empty = 0;  // no auxiliary data
+    if (aux_rcv && !copy_out(aux_rcv, &empty, sizeof empty)) return ipc::MACH_RCV_INVALID_DATA;
+  }
   return ipc::mach_msg(c, m);
 }
 
@@ -215,12 +202,17 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       // mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
       ipc::MsgArgs m{};
       m.options = static_cast<uint32_t>(a[1]);
-      m.bits = get<uint32_t>(a[0]);
+      // A receive-only buffer need not contain a readable message header.
+      if (m.options & 1) {
+        uint32_t header[6];
+        if (!copy_in(header, a[0], sizeof header)) return ipc::MACH_SEND_INVALID_DATA;
+        m.bits = header[0];
+        m.remote = header[2];
+        m.local = header[3];
+        m.voucher = header[4];
+        m.id = header[5];
+      }
       m.send_size = static_cast<uint32_t>(a[2]);
-      m.remote = get<uint32_t>(a[0] + 8);
-      m.local = get<uint32_t>(a[0] + 12);
-      m.voucher = get<uint32_t>(a[0] + 16);
-      m.id = get<uint32_t>(a[0] + 20);
       m.buf = a[0];
       m.rcv_size = static_cast<uint32_t>(a[3]);
       m.rcv_name = static_cast<uint32_t>(a[4]);
