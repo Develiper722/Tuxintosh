@@ -1,0 +1,40 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check idle catalog reclamation against a disposable SQLite database."""
+from pathlib import Path
+import runpy,sqlite3
+from unittest.mock import patch
+ns=runpy.run_path(str(Path(__file__).resolve().parent/'linux-search.py'))
+IdlePages=ns['IdlePages']
+class NoTrim:pass
+db=sqlite3.connect(':memory:')
+db.execute('CREATE TABLE results(t TEXT)')
+db.executemany('INSERT INTO results VALUES (?)',[(f'row-{i}',) for i in range(128)])
+db.commit()
+calls=[]
+db.set_trace_callback(calls.append)
+def trims():return sum(sql=='PRAGMA shrink_memory' for sql in calls)
+with patch.dict(IdlePages.release.__globals__,LIBC=NoTrim()),patch('time.monotonic') as mono:
+    mono.return_value=0
+    p=IdlePages();p.activity(1023)
+    mono.return_value=23;p.release(db)
+    assert trims()==0
+    p.activity(1)
+    mono.return_value=29;p.release(db)
+    p.activity()
+    mono.return_value=36;p.release(db)
+    assert trims()==0
+    db.execute('BEGIN')
+    mono.return_value=38;p.release(db)
+    assert trims()==0
+    db.rollback()
+    p.release(db)
+    assert trims()==1
+    mono.return_value=2400
+    for i in range(100):p.release(db)
+    assert trims()==1
+    p.activity(1024)
+    mono.return_value=2408;p.release(db)
+    assert trims()==2
+    assert db.execute('SELECT count(*) FROM results').fetchone()[0]==128
+    print('PASS small-batch threshold, postponement, live transaction, single release after idle, rearm, SQLite row preservation, libc fallback')

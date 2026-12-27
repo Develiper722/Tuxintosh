@@ -69,6 +69,8 @@ func main() {
 		err = hostNameCmd(os.Args[2:])
 	case "host-session": // Apfelkern: update only an existing Intel login helper
 		err = hostSessionCmd(os.Args[2:])
+	case "intel-cloud-jobs": // Apfelkern: restore only the Intel iCloud service definitions
+		err = cloudJobsCmd(os.Args[2:])
 	case "intel": // Apfelkern
 		err = intelCmd(os.Args[2:])
 	case "simruntime": // Apfelkern
@@ -108,6 +110,7 @@ func usage() {
        fwprep data -root DIR -ikernel PATH [-lockscreen]
        fwprep job -root DIR
        fwprep cacheinfo FILE
+       fwprep intel-cloud-jobs -root DIR (-apply | -rollback) [-backup DIR]
        fwprep intel -power ROOT [-power-backup DIR]
        fwprep intel -power-rollback ROOT -power-backup DIR
        fwprep intel -root DIR | -ls | -get MEMBER | -system DIR | -cryptex DIR InstallAssistant.pkg

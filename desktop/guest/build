@@ -50,7 +50,7 @@ cp spotlight/Info.plist "$index/"
     -o "$files/MacOS/LinuxFiles" "$stage/LinuxFiles.o"
 
 objects=()
-for name in Index Spotlight Linux Matches CatalogMatches Provider PanelLifecycle Main; do
+for name in Index Spotlight Linux Matches CatalogMatches Provider PanelLifecycle AccountEvents Main; do
     "${cc[@]}" -c "spotlight/$name.m" -o "$stage/$name.o"
     objects+=("$stage/$name.o")
 done

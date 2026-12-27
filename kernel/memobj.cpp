@@ -23,6 +23,7 @@
 #include "snapshot_reclaim.h"  // Apfelkern
 #include "ipc.h"
 #include "log.h"
+#include "maps_io.h"  // Apfelkern
 #include "maps_reader.h"
 #include "path.h"
 #include "proc.h"
@@ -678,7 +679,7 @@ struct MapInfo {
   char path[path::kMax];
 };
 
-thread_local char g_maps_chunk[64 << 10];
+thread_local char g_maps_chunk[kMapsBlock];
 thread_local char g_maps_line[1024];
 
 // Streams host mappings from the first one intersecting or following addr.
@@ -688,7 +689,7 @@ void visit_maps(uint64_t addr, Visit visit) {
   if (fd < 0) return;
   size_t ll = 0;
   bool done = false;
-  ssize_t got;
+  ssize_t got = -1;
   auto parse_line = [&]() {
     g_maps_line[ll] = 0;
     ll = 0;
@@ -702,7 +703,7 @@ void visit_maps(uint64_t addr, Visit visit) {
                (perms[2] == 'x' ? PROT_EXEC : 0);
     done = !visit(lo, hi, off, prot, perms[3] == 's', g_maps_line + pos);
   };
-  while (!done && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0) {
+  while (!done && (got = read_maps_chunk(fd, g_maps_chunk)) > 0) {
     for (ssize_t i = 0; i < got && !done; ++i) {
       if (g_maps_chunk[i] != '\n') {
         if (ll < sizeof g_maps_line - 1) g_maps_line[ll++] = g_maps_chunk[i];
@@ -711,7 +712,7 @@ void visit_maps(uint64_t addr, Visit visit) {
       parse_line();
     }
   }
-  if (!done && ll > 0) parse_line();
+  if (!done && got == 0 && ll > 0) parse_line();  // Apfelkern: only EOF can end a final line.
   close(fd);
 }
 
@@ -1153,7 +1154,7 @@ bool host_region(uint64_t at, Region* out) {
   if (fd < 0) return false;
   auto reader = MapsReader::guest(at);
   bool found = false;
-  for (ssize_t got; !found && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0;)
+  for (ssize_t got; !found && (got = read_maps_chunk(fd, g_maps_chunk)) > 0;)
     found = reader.take(g_maps_chunk, static_cast<size_t>(got));
   close(fd);
   if (found) *out = {reader.lo, reader.hi, reader.offset, logical_prot(reader.lo, reader.prot), reader.shared};
@@ -1372,7 +1373,9 @@ void reset_local() {
   // another parent thread held them at the moment of fork(), matching vm::reset().
   g_regions.reset(false);
   g_local_lock.clear(std::memory_order_relaxed);
-  memset(g_local, 0, sizeof g_local);
+  // Apfelkern: the live prefix is the only readable part. insert_slot_locked
+  // overwrites the whole slot before advancing it. Leave the unused pages
+  // shared with the parent instead of privately zeroing all 512 mappings.
   g_local_used = 0;
   g_local_count.store(0, std::memory_order_relaxed);
   g_cow_count.store(0, std::memory_order_relaxed);

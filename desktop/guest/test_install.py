@@ -61,6 +61,70 @@ class TestGuest(unittest.TestCase):
     def run_install(self):
         return m.install(self.root, self.driver)
 
+    def account_fixtures(self):
+        original = self.root / m.ORIGINAL_AGENTS
+        original.mkdir()
+        jobs = {}
+        for label, (service, program) in m.ACCOUNT_SPECS.items():
+            job = {"Label": label, "ProgramArguments": [m.FRAMEWORKS + program],
+                   "MachServices": {service: True}, "KeepAlive": {"SuccessfulExit": False}}
+            if label == "com.apple.imagent":
+                names = ("com.apple.authkit.user-info-changed", "com.apple.private.IMCore.LoggedIntoHSA2")
+                job["LaunchEvents"] = {"com.apple.distnoted.matching": {k: {"Name": k} for k in names}}
+            if label == "com.apple.amsaccountsd":
+                job.pop("KeepAlive")
+                job["RunAtLoad"] = True
+                event = "com.apple.AppleMediaServices.activeicloudaccountchanged"
+                job["LaunchEvents"] = {"com.apple.notifyd.matching": {event: {"Notification": event}}}
+            name = label + ".plist"
+            (original / name).write_bytes(plistlib.dumps(job))
+            (original / name).chmod(0o444)
+            jobs["/" + str(m.AGENTS / name)] = job
+        self.baseline.write_bytes(plistlib.dumps({"LaunchDaemons": jobs}))
+        return jobs
+
+    def test_session_only_jobs(self):
+        source = self.account_fixtures()
+        original = self.baseline.read_bytes()
+        self.assertTrue(self.run_install())
+        private = self.root / m.ACCOUNT_JOBS
+        self.assertEqual({p.name for p in private.iterdir()}, {Path(p).name for p in source})
+        for name, job in source.items():
+            model = private / Path(name).name
+            self.assertFalse((self.root / name.lstrip("/")).exists())
+            self.assertEqual(stat.S_IMODE(model.stat().st_mode), 0o444)
+            self.assertEqual(plistlib.loads(model.read_bytes()),
+                             {k: v for k, v in job.items() if k not in ("KeepAlive", "RunAtLoad")})
+        self.assertEqual(self.baseline.read_bytes(), original)
+        self.assertEqual(set(plistlib.loads(self.cache.read_bytes())["LaunchDaemons"]),
+                         {"/example.plist", "/" + str(m.JOB)})
+        self.assertFalse(self.run_install())
+        (private / "personal-file").write_text("untouched")
+        with self.assertRaises(ValueError):
+            self.run_install()
+        self.assertEqual((private / "personal-file").read_text(), "untouched")
+
+    def test_skip_existing_service(self):
+        self.account_fixtures()
+        existing = "/System/Cryptexes/App/System/Library/LaunchAgents/provider.plist"
+        self.initial["LaunchDaemons"][existing] = {
+            "Label": "other", "MachServices": {"com.apple.imagent.desktop.auth": True}}
+        self.cache.chmod(0o644)
+        self.cache.write_bytes(plistlib.dumps(self.initial))
+        self.assertTrue(self.run_install())
+        self.assertFalse((self.root / m.ACCOUNT_JOBS / "com.apple.imagent.plist").exists())
+        self.assertFalse(self.run_install())
+
+    def test_reject_mismatched_backup(self):
+        self.account_fixtures()
+        model = self.root / m.ORIGINAL_AGENTS / "com.apple.imagent.plist"
+        model.chmod(0o644)
+        model.write_bytes(plistlib.dumps({"Label": "changed"}))
+        with self.assertRaises(ValueError):
+            self.run_install()
+        self.assertFalse((self.root / m.ACCOUNT_JOBS).exists())
+        self.assertFalse((self.root / m.FILES).exists())
+
     def test_idempotent_and_upgrade(self):
         self.assertTrue(self.run_install())
         self.assertFalse(self.run_install())
@@ -126,6 +190,7 @@ class TestGuest(unittest.TestCase):
         self.assertEqual(extra.read_bytes(), b"keep")
 
     def test_revert_on_failure(self):
+        self.account_fixtures()
         original = m.rename
 
         def fail_at_cache(a, b, exchange):
@@ -137,7 +202,7 @@ class TestGuest(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 self.run_install()
         self.assertEqual(plistlib.loads(self.cache.read_bytes()), self.initial)
-        for dst in (m.JOB, m.INDEX, m.FILES, m.SERVICE):
+        for dst in (m.JOB, m.INDEX, m.FILES, m.SERVICE, m.ACCOUNT_JOBS):
             self.assertFalse((self.root / dst).exists())
 
 

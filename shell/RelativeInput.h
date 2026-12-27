@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QElapsedTimer>
 #include <QTimer>
+#include <QHash>
 #include <QSocketNotifier>
 #include <functional>
 #include <xcb/xcb.h>
@@ -10,12 +11,27 @@ class RelativeInput : public QObject {
  public:
   explicit RelativeInput(std::function<bool()> allowed, std::function<void()> release);
   ~RelativeInput();
-  bool locked() const { return x_ && allowed_() && age_.elapsed()<750; }
+  // F6 feeds the guest unless a live Linux surface owns relative motion.
+  bool startGuest(std::function<void(double, double)> callback,
+                  std::function<void(uint32_t, bool)> button);
+  bool guestActive() const { return x_ && bool(guest_); }
+  bool locked() const { return x_ && allowed_() && !peer_.isEmpty() && age_.elapsed()<750; }
   void cancel();
  private:
   bool begin();
   void incoming();
   void motion();
+  void dropPeer();
+  struct Axes {
+    bool absolute[2]{}, valid[2]{};
+    double previous[2]{};
+    double delta(int axis, double value);
+  };
+  QHash<uint16_t, Axes> axes_;
+  Axes& device(uint16_t source);
+  std::function<void(double, double)> guest_;
+  std::function<void(uint32_t, bool)> button_;
+  QByteArray buttonMap_;
   void send(const QByteArray& message);
   std::function<bool()> allowed_;
   std::function<void()> release_;

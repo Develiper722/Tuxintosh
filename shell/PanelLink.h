@@ -22,6 +22,8 @@ class PanelLink : public QObject {
   void sendKey(quint32 page, quint32 usage, bool down);
   void sendPointer(float x, float y, quint32 buttons);
   void sendWheel(float distance);
+  bool supportsRelative() const { return relative_ && connected(); }
+  void sendRelative(float dx, float dy, quint32 buttons);
 
  signals:
   void frame(const QImage& image, quint32 sequence);
@@ -48,5 +50,6 @@ class PanelLink : public QObject {
   quint16 port_ = 0;
   bool wanted_ = false;
   bool native_ = false, directImages_ = false, negotiated_ = false;
+  bool queriedRelative_ = false, relative_ = false;
   QSize canvas_;
 };

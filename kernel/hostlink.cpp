@@ -104,6 +104,7 @@ struct PanelClient {
   int fd;
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
+  bool relative_query = false;  // Apfelkern: reply from the sender thread, between frames
   bool bgrx = false;  // Apfelkern: this connection requested native updates (under g_lock)
 };
 std::atomic<InputSink> g_sink{nullptr};
@@ -180,11 +181,16 @@ void* touch_main(void* arg) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);
       in.b = w[2];
-    } else if (magic == kPointerMagic) {
+    } else if (magic == kPointerMagic || magic == kPanelRelative) {
       in.kind = Input::kPointer;
       memcpy(&in.x, &w[0], 4);
       memcpy(&in.y, &w[1], 4);
       in.a = w[2];
+      if (magic == kPanelRelative) {
+        if (w[3] || (in.a & ~7u) || !(in.x >= -65535 && in.x <= 65535 &&
+                                      in.y >= -65535 && in.y <= 65535)) continue;
+        in.b = 1;
+      }
       in.time_ns = at;
     } else if (magic == kWheelMagic) {
       in.kind = Input::kWheel;
@@ -197,7 +203,12 @@ void* touch_main(void* arg) {
 #ifdef __x86_64__
     } else if (magic == kPanelBgrx) {
       // Apfelkern: wake this sender even if the screen has not changed since its RGBA frame.
-      if (w[0] == 1 && !w[1] && !w[2] && !w[3]) {
+      if (!w[0] && w[1] == kPanelRelative && !w[2] && !w[3]) {
+        pthread_mutex_lock(&g_lock);
+        client->relative_query = true;
+        pthread_cond_broadcast(&g_cond);
+        pthread_mutex_unlock(&g_lock);
+      } else if (w[0] == 1 && !w[1] && !w[2] && !w[3]) {
         pthread_mutex_lock(&g_lock);
         client->bgrx = true;
         pthread_cond_broadcast(&g_cond);
@@ -316,12 +327,14 @@ void* serve_client(void* arg) {
   while (true) {
     uint32_t hdr[4] = {};
     pthread_mutex_lock(&g_lock);
-    while (!client.gone && client.bgrx == bgrx && g_changes == seen && sent_power == g_power && !sensor_changed())
+    while (!client.gone && !client.relative_query && client.bgrx == bgrx &&
+           g_changes == seen && sent_power == g_power && !sensor_changed())
       pthread_cond_wait(&g_cond, &g_lock);
     bool gone = client.gone;
     const bool requested = client.bgrx;
     bool power_changed = !gone && sent_power != g_power;
-    const int sensor = gone || power_changed ? 0 : sensor_changed();
+    const bool relative_reply = !gone && !power_changed && client.relative_query;
+    const int sensor = gone || power_changed || relative_reply ? 0 : sensor_changed();
     if (power_changed) {
       sent_power = g_power;
       hdr[0] = kPowerMagic;
@@ -330,6 +343,10 @@ void* serve_client(void* arg) {
 #ifdef __x86_64__
       hdr[3] = kPanelBgrx;  // Apfelkern: an offer only. A silent client still gets IDFB.
 #endif
+    } else if (relative_reply) {
+      client.relative_query = false;
+      hdr[0] = kPanelRelative;
+      hdr[1] = 1;
     } else if (sensor) {
       sent_sensor_us[sensor] = g_sensor_us[sensor];
       hdr[0] = kSensorRateMagic;
@@ -338,7 +355,7 @@ void* serve_client(void* arg) {
     }
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
-    if (power_changed || sensor) {
+    if (power_changed || relative_reply || sensor) {
       if (!write_all(fd, hdr, sizeof hdr)) break;
       continue;
     }

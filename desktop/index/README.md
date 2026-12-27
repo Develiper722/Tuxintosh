@@ -25,4 +25,6 @@ The private exchange directory is `~/Library/Caches/Apfelkern/LinuxSearch` in th
 
 The SQLite database has a 4 GiB ceiling. At 3.5 GiB, new document bodies wait so that name updates and deletions have room. Temporary files and the write-ahead log use additional space. Files in newly created directories take priority over the background crawl.
 
-Run `./check` and `../tests/check-space` on an ordinary Linux filesystem. After building the volume helper, `./check-feed`, `./check-changes` and `./check-volume` exercise disposable FUSE mounts with generated files. No guest session is needed.
+The scan and export workers each ask SQLite to release unused cache pages after processing at least 1,024 entries and remaining idle for eight seconds. The catalog and pending changes stay on disk. The volume helper defaults to `GOGC=40` to reduce unused heap during large crawls. An existing `GOGC` setting takes precedence.
+
+Run `./check`, `./check-idle` and `../tests/check-space` on an ordinary Linux filesystem. After building the volume helper, `./check-feed`, `./check-changes` and `./check-volume` exercise disposable FUSE mounts with generated files. No guest session is needed.

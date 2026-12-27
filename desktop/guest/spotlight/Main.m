@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import "Index.h"
 extern void StartCatalogProvider(void);
+extern void StartAccountEvents(void);
 #import <AppKit/AppKit.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -155,6 +156,7 @@ static BOOL registerBundles(NSArray *paths,BOOL remove){
     self.linuxQueue=dispatch_queue_create("org.tuxintosh.index.linux",attr);
     CSSearchableIndex.defaultSearchableIndex.indexDelegate=self;
     StartCatalogProvider();
+    StartAccountEvents();
     dispatch_async(self.macQueue,^{[self macTick];});
     dispatch_async(self.linuxQueue,^{[self linuxTick];});
 }

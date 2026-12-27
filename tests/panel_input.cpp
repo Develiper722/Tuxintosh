@@ -18,6 +18,7 @@ static QList<Key> forwarded;
 PanelLink::PanelLink(QObject* parent) : QObject(parent) {}
 void PanelLink::sendKey(quint32 page, quint32 usage, bool down) { forwarded.append({page, usage, down}); }
 void PanelLink::sendPointer(float, float, quint32) {}
+void PanelLink::sendRelative(float, float, quint32) { QFAIL("Offscreen test has no relative input connection"); }
 void PanelLink::sendWheel(float) {}
 
 namespace {

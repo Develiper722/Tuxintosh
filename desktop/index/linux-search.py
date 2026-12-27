@@ -283,6 +283,29 @@ def database(path):
 LIBC=ctypes.CDLL(None,use_errno=True)
 LIBC.inotify_add_watch.argtypes=(ctypes.c_int,ctypes.c_char_p,ctypes.c_uint32)
 LIBC.inotify_add_watch.restype=ctypes.c_int
+class IdlePages:
+    """Drop unused SQLite pages once after bulky scans or feed exports.
+
+    A worker only accesses its own connection. No extra timer or thread.
+    Empty Apple polls never arm or postpone release, but a real query does
+    postpone it. The persistent catalog, cursors and cache limits stay intact.
+    """
+    def __init__(self):
+        self.rows=0
+        self.due=0
+    def activity(self,rows=0):
+        self.rows+=rows
+        self.due=time.monotonic()+8
+    def release(self,db):
+        if self.rows<1024 or time.monotonic()<self.due or db.in_transaction:return
+        self.rows=0
+        with contextlib.suppress(sqlite3.Error):
+            db.execute('PRAGMA shrink_memory')
+        # SQLite gives freed pages to libc. glibc can return whole free
+        # pages to Linux without disturbing any active allocations.
+        with contextlib.suppress(AttributeError,OSError):
+            LIBC.malloc_trim(ctypes.c_size_t(0))
+
 class Notifications:
     def __init__(self,events=None):
         self.dirs={}
@@ -348,6 +371,7 @@ class Writer:
         self.initial=True
         self.text_pages=None
         self.retry_text=0
+        self.idle=IdlePages()
     def enqueue(self,path,urgent=False):
         if path in self.pending:return
         self.pending.add(path)
@@ -386,7 +410,7 @@ class Writer:
                 if path!='/':self.enqueue(os.path.dirname(path),True)
                 recursive=True
             known={r[0]:r[1:] for r in self.db.execute('SELECT path,kind,size,mtime,ctime,ino FROM entry WHERE parent=?',(path,))}
-            candidates=[];children=[]
+            candidates=[];children=[];visited=0
             with os.scandir(fd) as it:
                 for x in it:
                     if self.stop.is_set():return
@@ -400,6 +424,7 @@ class Writer:
                     if stat.S_ISREG(s.st_mode) and s.st_nlink>1 and below(child,self.tree.home):continue
                     kind='folder' if stat.S_ISDIR(s.st_mode) else x.name.rsplit('.',1)[-1].casefold() if '.' in x.name else 'file'
                     if not stat.S_ISDIR(s.st_mode) and kind=='folder':kind='file'
+                    visited+=1
                     old=known.pop(child,None)
                     sig=signature(s)
                     if stat.S_ISDIR(s.st_mode) and (recursive or not old or old[0]!='folder' or old[-1]!=sig[-1]):
@@ -422,6 +447,7 @@ class Writer:
                 if old[0]=='folder':self.remove(deleted)
                 else:self.db.execute('DELETE FROM entry WHERE path=?',(deleted,))
             self.db.commit()
+            self.idle.activity(visited)
             if path==self.tree.home:
                 children.sort(key=lambda p:self.preferred.index(p) if p in self.preferred else len(self.preferred))
             elif below(path,self.tree.home):
@@ -545,6 +571,8 @@ class Writer:
                     self.initial=False
                 docs=self.documents()
                 self.active=bool(self.priority or self.q or docs or self.dirty or self.followup)
+                if self.active:self.idle.activity()
+                else:self.idle.release(self.db)
                 if not self.priority and not self.q and not docs:
                     wake=time.monotonic()+.25
                     if self.dirty:wake=min(wake,self.due)
@@ -732,6 +760,7 @@ class Catalog:
         self.writer=None
         self.reader=None
         self.enabled=None
+        self.idle=IdlePages()
     def transition(self,enabled):
         if self.enabled==enabled:return False
         if not enabled:
@@ -747,6 +776,7 @@ class Catalog:
             self.writer=Writer(self.tree,self.path,self.stop,self.watch,self.period)
             self.task=threading.Thread(target=self.writer.run,name='projected-search')
             self.task.start()
+        self.idle=IdlePages()
         self.enabled=enabled
         return True
     def close(self):
@@ -766,6 +796,7 @@ class Catalog:
             return dict(enabled=False,after=0,epoch='disabled',items=[],indexing=False,
                         more=False,reset=epoch!='disabled' or after!=0)
         result=self.reader.feed(epoch,after,limit)
+        if result['items']:self.idle.activity(len(result['items']))
         result['indexing']=self.writer.active
         return result
 
@@ -807,6 +838,7 @@ class Inbox:
             result='batch-'+token+'.json'
         else:
             if self.catalog.enabled:
+                self.catalog.idle.activity()
                 items,more=self.catalog.reader.query(req.get('scope'),req.get('query'))
                 reply=dict(items=items,more=more,indexing=self.catalog.writer.active)
             else:reply=dict(items=[],more=False,indexing=False)
@@ -855,6 +887,7 @@ class Inbox:
                 if not match:continue
                 try:self.handle(name,match[1],match[2])
                 except (OSError,ValueError,RecursionError,sqlite3.Error):pass
+            if enabled:self.catalog.idle.release(self.catalog.reader.db)
             if not select.select([self.fd],[],[],.25)[0]:continue
             try:data=os.read(self.fd,262144)
             except BlockingIOError:continue

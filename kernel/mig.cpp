@@ -23,6 +23,7 @@
 #include "commpage.h"  // Apfelkern: time-constraint defaults in the guest's ticks
 #include "identity.h"
 #include "log.h"
+#include "maps_io.h"  // Apfelkern
 #include "maps_reader.h"
 #include "vm.h"
 #include "sparse_top.h"
@@ -1226,9 +1227,9 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         int fd = open(maps_path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
           auto reader = memobj::MapsReader::guest(want);
-          static thread_local char text[1 << 16];
+          static thread_local char text[memobj::kMapsBlock];
           for (;;) {
-            ssize_t got = read(fd, text, sizeof text);
+            ssize_t got = memobj::read_maps_chunk(fd, text);
             if (got <= 0) break;
             if (reader.take(text, static_cast<size_t>(got))) {
               lo = reader.lo;

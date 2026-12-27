@@ -92,7 +92,7 @@ struct Input {
   enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
   // Apfelkern: pointer (a mouse of the host): x, y across the picture (0..1), a: the buttons that are
-  // down (1 left, 2 right, 4 middle).
+  // down (1 left, 2 right, 4 middle). With b = 1, x and y are signed relative counts.
   uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor
   float x, y, z;  // touch: x, y; wheel: y, how far; sensor: x, y, z
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration

@@ -1467,7 +1467,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     ipc::become_task(slot);
     threads::reset_after_fork();
     g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
-    kevent::reset_after_fork();
+    kevent::reset_after_fork(true);
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
@@ -1650,7 +1650,7 @@ trap::Sys fork() {
   ipc::become_task(slot);
   threads::reset_after_fork();
   g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
-  kevent::reset_after_fork();
+  kevent::reset_after_fork(true);
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
@@ -1696,7 +1696,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   stay_if_ending();
   threads::kill_others();
   threads::reset_after_fork();
-  kevent::reset_after_fork();
+  kevent::reset_after_fork(false);  // Apfelkern: exec in place
   gpu::reset_after_fork();
   iosurface::reset_after_fork(false);  // Apfelkern: exec, unchanged process
   iokit::reset_after_fork();

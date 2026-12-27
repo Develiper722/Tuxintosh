@@ -12,6 +12,8 @@ import shutil
 import contextlib
 import runpy
 import signal
+import select
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,7 +37,9 @@ GPU_EXCLUDE = ("WallpaperAgent", "Codex (Aperitif)", "Codex (Aperitif GPU)",
 SURFACE_MB = 1024
 
 def note(msg):
-    print("Apfelkern:", msg, file=sys.stderr, flush=True)
+    # An interrupted launcher may no longer have a live output pipe.
+    with contextlib.suppress(OSError):
+        print("Apfelkern:", msg, file=sys.stderr, flush=True)
 
 def log_host(pipe, ready, path, addr):
     # Keep app names and driver diagnostics private, and bound disk usage even on errors.
@@ -91,6 +95,27 @@ class SpeakerClient:
         self.watcher.join()
 
 
+@contextlib.contextmanager
+def gpu_page_policy():
+    # Called by the single-threaded worker before it starts the log reader.
+    # Do not override an existing stricter or except-advised kernel policy.
+    changed = False
+    if os.environ.get("APFELKERN_DEFAULT_PAGES") != "1" and os.environ.get("TUX_GPU_DEFAULT_PAGES") != "1":
+        try:
+            prctl = c.CDLL(None, use_errno=True).prctl
+            if prctl(42, 0, 0, 0, 0) == 0:  # PR_GET_THP_DISABLE
+                changed = prctl(41, 1, 0, 0, 0) == 0  # PR_SET_THP_DISABLE
+                if not changed:
+                    note("GPU host will use the default page policy.")
+        except (AttributeError, OSError):
+            note("GPU host page policy unavailable.")
+    try:
+        yield
+    finally:
+        if changed and prctl(41, 0, 0, 0, 0):
+            note("Could not restore the launcher's page policy.")
+
+
 def begin_gpu(addr, verbose, portal_dir=None):
     home = STATE / "driver"
     home.mkdir(exist_ok=True, mode=0o700)
@@ -110,8 +135,12 @@ def begin_gpu(addr, verbose, portal_dir=None):
     log = STATE / "gpu.log"
     if log.is_file():
         log.replace(STATE / "previous.log")
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, env=env, cwd=home)
+    # Avoid charging entire 2 MiB pages for sparse GPU-host allocations.
+    # Only this child and its compiler inherit the hint. Restore the parent
+    # before starting the portal, volumes, audio and network helpers.
+    with gpu_page_policy():
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, env=env, cwd=home)
     ready = threading.Event()
     threading.Thread(target=log_host, args=(proc.stdout, ready, log, addr), daemon=True).start()
     try:
@@ -159,6 +188,107 @@ def launch_monitor():
     except (OSError, subprocess.SubprocessError, AttributeError, UnicodeError):
         return None  # Qt can still choose the screen at map time.
 
+def already_running(packages, root, proc=Path("/proc")):
+    # A released lock alone does not prove the previous window and its
+    # processes are gone. Older builds can share the same Mac and scratch.
+    owned = {HERE.parent, packages / "Apfelkern"}
+    owned.update(packages.glob("Apfelkern-*"))
+    binaries = {str(p / f) for p in owned for f in
+                ("runtime/bin/apfelkern", "metal/kernel/ikernel", "runtime/kernel/ikernel")}
+    system = os.fsencode(root.resolve() / "System") + b"/"
+    for item in proc.iterdir():
+        if not item.name.isdecimal():
+            continue
+        try:
+            exe = os.readlink(item / "exe").removesuffix(" (deleted)")
+            if exe in binaries:
+                return True
+            if not exe.endswith("/ikernel") or item.stat().st_uid != os.getuid():
+                continue
+            # ikernel clears its command line on guest exec. Check the mapped
+            # macOS system files for renamed builds, ignoring other roots.
+            with (item / "maps").open("rb") as maps:
+                for line in maps:
+                    fields = line.split(None, 5)
+                    if len(fields) == 6 and fields[5].startswith(system):
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def supervise(args, monitor, lock):
+    # Fork before any GPU/audio threads. The worker owns the whole desktop
+    # lifetime, including the lock, in a separate session. A killed launcher
+    # or terminal requests the ordinary Qt close instead of stranding the Mac.
+    signals = {signal.SIGINT, signal.SIGHUP, signal.SIGTERM}
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+    parent = os.getpid()
+    pid = os.fork()
+    if pid:
+        lock.close()  # the shared open-file description stays locked in the worker
+        fd = os.pidfd_open(pid)
+        def forward(sig, frame):
+            with contextlib.suppress(ProcessLookupError):
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+        for sig in signals:
+            signal.signal(sig, forward)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        status = os.waitpid(pid, 0)[1]
+        code = os.waitstatus_to_exitcode(status)
+        return code if code >= 0 else 128 - code
+    os.setsid()
+    libc = c.CDLL(None, use_errno=True)
+    # PR_SET_PDEATHSIG and PR_SET_CHILD_SUBREAPER. Guest launchd remains
+    # its own subreaper until it commits its normal shutdown.
+    if libc.prctl(1, signal.SIGTERM, 0, 0, 0) or libc.prctl(36, 1, 0, 0, 0):
+        raise OSError(c.get_errno(), "Cannot supervise the desktop")
+    if os.getppid() != parent:
+        return 1
+    return run_desktop(args, monitor, lock, previous)
+
+
+def finish_adopted_guest(boot, kernel):
+    # The Qt shell normally reaps launchd. Only an adopted, direct child of
+    # this session with the expected image and group may trigger recovery.
+    # Never signal a guest or search for signal targets by process name.
+    if boot is None or os.fstat(boot).st_nlink == 0:
+        return
+    children = Path("/proc/thread-self/children").read_text().split()
+    for child in children:
+        pid = int(child)
+        proc = Path("/proc") / child
+        with contextlib.ExitStack() as stack:
+            try:
+                fd = os.pidfd_open(pid)
+                stack.callback(os.close, fd)
+                if (os.getsid(pid) != os.getsid(0) or os.getpgid(pid) != pid or
+                        os.readlink(proc / "exe") != str(kernel) or
+                        (proc / "comm").read_text().strip() != "launchd" or
+                        os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None):
+                    continue
+            except (OSError, UnicodeError):
+                continue
+            if not os.path.samestat(os.fstat(boot), SCRATCH.lstat()):
+                return
+            try:
+                marker = os.open("host-halt", os.O_CREAT | os.O_EXCL | os.O_WRONLY |
+                                 os.O_NOFOLLOW, 0o600, dir_fd=boot)
+                os.close(marker)
+            except FileExistsError:
+                pass  # Qt may have already requested the halt.
+            note("Window lost. Waiting for this Mac to shut down normally.")
+            if select.select([fd], [], [], 90)[0]:
+                result = os.waitid(os.P_PIDFD, fd, os.WEXITED)
+                if result.si_code == os.CLD_EXITED and result.si_status == ord("H"):
+                    note("Guest shutdown completed.")
+                else:
+                    note("Guest exited without a confirmed halt.")
+            else:
+                note("Guest halt timed out. The remaining session will block a duplicate boot.")
+            return
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -178,17 +308,13 @@ def main():
     except BlockingIOError:
         note("The desktop is already running.")
         return 1
-    # The custom and original kernels have different paths. Never let them use one root together.
-    executables = {str(APP), str(KERNEL), str(APP.parent.parent / "kernel/ikernel")}
-    for item in Path("/proc").iterdir():
-        if not item.name.isdecimal():
-            continue
-        try:
-            if os.readlink(item / "exe") in executables:
-                note("Close the existing Apfelkern session before changing graphics mode.")
-                return 1
-        except OSError:
-            pass
+    if already_running(HERE.parents[1], DEFAULT_ROOT):
+        note("Close the existing Apfelkern session before changing graphics mode.")
+        return 1
+    return supervise(args, monitor, lock)
+
+
+def run_desktop(args, monitor, lock, previous):
     env = dict(os.environ, QT_QPA_PLATFORM="xcb")
     if args.software:
         env["APFELKERN_SOFTWARE"] = "1"
@@ -201,15 +327,20 @@ def main():
     host = window = audio = mic = radio = disks = speaker_dir = apps = portal_dir = None
     desktop=None
     resources = contextlib.ExitStack()
-    boot_directory = pc = None
+    boot = pc = window_fd = None
+    closing = False
     def request_close(sig, frame):
-        if window is not None:
-            window.terminate()
-        else:
-            raise SystemExit(128 + sig)
+        nonlocal closing
+        closing = True
+        if window_fd is not None:
+            with contextlib.suppress(ProcessLookupError):
+                signal.pidfd_send_signal(window_fd, signal.SIGTERM)
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, request_close)
+    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
     try:
+        if closing:
+            return 1
         manager = HERE / "bin/linux-apps"
         if (not (args.display_only or args.software) and manager.is_file()
                 and (DEFAULT_ROOT / "Library/TuxMetadata").is_file()
@@ -259,11 +390,6 @@ def main():
                     card = pc["video_device"]()
                     if card:
                         cmd.extend(["--kernel-arg=--pc-vram", f"--kernel-arg={card[1]},{card[0]}"])
-                    SCRATCH.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    # MainWindow removes and remakes the boot directory.
-                    # Hold the old inode so it cannot be reused during startup.
-                    boot_directory = os.open(SCRATCH, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
-                    resources.callback(os.close, boot_directory)
                 except (OSError, ValueError, RuntimeError, KeyError) as exc:
                     note(f"PC inventory partially unavailable: {exc}")
                 if args.diagnostic:
@@ -349,7 +475,7 @@ def main():
             except OSError as exc:
                 note(f"Disk image support unavailable: {exc}")
         # The Qt child and forked Mac processes inherit this process-local policy.
-        # Keep the existing Linux policy for the separate Vulkan service and fallbacks.
+        # The GPU host was configured independently. Leave fallback modes alone.
         if host is not None and os.environ.get("APFELKERN_DEFAULT_PAGES") != "1":
             try:
                 libc = c.CDLL(None, use_errno=True)
@@ -357,26 +483,48 @@ def main():
                     note("Could not confirm the per-process small-page setting.")
             except (AttributeError, OSError) as exc:
                 note(f"Per-process small pages unavailable: {exc}")
+        if closing:
+            return 1
+        SCRATCH.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Hold the old directory so its inode cannot be reused by Qt.
+        old = os.open(SCRATCH, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        resources.callback(os.close, old)
         window = subprocess.Popen(cmd, env=env)
-        if boot_directory is not None:
-            try:
-                deadline = time.monotonic() + 20
-                while window.poll() is None and time.monotonic() < deadline:
-                    if os.fstat(boot_directory).st_nlink == 0 and (SCRATCH / ".ikernel-shm").is_dir():
-                        if SCRATCH.is_symlink() or SCRATCH.stat().st_uid != os.getuid():
-                            raise ValueError("unexpected owner or symlink at boot directory")
-                        SCRATCH.chmod(0o700)
+        window_fd = os.pidfd_open(window.pid)
+        resources.callback(os.close, window_fd)
+        if closing:
+            request_close(signal.SIGTERM, None)
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if os.fstat(old).st_nlink == 0 and (SCRATCH / ".ikernel-shm").is_dir():
+                    current = os.open(SCRATCH, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    resources.callback(os.close, current)
+                    if (os.fstat(current).st_uid != os.getuid() or not stat.S_ISDIR(
+                            os.stat(".ikernel-shm", dir_fd=current, follow_symlinks=False).st_mode)):
+                        raise ValueError("unexpected owner or symlink at boot directory")
+                    os.fchmod(current, 0o700)
+                    boot = current
+                    if pc is not None and window.poll() is None:
                         resources.enter_context(pc["display_table"](DEFAULT_ROOT, SCRATCH, cpu=True))
                         note("PC model and processor lookup ready for About.")
-                        break
-                    time.sleep(0.04)
-                else:
-                    note("PC inventory could not attach to the new boot directory.")
-            except (OSError, ValueError, RuntimeError, KeyError) as exc:
-                note(f"Optional About model lookup unavailable: {exc}")
+                    break
+                if window.poll() is not None:
+                    break
+                time.sleep(0.04)
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            note(f"Boot directory or optional About lookup unavailable: {exc}")
         return window.wait()
     finally:
-        stop(window)
+        if window is not None:
+            if window.poll() is None:
+                window.terminate()
+                window.wait()
+            try:
+                finish_adopted_guest(boot, KERNEL if host else APP.parent.parent / "kernel/ikernel")
+            except OSError as exc:
+                note(f"Could not confirm guest teardown: {exc}")
+        window_fd = None
         stop(apps)
         if desktop:desktop.close()
         stop(host)

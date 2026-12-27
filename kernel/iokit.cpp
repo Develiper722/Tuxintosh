@@ -2086,22 +2086,23 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   hid_enqueue(d, &q, sizeof q);
 }
 
-// Apfelkern: a mouse of the host. The window knows where its pointer is on the picture, so the
-// event gives a position (0..1 across the display) and not a distance, as a tablet does.
-void mouse_from_host(HidService& d, float x, float y, uint32_t button_mask, uint64_t time_ns) {
+// Apfelkern: absolute positions for normal input, relative counts when the host has
+// captured the mouse. Both paths share button history and real HID button children.
+void mouse_from_host(HidService& d, float x, float y, uint32_t button_mask, uint64_t time_ns,
+                     bool relative) {
   struct {
     HidEventHeader h;
     HidPointerEventData e;
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
-  q.h.options = kHidOptAbsolute;
+  q.h.options = relative ? 0 : kHidOptAbsolute;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 17;  // kIOHIDEventTypePointer
-  q.e.options = kHidOptAbsolute;
-  q.e.x = x < 0 ? 0 : x > 1 ? 1 : x;
-  q.e.y = y < 0 ? 0 : y > 1 ? 1 : y;
+  q.e.options = q.h.options;
+  q.e.x = relative ? x : (x < 0 ? 0 : x > 1 ? 1 : x);
+  q.e.y = relative ? y : (y < 0 ? 0 : y > 1 ? 1 : y);
   q.e.button_mask = button_mask;
   // A mouse driver of macOS gives the pointer event one button event as a child for each
   // button that went down or up. The HID layer counts the clicks from these children (1
@@ -2148,9 +2149,19 @@ void mouse_from_host(HidService& d, float x, float y, uint32_t button_mask, uint
 
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
-  if (in.kind == hostlink::Input::kPointer) {
+  // A panel can disappear before sending its button-up. Another panel may have
+  // taken over, so release only the current owner's buttons, without warping.
+  static int mouse_owner = -1;
+  if (in.kind == hostlink::Input::kDisconnected && in.source == mouse_owner && mouse_owner >= 0) {
     if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer))
-      mouse_from_host(*p, in.x, in.y, in.a, in.time_ns);
+      mouse_from_host(*p, 0, 0, 0, 0, true);
+    mouse_owner = -1;
+  }
+  if (in.kind == hostlink::Input::kPointer) {
+    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
+      mouse_from_host(*p, in.x, in.y, in.a, in.time_ns, in.b != 0);
+      mouse_owner = in.a ? in.source : -1;
+    }
     return;
   }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {

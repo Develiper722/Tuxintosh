@@ -32,8 +32,9 @@ void fd_replaced(int fd);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
 // Apfelkern: called on the thread receiving a caught guest signal.
 void interrupt_wait();
-// In a new process: no knotes, kqueues or helper threads.
-void reset_after_fork();
+// No knotes, kqueues or helper threads. Only a fresh fork child may
+// discard inherited private pages. Exec in place uses the original reset.
+void reset_after_fork(bool child);
 trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369/374
 
 // Workqueue side: called when a worker starts or returns with KEVENT. Applies `changes`

@@ -356,7 +356,7 @@ void PanelView::setHostCursorHidden(bool hidden) {
 
 void PanelView::refreshHostCursor() {
   setHostCursorHidden(on_ && !image_.isNull() && isVisible() && isActiveWindow() &&
-                      pictureRect().contains(mapFromGlobal(QCursor::pos())));
+                      (capture_.active() || pictureRect().contains(mapFromGlobal(QCursor::pos()))));
 }
 
 bool PanelView::event(QEvent* e) {
@@ -378,7 +378,7 @@ bool PanelView::event(QEvent* e) {
       releaseInput();
       [[fallthrough]];
     case QEvent::Leave:
-      setHostCursorHidden(false);
+      setHostCursorHidden(capture_.active());
       break;
     default:
       break;
@@ -418,6 +418,11 @@ void PanelView::pointer(QMouseEvent* e) {
     spotlightCandidate_ = 0;
     endSpotlight(true);
   }
+  if (relative_.guestActive()) {
+    // Use one XI2 stream for both buttons and motion. Qt may deliver its
+    // compressed moves and button changes before or after an entire drag.
+    return;
+  }
   if (relative_.locked()) {
     if (buttons != pointerButtons_) link_->sendPointer(pointerX_,pointerY_,buttons);
     pointerButtons_=buttons;
@@ -426,7 +431,7 @@ void PanelView::pointer(QMouseEvent* e) {
   const QPointF pos = e->position();
   const bool on = r.contains(pos);
   setHostCursorHidden(on && on_ && isActiveWindow());
-  if (!on && !(inside_ && buttons)) {
+  if (!on && !(inside_ && (buttons || pointerButtons_))) {
     inside_ = false;
     return;
   }
@@ -525,8 +530,23 @@ void PanelView::key(QKeyEvent* e, bool down) {
     } else if (isActiveWindow() && hasFocus() && on_ && !image_.isNull()) {
       releaseInput();
       f6Down_ = true;
-      if (capture_.begin(this)) captureNotice(tr("macOS has control  ·  F6 to release"));
-      else captureNotice(tr("Input capture unavailable  ·  Linux controls active"));
+      if (capture_.begin(this)) {
+        setHostCursorHidden(true);
+        if (link_->supportsRelative() && !qEnvironmentVariableIntValue("TUX_ABSOLUTE_MOUSE")) {
+          relative_.startGuest([this](double dx, double dy) {
+            link_->sendRelative(float(dx), float(dy), pointerButtons_);
+          }, [this](uint32_t code, bool down) {
+            const quint32 bit = code == 1 ? kPointerLeft : code == 2 ? kPointerMiddle : kPointerRight;
+            const quint32 buttons = down ? pointerButtons_ | bit : pointerButtons_ & ~bit;
+            if (buttons == pointerButtons_) return;
+            spotlightCandidate_ = 0;
+            endSpotlight(true);
+            pointerButtons_ = buttons;
+            link_->sendRelative(0, 0, buttons);
+          });
+        }
+        captureNotice(tr("macOS has control  ·  F6 to release"));
+      } else captureNotice(tr("Input capture unavailable  ·  Linux controls active"));
     }
     return;
   }
@@ -560,14 +580,20 @@ void PanelView::key(QKeyEvent* e, bool down) {
 
 void PanelView::releaseInput() {
   endSpotlight(false);
+  const bool captured = capture_.active();
+  const bool relative = relative_.guestActive();
   relative_.cancel();
   capture_.end();
+  if (captured) refreshHostCursor();
   f5Down_ = f6Down_ = false;
   spotlightCandidate_ = 0;
   if (notice_) notice_->hide();
   for (const quint32 usage : std::as_const(keysDown_)) link_->sendKey(7, usage, false);
   keysDown_.clear();
-  if (pointerButtons_) link_->sendPointer(pointerX_, pointerY_, 0);
+  if (pointerButtons_) {
+    if (relative) link_->sendRelative(0, 0, 0);
+    else link_->sendPointer(pointerX_, pointerY_, 0);
+  }
   pointerButtons_ = 0;
   inside_ = false;
 }

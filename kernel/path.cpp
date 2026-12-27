@@ -83,32 +83,71 @@ bool to_host(const char* guest, char* host) {
 }
 
 constexpr size_t kSysCacheSlots = 1024;
-// Apfelkern: every lookup, even a miss, writes the slot lock. Keep its cache
-// line apart from names so a forked child can read inherited names without
-// copying their pages. Pack only the occupied slots at the front of the pool.
-struct SysCacheName {
-  char key[256];
+// Apfelkern: store a key and optional target separately from the lock.
+// A slot gets each block at most once under its private busy flag. Keep
+// first-use order in *each* array so one long key per page of short names
+// cannot fault in all the tails. No free list, eviction or shared state.
+struct Location {
+  uint16_t head = 0, tail = 0, extra = 0;  // one-based indices, 0 = unused
 };
-SysCacheName g_sys_names[kSysCacheSlots];
-// Apfelkern: keep two name slots in the space formerly used by one.
-// Only long symlink pairs touch a second array, at the same unique index.
-char g_long_sys_targets[kSysCacheSlots][256];
-std::atomic<size_t> g_sys_name_count{0};
-struct alignas(64) SysCacheSlot {
+template <size_t Count>
+struct RouteText {
+  static_assert(Count <= UINT16_MAX);
+  static constexpr size_t kShort = 128;
+  std::atomic<size_t> heads{0}, tails{0}, extras{0};
+  char first[Count][kShort], rest[Count][256 - kShort], overflow[Count][256];
+
+  // Every counter has at most Count owners. A fork through an insertion
+  // inherits a busy (unused) slot and never recycles that slot's indices.
+  static void reserve(uint16_t& id, std::atomic<size_t>& next) {
+    if (!id) id = static_cast<uint16_t>(1 + next.fetch_add(1, std::memory_order_relaxed));
+  }
+
+  bool matches(const Location& loc, const char* key, size_t n) const {
+    return !memcmp(first[loc.head - 1], key, n < kShort ? n : kShort) &&
+           (n <= kShort || !memcmp(rest[loc.tail - 1], key + kShort, n - kShort));
+  }
+
+  // The key is length-delimited. Keep every target (including its NUL)
+  // contiguous, in the unused part of a key block whenever it fits.
+  const char* target(const Location& loc, size_t n, size_t bytes) const {
+    if (n + bytes <= kShort) return first[loc.head - 1] + n;
+    const size_t offset = n > kShort ? n - kShort : 0;
+    if (offset + bytes <= 256 - kShort) return rest[loc.tail - 1] + offset;
+    return overflow[loc.extra - 1];
+  }
+
+  void put(Location& loc, const char* key, size_t n, const char* value, size_t bytes) {
+    reserve(loc.head, heads);
+    memcpy(first[loc.head - 1], key, n < kShort ? n : kShort);
+    if (n > kShort) {
+      reserve(loc.tail, tails);
+      memcpy(rest[loc.tail - 1], key + kShort, n - kShort);
+    }
+    if (!value) return;
+    if (n + bytes <= kShort) {
+      memcpy(first[loc.head - 1] + n, value, bytes);
+    } else {
+      const size_t offset = n > kShort ? n - kShort : 0;
+      if (offset + bytes <= 256 - kShort) {
+        reserve(loc.tail, tails);
+        memcpy(rest[loc.tail - 1] + offset, value, bytes);
+      } else {
+        reserve(loc.extra, extras);
+        memcpy(overflow[loc.extra - 1], value, bytes);
+      }
+    }
+  }
+};
+RouteText<kSysCacheSlots> g_sys_text;
+struct alignas(32) SysCacheSlot {
   std::atomic_flag busy{};
   bool valid{false};
   uint8_t kind{0};  // 1 = dir, 2 = symlink
-  uint16_t klen{0};
-  uint16_t tlen{0};
+  uint8_t klen{0};
+  uint8_t tlen{0};
+  Location text;
   uint64_t hash{0};
-  SysCacheName* name{nullptr};
-
-  // Apfelkern: both lengths are set under busy before accessing a target.
-  // Keep both NULs, including for an empty or maximum-length target.
-  char* target() const {
-    if (size_t(klen) + tlen + 2 <= sizeof name->key) return name->key + klen + 1;
-    return g_long_sys_targets[name - g_sys_names];
-  }
 };
 SysCacheSlot g_sys_cache[kSysCacheSlots];
 
@@ -144,15 +183,15 @@ bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint8_t* kind_ou
   SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
   if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
   bool hit = false;
-  if (slot.valid && slot.hash == h && slot.klen == klen && memcmp(slot.name->key, key, klen) == 0) {
+  if (slot.valid && slot.hash == h && slot.klen == klen && g_sys_text.matches(slot.text, key, klen)) {
     if (slot.kind == 1) {
       *kind_out = 1;
       hit = true;
-    } else if (slot.kind == 2 && slot.tlen < 256) {
+    } else if (slot.kind == 2) {
       *kind_out = 2;
       if (tlen_out) *tlen_out = slot.tlen;
       // Apfelkern: the slot lock covers both storage locations.
-      memcpy(target_out, slot.target(), slot.tlen + 1);
+      memcpy(target_out, g_sys_text.target(slot.text, klen, slot.tlen + 1), slot.tlen + 1);
       hit = true;
     }
   }
@@ -165,28 +204,12 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
   if (klen >= 256 || (kind == 2 && tlen >= 256)) return;
   SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
   if (slot.busy.test_and_set(std::memory_order_acquire)) return;
-  // The slot lock serializes its first reservation and publishes the name.
-  // Each slot keeps one unique index for life, including across reset_routes().
-  if (!slot.name) {
-    const size_t index = g_sys_name_count.fetch_add(1, std::memory_order_relaxed);
-    if (index >= kSysCacheSlots) {
-      slot.busy.clear(std::memory_order_release);
-      return;
-    }
-    slot.name = &g_sys_names[index];
-  }
   slot.valid = false;
   slot.hash = h;
-  slot.klen = static_cast<uint16_t>(klen);
+  slot.klen = static_cast<uint8_t>(klen);
   slot.kind = kind;
-  memcpy(slot.name->key, key, klen + 1);
-  if (kind == 2) {
-    slot.tlen = static_cast<uint16_t>(tlen);
-    // Apfelkern: a collision can switch between inline and overflow.
-    memcpy(slot.target(), target, tlen + 1);
-  } else {
-    slot.tlen = 0;
-  }
+  slot.tlen = kind == 2 ? static_cast<uint8_t>(tlen) : 0;
+  g_sys_text.put(slot.text, key, klen, kind == 2 ? target : nullptr, slot.tlen + 1);
   slot.valid = true;
   slot.busy.clear(std::memory_order_release);
 }
@@ -195,13 +218,15 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
 // directories, often through Framework.framework/Resources and Versions/Current.
 // Cache only the resolution of the parent. Walk the final component every time
 // so stat, open, lstat and readlink see its current metadata and error state.
-struct ParentRoute {
+struct alignas(32) ParentRoute {
   std::atomic_flag busy{};
   uint8_t key_size, path_size, links;
-  char key[256], path[256];
+  bool same;
+  Location text;
 };
 constexpr size_t kParentSlots = 128;
 ParentRoute g_parents[kParentSlots];
+RouteText<kParentSlots> g_parent_text;
 
 struct ParentLookup {
   ParentRoute* slot = nullptr;
@@ -216,10 +241,15 @@ struct ParentLookup {
     if (length < 8 || !strcmp(slash + 1, ".") || !strcmp(slash + 1, "..")) return false;
     slot = &g_parents[fnv1a(name, length) % kParentSlots];
     if (slot->busy.test_and_set(std::memory_order_acquire)) { slot = nullptr; return false; }
-    bool match = slot->key_size == length && !memcmp(slot->key, name, length);
+    bool match = slot->key_size == length && g_parent_text.matches(slot->text, name, length);
     if (match) {
       olen = slot->path_size;
-      memcpy(out, slot->path, olen + 1);
+      if (slot->same) {
+        memcpy(out, name, olen);
+        out[olen] = 0;
+      } else {
+        memcpy(out, g_parent_text.target(slot->text, length, olen + 1), olen + 1);
+      }
       links = slot->links;
     }
     slot->busy.clear(std::memory_order_release);
@@ -231,9 +261,10 @@ struct ParentLookup {
   void remember(const char* out, size_t olen, int links) {
     ParentRoute* p = slot;
     slot = nullptr;  // resolving a symlink in the leaf must never update its own parent
-    if (!p || olen >= sizeof p->path || p->busy.test_and_set(std::memory_order_acquire)) return;
-    memcpy(p->key, key, length);
-    memcpy(p->path, out, olen + 1);
+    if (!p || olen >= sizeof key || p->busy.test_and_set(std::memory_order_acquire)) return;
+    // Apfelkern: the overwhelmingly common unchanged parent needs one copy.
+    p->same = olen == length && !memcmp(key, out, olen);
+    g_parent_text.put(p->text, key, length, p->same ? nullptr : out, olen + 1);
     p->key_size = static_cast<uint8_t>(length);
     p->path_size = static_cast<uint8_t>(olen);
     p->links = static_cast<uint8_t>(links);

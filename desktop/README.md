@@ -37,6 +37,8 @@ The host keeps the index and Finder metadata in the user's XDG state directory u
 | `TUX_DESKTOP=0` | Skip the host Linux app bridge and projection. Previously registered wrappers may still appear. |
 | `TUX_XWAYLAND=0` | Skip the per-app X11 helper. |
 | `TUX_DIRECT=0` | Disable the direct GPU transfer path for troubleshooting. |
+| `TUX_ABSOLUTE_MOUSE=1` | Keep absolute pointer positioning during F6 handoff if an app has trouble with relative input. |
+| `TUX_GPU_DEFAULT_PAGES=1` | Let the GPU host use the default Linux page policy for this launch. |
 | `APFELKERN_RENDER_NODE` | Override NVIDIA device selection with a DRM render node. |
 | `TUX_MIC_SOURCE` | Select a PipeWire Audio/Source by exact node name. Unset means no host microphone forwarding. The bridge never falls back to a different microphone. |
 
@@ -48,9 +50,11 @@ Run from the repository root. The volume tests use temporary FUSE mounts on synt
 
 ```sh
 desktop/build-host
+desktop/tests/check-launcher
 desktop/tests/check-apps
 desktop/tests/check-space
 desktop/index/check
+desktop/index/check-idle
 desktop/index/check-feed
 desktop/index/check-volume
 desktop/index/check-changes

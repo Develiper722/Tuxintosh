@@ -39,7 +39,7 @@ void PanelLink::stop() {
 void PanelLink::resetInput() {
   receiving_ = displayed_ = QImage();
   patchBytes_.clear();
-  negotiated_ = false;
+  negotiated_ = queriedRelative_ = relative_ = false;
   canvas_ = {};
   area_ = {};
   payloadRead_ = payloadSize_ = 0;
@@ -66,7 +66,15 @@ bool PanelLink::beginMessage() {
         send(request);
         negotiated_ = true;
       }
+      if (!queriedRelative_ && h[3] == kPanelBgrx) {
+        // Old IDBX servers ignore unknown requests. Never send those servers IDRM.
+        const quint32 query[5] = {kPanelBgrx, 0, kPanelRelative, 0, 0};
+        send(query);
+        queriedRelative_ = true;
+      }
       emit power(h[1] != 0, h[2]);
+    } else if (h[0] == kPanelRelative && queriedRelative_ && h[1] == 1 && !h[2] && !h[3]) {
+      relative_ = true;
     }
     return true;
   }
@@ -150,6 +158,14 @@ void PanelLink::sendPointer(float x, float y, quint32 buttons) {
   quint32 m[5] = {kPanelPointer, 0, 0, buttons, 0};
   memcpy(&m[1], &x, 4);
   memcpy(&m[2], &y, 4);
+  send(m);
+}
+
+void PanelLink::sendRelative(float dx, float dy, quint32 buttons) {
+  if (!supportsRelative()) return;
+  quint32 m[5] = {kPanelRelative, 0, 0, buttons, 0};
+  memcpy(&m[1], &dx, 4);
+  memcpy(&m[2], &dy, 4);
   send(m);
 }
 

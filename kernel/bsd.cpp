@@ -37,6 +37,7 @@
 #include "iokit.h"
 #include "torch.h"
 #include "darwin.h"
+#include "filesec.h"
 #include "loader.h"
 #include "log.h"
 #include "intel_activation.h"  // Apfelkern: private launchd fileport queues.
@@ -244,17 +245,17 @@ Sys open_haptic(int flags) {
   return host(fd);
 }
 
-Sys do_open_file(int64_t dirfd, uint64_t p, int dflags, int mode, bool& ledger);
+Sys do_open_file(int64_t dirfd, uint64_t p, int dflags, int mode, bool& ledger, const filesec::Value* sec);
 
 // Apfelkern: an open notes whether the guest asked for a close-on-exec descriptor (cloexec.h).
-Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
+Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode, const filesec::Value* sec = nullptr) {
   bool ledger = false;  // Apfelkern: an accounting descriptor must never reach the shell.
-  Sys r = do_open_file(dirfd, p, dflags, mode, ledger);
+  Sys r = do_open_file(dirfd, p, dflags, mode, ledger, sec);
   if (!r.err) apfelkern::cloexec::note(static_cast<int>(r.v0), ledger || (dflags & d::O_CLOEXEC_));
   return r;
 }
 
-Sys do_open_file(int64_t dirfd, uint64_t p, int dflags, int mode, bool& ledger) {
+Sys do_open_file(int64_t dirfd, uint64_t p, int dflags, int mode, bool& ledger, const filesec::Value* sec) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
   char host_path[path::kMax];
@@ -343,7 +344,18 @@ Sys do_open_file(int64_t dirfd, uint64_t p, int dflags, int mode, bool& ledger) 
     const auto& cr = proc::cred();
     // Apfelkern: protect a newly created TTY database even with desktop umask 002.
     want = apfelkern::accounting::creation_mode(host_path, lflags, want, cr.euid);
+    if (sec && !sec->data.empty() && (lflags & O_CREAT) && path::in_share(host_path))
+      return Sys::fail(d::ENOTSUP_);
     auto result = apfelkern::vfs::open_file(host_path, lflags, want, cr.euid, cr.egid);
+    if (result.created && sec && !sec->data.empty()) {
+      if (int e = filesec::save(result.fd, sec->data.data(), sec->data.size())) {
+        struct stat created{}, named{};
+        if (!fstat(result.fd, &created) && !lstat(host_path, &named) &&
+            created.st_dev == named.st_dev && created.st_ino == named.st_ino) unlink(host_path);
+        close(result.fd);
+        return Sys::fail(e);
+      }
+    }
     if (result.created && !cr.euid) apfelkern::accounting::remember(host_path, result.fd);
     // Apfelkern: the measured login may update its boot-bound TTY ledger only.
     if (result.error == d::EACCES_) {
@@ -1291,7 +1303,15 @@ void reset_sync_after_fork() {
     if (g.addr.load(std::memory_order_relaxed)) g.addr.store(0);
     if (g.grants.load(std::memory_order_relaxed)) g.grants.store(0);
   }
-  for (auto& q : g_rw_queues) q = RwQueue{};
+  // Apfelkern: preserve nonzero sequence defaults and handle a snapshot
+  // halfway through a queue update, including a lock at address zero.
+  for (auto& q : g_rw_queues) {
+    if (q.addr || q.first[0] || q.first[1] || q.count[0] || q.count[1] ||
+        q.init_cleared || q.overlap_guard || q.next_seq != kRwsS || q.last_seq != kRwsS ||
+        q.last_unlock_seq != kRwlI || q.prepost_count || q.prepost_lseq ||
+        q.prepost_sseq != kRwsS || q.used_at)
+      q = RwQueue{};
+  }
   g_rw_lock.store(0);
 }
 
@@ -1656,8 +1676,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     // and an ACL it is to carry. Ownership here is the guest's own record, kept beside the file
     // (an extended attribute, darwin::set_owner), and a new file takes its creator's
     // credentials there, so an explicit uid and gid are not acted on: the file is the caller's.
-    // No file here carries an ACL either, so xsecurity is unused, and the open is open(2)'s.
-    case B_open_extended: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
+    // Preserve the guest ACL only on a successfully created inode.
+    case B_open_extended: {
+      filesec::Value sec;
+      if (int e = sec.snapshot(a[5])) return Sys::fail(e);
+      return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]), &sec);
+    }
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
@@ -1721,7 +1745,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_stat64: case B_lstat64: case B_stat64_extended: case B_lstat64_extended: {
       // _extended: (path, stat*, xsecurity*, size_t* xsecurity_size) also gives the
-      // file's ACL. No file here has one: its size comes back 0.
+      // file's ACL. A short buffer receives the required size for a retry.
       char hp[path::kMax];
       bool follow = n == B_stat64 || n == B_stat64_extended;
       struct stat st;
@@ -1729,15 +1753,27 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (int e = follow ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st)
                          : path::resolve(gstr(a[0]), false, hp))
         return Sys::fail(e);
-      Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr);
-      if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) memset(gp<void>(a[3]), 0, 8);
-      return r;
+      if ((n == B_stat64_extended || n == B_lstat64_extended) && a[3]) {
+        // Keep the stat, flags and filesec attached to one inode across a rename.
+        // Synthetic devices are handled only by do_stat and have no ACL.
+        filesec::Pin pin(open(hp, O_PATH | O_CLOEXEC | O_NOFOLLOW));
+        if (pin.fd >= 0) {
+          const uint64_t args[] = {static_cast<uint64_t>(pin.fd), a[1]};
+          Sys r = bsd(c, B_fstat64, args);
+          return r.err ? r : filesec::report(pin.fd, a[2], a[3]);
+        }
+        if (errno != ENOENT) return Sys::fail(d::err(errno));
+        Sys r = do_stat(hp, follow, a[1]);
+        return r.err ? r : filesec::report(-1, a[2], a[3]);
+      }
+      return do_stat(hp, follow, a[1], have_st ? &st : nullptr);
     }
     case B_fstat64_extended: {
-      uint64_t args[2] = {a[0], a[1]};
+      filesec::Pin pin(fcntl(static_cast<int>(a[0]), F_DUPFD_CLOEXEC, 0));
+      if (pin.fd < 0) return Sys::fail(d::err(errno));
+      const uint64_t args[] = {static_cast<uint64_t>(pin.fd), a[1]};
       Sys r = bsd(c, B_fstat64, args);
-      if (!r.err && a[3]) memset(gp<void>(a[3]), 0, 8);
-      return r;
+      return r.err ? r : filesec::report(pin.fd, a[2], a[3]);
     }
     case B_fstatat64: {
       char hp[path::kMax];

@@ -149,7 +149,9 @@ int g_free_knote_hint;
 Kq g_kqs[kMaxKqs];
 int g_kq_end;
 // Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
-int32_t g_wl_hash[kWlHash];
+// Apfelkern: the largest stored value is kMaxKqs. Keep the signed sentinels.
+static_assert(kMaxKqs <= INT16_MAX);
+int16_t g_wl_hash[kWlHash];
 int g_wl_tombstones;
 Lock g_lock;
 int g_workq_kq = -1;
@@ -228,7 +230,7 @@ void wl_hash_rebuild() {
     if (!g_kqs[i].used || !g_kqs[i].wl_id) continue;
     uint32_t h = wl_slot_hash(g_kqs[i].wl_id);
     while (g_wl_hash[h] > 0) h = (h + 1) & (kWlHash - 1);
-    g_wl_hash[h] = i + 1;
+    g_wl_hash[h] = static_cast<int16_t>(i + 1);
   }
 }
 
@@ -252,8 +254,8 @@ void wl_hash_insert(uint64_t id, int kq) {
   for (int probe = 0; probe < kWlHash; ++probe) {
     int32_t v = g_wl_hash[h];
     if (v == 0) {
-      if (first_tomb >= 0) { g_wl_hash[first_tomb] = kq + 1; --g_wl_tombstones; }
-      else g_wl_hash[h] = kq + 1;
+      if (first_tomb >= 0) { g_wl_hash[first_tomb] = static_cast<int16_t>(kq + 1); --g_wl_tombstones; }
+      else g_wl_hash[h] = static_cast<int16_t>(kq + 1);
       return;
     }
     if (v < 0 && first_tomb < 0) first_tomb = static_cast<int>(h);
@@ -1991,7 +1993,7 @@ void interrupt_wait() {
     seq->fetch_add(1, std::memory_order_release);
 }
 
-void reset_after_fork() {
+void reset_after_fork(bool child) {
   new (&g_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
@@ -2005,15 +2007,35 @@ void reset_after_fork() {
   g_timer_next_deadline = UINT64_MAX;
   g_timer_wake_mono_ns = UINT64_MAX;
   for (auto& w : g_ever_tracked_fd) w.store(0, std::memory_order_relaxed);
-  // Only what the parent used is written: the tables are megabytes, and a page that is
-  // written becomes this process's own (every guest process is a fork of its parent).
+  // Apfelkern: close live edge duplicates *before* dropping the records.
+  // Only the child loses its inherited private pages. g_knotes is page-
+  // aligned zero-initialized BSS. No other state occupies the rounded range.
+  // Tiny tables, unsupported kernels and exec in place use explicit clears.
+  bool discard = false;
+#if defined(__x86_64__) && defined(__linux__) && defined(MADV_DONTNEED)
+  static_assert(sizeof(g_knotes) % 4096 == 0 && vm::kPage == 4096);
+  const size_t bytes = sizeof(Knote) * static_cast<size_t>(g_knote_end);
+  discard = child && bytes >= vm::kPage;
+#endif
   for (int i = 0; i < g_knote_end; ++i) {
-    if (g_knotes[i].used) {
-      if (g_knotes[i].edge_fd >= 0) close(g_knotes[i].edge_fd);
-      g_knotes[i] = {};
+    Knote& k = g_knotes[i];
+    if (k.used) {
+      if (k.edge_fd >= 0) close(k.edge_fd);
+      if (!discard) k = {};
     }
     if (g_wl_waiters[i]) g_wl_waiters[i] = 0;
   }
+#if defined(__x86_64__) && defined(__linux__) && defined(MADV_DONTNEED)
+  if (discard) {
+    const int saved = errno;
+    if (madvise(g_knotes, bytes, MADV_DONTNEED) != 0) {
+      // Descriptors are already closed. Do not retry them on a partial discard.
+      for (int i = 0; i < g_knote_end; ++i)
+        if (g_knotes[i].used) g_knotes[i] = {};
+    }
+    errno = saved;
+  }
+#endif
   g_knote_end = 0;
   g_free_knote_hint = 0;
   while (g_alias_count) close(g_aliases[--g_alias_count].fd);

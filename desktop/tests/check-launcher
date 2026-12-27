@@ -1,0 +1,115 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise Linux launcher recovery using disposable window and guest stand-ins."""
+import ctypes, fcntl, os, runpy, shutil, signal, subprocess, tempfile, time
+from pathlib import Path
+here=Path(__file__).resolve().parent
+assert ctypes.CDLL(None).prctl(36,1,0,0,0)==0
+def wait(pred):
+    start=time.monotonic()
+    while not pred():
+        if time.monotonic()-start>4:
+            raise RuntimeError("timeout")
+        time.sleep(.01)
+def busy(path):
+    with path.open("a") as f:
+        try:fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB);return False
+        except BlockingIOError:return True
+source=here.parents[1]/'scripts/tuxintosh-launch'
+launcher=runpy.run_path(str(source))
+# Page policy applies only to processes started inside the context.
+libc=ctypes.CDLL(None)
+def policy():return libc.prctl(42,0,0,0,0)
+old=policy()
+for name in ('TUX_GPU_DEFAULT_PAGES','APFELKERN_DEFAULT_PAGES'):
+    os.environ.pop(name,None)
+with launcher['gpu_page_policy']():
+    assert policy()==(old or 1)
+    child=subprocess.check_output(['/usr/bin/python3','-IB','-c',
+        'import ctypes;print(ctypes.CDLL(None).prctl(42,0,0,0,0))'],text=True)
+    assert int(child)==policy()
+assert policy()==old
+os.environ['TUX_GPU_DEFAULT_PAGES']='1'
+with launcher['gpu_page_policy']():assert policy()==old
+assert policy()==old
+print('PASS isolated GPU page policy, child inheritance and fallback',flush=True)
+with tempfile.TemporaryDirectory() as tmp:
+    base=Path(tmp)
+    subprocess.run(['cc','-Wall','-O1',here/'launcher-standin.c','-o',base/'test'],check=True)
+    proc=base/'proc'; p=proc/'1337';p.mkdir(parents=True)
+    pkg=base/'outputs';(pkg/'Apfelkern-prior').mkdir(parents=True)
+    root=base/'A Mac'
+    p.joinpath('exe').symlink_to(pkg/'Apfelkern-prior/metal/kernel/ikernel')
+    live=lambda:launcher['already_running'](pkg,root,proc)
+    assert live()
+    p.joinpath('exe').unlink()
+    p.joinpath('exe').symlink_to('/other/ikernel (deleted)')
+    p.joinpath('maps').write_text(f'0000000-0000001 r--- 0000000 01:02 3 {root}/System/Library/dyld/cache\n')
+    assert live()
+    p.joinpath('maps').write_text(f'0000000-0000001 r--- 0000000 01:02 3 {root}B/System/Library/dyld/cache\n')
+    assert not live()
+    print('PASS prior package and renamed/deleted executable check, distinct Mac excluded',flush=True)
+    for case in ['close','term','kill','qt','both','marked','replaced']:
+        d=base/case
+        output=d/'build'
+        (output/'metal').mkdir(parents=True)
+        (d/'proc').mkdir()
+        for item in ['runtime/bin/apfelkern','runtime/kernel/ikernel']:
+            (output/item).parent.mkdir(parents=True)
+            shutil.copy2(base/'test',output/item)
+        launch=d/'scripts/tuxintosh-launch'
+        launch.parent.mkdir()
+        shutil.copy2(source,launch)
+        # Isolate procfs lookup and monitor detection from this machine. Keep
+        # the real subreaper, signals, pidfds, lock and orphan recovery intact.
+        test='''import sys,runpy,os
+from pathlib import Path
+mod=runpy.run_path(sys.argv.pop(1))
+run=mod["main"]
+run.__globals__["already_running"]=lambda p,r:mod["already_running"](p,r,Path(os.environ["FIXTURE"])/"proc")
+run.__globals__["launch_monitor"]=lambda:None
+sys.exit(run())'''
+        args=['/usr/bin/python3','-IB','-c',test,launch,'--display-only']
+        env=dict(FIXTURE=str(d),PATH='/usr/bin:/bin',HOME=str(d),XDG_STATE_HOME=str(d/'state'))
+        if case=='marked':env['PRE_MARKER']='1'
+        outer=subprocess.Popen(args,env=env,cwd=d,start_new_session=True)
+        lock=d/'state/apfelkern-metal/desktop.lock'
+        try:
+            wait(lambda:(d/'guest').exists())
+            wait(lambda: (d/'state/apfelkern-metal/boot').stat().st_mode & 0o777==0o700)
+            qt=int((d/'qt').read_text());guest=int((d/'guest').read_text())
+            assert busy(lock)
+            if case=='close':
+                duplicate=subprocess.run(args,cwd=d,env=env,timeout=3,capture_output=True)
+                assert duplicate.returncode==1 and b'already running' in duplicate.stderr
+                os.kill(qt,signal.SIGTERM)
+            if case in ('term','marked'):outer.terminate()
+            if case in ('kill','both'):outer.kill()
+            if case=='replaced':
+                (d/'state/apfelkern-metal/boot').rename(d/'state/apfelkern-metal/old')
+                (d/'state/apfelkern-metal/boot').mkdir(mode=0o700)
+            if case in ('qt','both','replaced'):os.kill(qt,signal.SIGKILL)
+            if case=='replaced':
+                assert outer.wait(timeout=3)!=0
+                assert not (d/'state/apfelkern-metal/boot/host-halt').exists()
+                os.kill(guest,signal.SIGTERM)
+            else:
+                wait(lambda:(d/'state/apfelkern-metal/boot/host-halt').exists())
+                assert busy(lock)
+                wait(lambda:(d/'halted').exists())
+                wait(lambda:not busy(lock))
+                rc=outer.wait(timeout=3)
+                assert (d/'normal').exists()==(case in ('close','term','kill'))
+                assert rc=={'close':0,'term':0,'kill':-9,'both':-9,'marked':9,'qt':247}[case],(case,rc)
+            def complete():
+                try:
+                    while os.waitpid(-1,os.WNOHANG)[0]:pass
+                except ChildProcessError:return True
+                return False
+            wait(complete)
+            assert not Path(f'/proc/{guest}').exists()
+            print('PASS',case,flush=True)
+        finally:
+            if outer.poll() is None:
+                outer.terminate()
+                outer.wait(5)

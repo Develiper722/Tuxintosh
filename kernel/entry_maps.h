@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
+#include "maps_io.h"
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
@@ -14,7 +15,7 @@ template <size_t N, typename Read>
 bool mark_mapped_entries(bool (&mapped)[N], Read read) {
   constexpr char prefix[] = "/.ikernel-shm/mem-";
   constexpr size_t overlap = sizeof prefix - 1 + 10;  // file_of prints an int in decimal
-  constexpr size_t block = 64 << 10;
+  constexpr size_t block = kMapsBlock;
   static thread_local char chunk[block + overlap + 1];
   size_t kept = 0;
   for (;;) {

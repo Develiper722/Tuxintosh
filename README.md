@@ -32,6 +32,8 @@ The goal is a full Linux desktop environment alongside GNOME and KDE. Today, Tux
 | [Spotlight](desktop/guest/) | Apple's search panel can launch Linux apps and find Mac and Linux files. A switch controls Linux file indexing. |
 | [Finder](desktop/volume/) | Browse your Linux home, copy and rename files, duplicate items and use Trash and Undo. Finder Services include opening a directory in Kitty. |
 | [Graphics](graphics/) | Metal-to-Vulkan translation, GPU compositing and a 72 Hz desktop target. Recent changes cover texture sampling, tessellation, resource lifetime and GPU memory reclamation. |
+| [Mouse capture](shell/RelativeInput.cpp) | F6 lets native Mac apps lock and recenter the cursor. Leaving the window releases captured input. |
+| [Apple Account](desktop/guest/README.md#apple-account-support) | The sign-in pane opens and three additional Apple services register on demand. Sign-in and sync still need testing. |
 
 A Linux launch from Spotlight was verified with Sober alongside the native Mac Roblox client. This check covered the application windows and navigation. Gameplay, complete glass effects, iCloud sign-in and reliable calls or streaming remain unverified.
 
@@ -41,7 +43,7 @@ The base build includes the setup assistant. The optional Linux desktop componen
 
 ### 1. Build the base desktop
 
-Install CMake, Ninja, a C++20 compiler, Git, Python 3, Go 1.26, Clang and LLVM tools including `ld64.lld`, Rust 1.99.1 via rustup and the Android NDK. Install the development packages for Qt 6 Widgets, Network, OpenGL and OpenGLWidgets, XCB including XInput, Vulkan and PulseAudio. You'll also need `pkg-config`, X11 or XWayland, `xrandr` and NVIDIA's Vulkan driver.
+Install CMake, Ninja, a C++20 compiler, Git, Python 3.9 or newer, Go 1.26, Clang and LLVM tools including `ld64.lld`, Rust 1.99.1 via rustup and the Android NDK. Install the development packages for Qt 6 Widgets, Network, OpenGL and OpenGLWidgets, XCB including XInput, Vulkan and PulseAudio. You'll also need `pkg-config`, X11 or XWayland, `xrandr` and NVIDIA's Vulkan driver. The launcher uses Linux process descriptors to supervise shutdown. The optional desktop integration needs Python 3.12 or newer.
 
 ```sh
 git clone https://github.com/snooped-xl/Tuxintosh.git
@@ -84,6 +86,18 @@ export MACSDK=/absolute/path/to/MacOSX.sdk
 Reopen **Tuxintosh**. Try **Command–Space** to search or **Command–Shift–G** in Finder to visit `/Volumes/Linux/home`. Drag Linux from `/Volumes` to Finder Favorites to pin it. **F5** toggles the performance overlay. **F6** hands keyboard and mouse control to the guest and releases it again.
 
 **File edits are live.** Guest applications can change files that the Linux projection exposes under your account. Start with `TUX_LINUX_FILES=0 ./scripts/tuxintosh-launch` to use Linux apps without mounting the Linux filesystem. Use `TUX_DESKTOP=0` to skip the host application bridge as well.
+
+### 4. Optional Apple Account services
+
+After installing the desktop helpers, close the guest and run the following command to restore five Apple service registrations from the installed Intel firmware.
+
+```sh
+build/host/fwprep intel-cloud-jobs -root "$HOME/.local/share/Apfelkern/root" -apply
+```
+
+Keep the adjacent `root.icloud-backup` directory. To undo this step, close the guest and repeat the command with `-rollback` in place of `-apply`. The [desktop helper](desktop/guest/README.md#apple-account-support) handles three other services on demand, so they can stay idle until an account-related app opens or macOS reports an iCloud identity.
+
+The kernel preserves file access lists on private Mac storage for iCloud Drive setup, building on [iDroid's file metadata work](https://github.com/tiann/iDroid/pull/5079). Full macOS access-list enforcement remains incomplete. Tests covered a signed-out account, local file coordination and temporary Keychain items. **Apple Account sign-in and iCloud sync remain unverified.**
 
 ## Source guide
 

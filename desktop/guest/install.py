@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -IB
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Install Finder, Spotlight and optional disk image helpers in a stopped guest."""
+"""Install Finder, Spotlight, account event and optional disk image helpers in a stopped guest."""
 import argparse
 import contextlib
 import ctypes
@@ -21,6 +21,20 @@ JOB = Path("System/Library/LaunchDaemons/org.tuxintosh.metadata.plist")
 SUPPORT = Path("Library/Application Support/Apfelkern")
 FILES = Path("Applications/LinuxFiles.app")
 INDEX = SUPPORT / "TuxIndex.app"
+ACCOUNT_JOBS = SUPPORT / "AccountJobs"
+AGENTS = Path("System/Library/LaunchAgents")
+ORIGINAL_AGENTS = AGENTS.with_name("LaunchAgents.orig")
+FRAMEWORKS = "/System/Library/PrivateFrameworks/"
+# These jobs are registered in a user's GUI session only after an account-related
+# app opens or Foundation reports a configured iCloud identity.
+ACCOUNT_SPECS = {
+    "com.apple.identityservicesd": ("com.apple.identityservicesd.nsxpc.auth",
+                                    "IDS.framework/identityservicesd.app/Contents/MacOS/identityservicesd"),
+    "com.apple.imagent": ("com.apple.imagent.desktop.auth",
+                          "IMCore.framework/imagent.app/Contents/MacOS/imagent"),
+    "com.apple.amsaccountsd": ("com.apple.xpc.amsaccountsd",
+                               "AppleMediaServices.framework/Resources/amsaccountsd"),
+}
 OPENER = Path("Applications/Apfelkern Disk Image Opener.app")
 DISK = Path("usr/libexec/apfelkern-disk")
 BUNDLES = {FILES: "files", INDEX: "spotlight", OPENER: "../../guest/disk-opener"}
@@ -40,6 +54,52 @@ def regular(path, directory=False):
     valid = stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink == 1
     require(valid and st.st_uid == os.getuid(), f"Unexpected object or owner at {path.name}")
     return st
+
+
+def account_jobs(root, active):
+    """Derive private session plists only from the guest's matching firmware backups."""
+    originals = root / ORIGINAL_AGENTS
+    if not os.path.lexists(originals):
+        return {}
+    regular(originals, True)
+    stock = plistlib.loads((root / CACHE.with_suffix(".plist.orig")).read_bytes())["LaunchDaemons"]
+    result = {}
+    for label, (service, program) in ACCOUNT_SPECS.items():
+        name = label + ".plist"
+        key = "/" + str(AGENTS / name)
+        if key not in stock and not os.path.lexists(originals / name):
+            # Some firmware versions do not include every service.
+            continue
+        model = originals / name
+        st = regular(model)
+        require(not st.st_mode & 0o022 and st.st_size <= 1024 * 1024, f"Unsafe definition for {label}")
+        job = plistlib.loads(model.read_bytes())
+        require(isinstance(job, dict) and job == stock.get(key) and job.get("Label") == label
+                and "Program" not in job and job.get("ProgramArguments") == [FRAMEWORKS + program]
+                and not job.get("Disabled") and job.get("MachServices", {}).get(service) is True,
+                f"Unrecognized firmware definition for {label}")
+        # Never install a competing definition for an existing provider.
+        if any("/LaunchAgents/" in path and (provider.get("Label") == label or
+               job["MachServices"].keys() & provider.get("MachServices", {}).keys())
+               for path, provider in active.items() if isinstance(provider, dict)):
+            continue
+        if os.path.lexists(root / AGENTS / name):
+            continue
+        if label == "com.apple.amsaccountsd":
+            event = "com.apple.AppleMediaServices.activeicloudaccountchanged"
+            triggers = job.get("LaunchEvents", {}).get("com.apple.notifyd.matching", {})
+            require(job.pop("RunAtLoad", None) is True and "KeepAlive" not in job
+                    and triggers.get(event, {}).get("Notification") == event,
+                    "Unexpected Apple Media account activation")
+        else:
+            require(job.pop("KeepAlive", None) == {"SuccessfulExit": False} and "RunAtLoad" not in job,
+                    f"Unexpected activation for {label}")
+            if label == "com.apple.imagent":
+                events = job.get("LaunchEvents", {}).get("com.apple.distnoted.matching", {})
+                for event in ("com.apple.authkit.user-info-changed", "com.apple.private.IMCore.LoggedIntoHSA2"):
+                    require(events.get(event, {}).get("Name") == event, f"Missing event for {label}")
+        result[name] = job
+    return result
 
 
 def revised_cache(data):
@@ -96,8 +156,13 @@ def bundle(path, source, expected):
 
 def snapshot(path, target):
     """Only the expected files may be present, including during an upgrade."""
-    regular(path, target in BUNDLES)
-    if target in BUNDLES:
+    regular(path, target in BUNDLES or target == ACCOUNT_JOBS)
+    if target == ACCOUNT_JOBS:
+        entries = set(path.iterdir())
+        require(not path.stat().st_mode & 0o022 and
+                all(f.name in {label + ".plist" for label in ACCOUNT_SPECS} for f in entries),
+                "Unmanaged account definition directory")
+    elif target in BUNDLES:
         entries = set()
         bundle(path, BUNDLES[target], entries)
         if target == FILES:
@@ -164,6 +229,15 @@ def install(root, driver):
         before = snapshot(dst, rel) if os.path.lexists(dst) else None
         if before != desired:
             plan.append((rel, src, before, desired))
+    definitions = account_jobs(root, plistlib.loads(data)["LaunchDaemons"])
+    destination = root / ACCOUNT_JOBS
+    if os.path.lexists(destination):
+        before = snapshot(destination, ACCOUNT_JOBS)
+        require({p.name for p in before} == set(definitions) and
+                all(mode == 0o444 and plistlib.loads((destination / p).read_bytes()) == definitions[p.name]
+                    for p, (mode, _) in before.items()), "Existing account definitions differ from firmware")
+    elif definitions:
+        plan.append((ACCOUNT_JOBS, None, None, None))
     if data != cache.read_bytes():
         plan.append((CACHE, None, old, None))  # Activate only after the service is in place.
     if not plan:
@@ -178,7 +252,16 @@ def install(root, driver):
             dst = root / rel
             tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=dst.parent)))
             candidate = tmp / dst.name
-            if rel == CACHE:
+            if rel == ACCOUNT_JOBS:
+                candidate.mkdir(mode=0o755)
+                candidate.chmod(0o755)
+                for name, job in definitions.items():
+                    f = candidate / name
+                    f.write_bytes(plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
+                    f.chmod(0o444)
+                    require(plistlib.loads(f.read_bytes()) == job, f"Staging failed for {name}")
+                desired = snapshot(candidate, rel)
+            elif rel == CACHE:
                 candidate.write_bytes(data)
                 shutil.copystat(dst, candidate)
                 require(candidate.read_bytes() == data, "Failed to stage launchd cache")
