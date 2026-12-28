@@ -1,5 +1,7 @@
 # Build outputs and firmware. work/ holds files of Apple. Never commit them.
 build/
+!graphics/reims-vgpu/crates/reims-vgpu-window/build/
+!graphics/reims-vgpu/crates/reims-vgpu-window/build/**
 work/
 
 # Firmware and system files of Apple, wherever they are
