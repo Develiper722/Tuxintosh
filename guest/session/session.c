@@ -206,6 +206,130 @@ static int finder_to_front(void) {
   return 0;
 }
 
+// CoreFoundation / HIServices helpers resolved via dlsym to distinguish a
+// regular menu-bar application from a menu-less LSUIElement / background agent.
+struct psn_info_api {
+  int ready;
+  void* (*copy_dict)(const u32 psn[2], u32 mask);
+  const void* (*dict_get)(const void* dict, const void* key);
+  void* (*str_new)(const void* alloc, const char* cstr, u32 encoding);
+  unsigned long (*type_id)(const void* obj);
+  unsigned long (*bool_type)(void);
+  unsigned char (*bool_val)(const void* obj);
+  unsigned long (*num_type)(void);
+  unsigned char (*num_val)(const void* num, long type, void* out);
+  unsigned long (*str_type)(void);
+  unsigned char (*str_cstr)(const void* str, char* buf, long max_len, u32 encoding);
+  void* key_ui_element;
+  void* key_background;
+};
+
+static struct psn_info_api g_psn_api;
+
+static void init_psn_api(void) {
+  if (g_psn_api.ready) return;
+  g_psn_api.ready = 1;
+  void* hi = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/"
+                    "Versions/A/HIServices", 1);
+  void* cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", 1);
+  if (!hi || !cf) return;
+  g_psn_api.copy_dict = dlsym(hi, "ProcessInformationCopyDictionary");
+  g_psn_api.dict_get = dlsym(cf, "CFDictionaryGetValue");
+  g_psn_api.str_new = dlsym(cf, "CFStringCreateWithCString");
+  g_psn_api.type_id = dlsym(cf, "CFGetTypeID");
+  g_psn_api.bool_type = dlsym(cf, "CFBooleanGetTypeID");
+  g_psn_api.bool_val = dlsym(cf, "CFBooleanGetValue");
+  g_psn_api.num_type = dlsym(cf, "CFNumberGetTypeID");
+  g_psn_api.num_val = dlsym(cf, "CFNumberGetValue");
+  g_psn_api.str_type = dlsym(cf, "CFStringGetTypeID");
+  g_psn_api.str_cstr = dlsym(cf, "CFStringGetCString");
+  if (g_psn_api.str_new) {
+    // kCFStringEncodingUTF8 = 0x08000100
+    g_psn_api.key_ui_element = g_psn_api.str_new(0, "LSUIElement", 0x08000100u);
+    g_psn_api.key_background = g_psn_api.str_new(0, "LSBackgroundOnly", 0x08000100u);
+  }
+}
+
+static int cf_truthy(const void* val) {
+  if (!val || !g_psn_api.type_id) return 0;
+  unsigned long tid = g_psn_api.type_id(val);
+  if (g_psn_api.bool_type && g_psn_api.bool_val && tid == g_psn_api.bool_type())
+    return g_psn_api.bool_val(val) != 0;
+  if (g_psn_api.num_type && g_psn_api.num_val && tid == g_psn_api.num_type()) {
+    int n = 0;
+    // kCFNumberIntType = 9
+    return g_psn_api.num_val(val, 9, &n) && n != 0;
+  }
+  if (g_psn_api.str_type && g_psn_api.str_cstr && tid == g_psn_api.str_type()) {
+    char buf[8] = {0};
+    if (!g_psn_api.str_cstr(val, buf, (long)sizeof buf, 0x08000100u)) return 0;
+    return buf[0] == '1' || buf[0] == 't' || buf[0] == 'T' || buf[0] == 'y' || buf[0] == 'Y';
+  }
+  return 0;
+}
+
+static int psn_is_agent(const u32 psn[2]) {
+  init_psn_api();
+  if (!g_psn_api.copy_dict || !g_psn_api.dict_get) return 0;
+  // kProcessDictionaryIncludeAllInformationMask = 0xffffffff
+  void* info = g_psn_api.copy_dict(psn, 0xffffffffu);
+  if (!info) return 0;
+  int agent = (g_psn_api.key_ui_element && cf_truthy(g_psn_api.dict_get(info, g_psn_api.key_ui_element))) ||
+              (g_psn_api.key_background && cf_truthy(g_psn_api.dict_get(info, g_psn_api.key_background)));
+  CFRelease(info);
+  return agent;
+}
+
+static int pid_has_visible_normal_window(int cid, int target_pid) {
+  int list[64], n = 0;
+  if (SLSGetWindowList(cid, 0, 64, list, &n)) return 0;
+  for (int i = 0; i < n && i < 64; ++i) {
+    unsigned char on = 0;
+    int level = 0, owner = 0, pid = 0;
+    float alpha = 0;
+    double r[4] = {0, 0, 0, 0};
+    if (SLSWindowIsOrderedIn(cid, list[i], &on) || !on) continue;
+    if (SLSGetWindowOwner(cid, list[i], &owner) || SLSConnectionGetPID(owner, &pid) || pid != target_pid) continue;
+    if (SLSGetWindowLevel(cid, list[i], &level) || level < 0 || level >= 24) continue;
+    if (SLSGetWindowAlpha(cid, list[i], &alpha) || alpha <= 0.01f) continue;
+    if (SLSGetScreenRectForWindow(cid, list[i], r) || r[2] < 32.0 || r[3] < 32.0) continue;
+    return 1;
+  }
+  return 0;
+}
+
+// When the last foreground application exits (for example System Settings),
+// WindowServer in this guest can be left with no valid front app or hand the
+// front slot to a menu-less agent, causing the top menu bar to disappear until
+// Finder's desktop window is clicked. Restore Finder to the front without
+// disturbing regular apps or agents showing an interactive window.
+static void ensure_front_application(const u32 self_psn[2]) {
+  static u32 last_front[2] = {0, 0};
+  static int last_is_agent = 0;
+  int cid = SLSMainConnectionID();
+  u32 front[2] = {0, 0};
+  int front_owner = 0, front_pid = 0;
+  if (SLPSGetFrontProcess(front) || (!front[0] && !front[1]) ||
+      (front[0] == self_psn[0] && front[1] == self_psn[1]) ||
+      SLSGetConnectionIDForPSN(cid, front, &front_owner) ||
+      SLSConnectionGetPID(front_owner, &front_pid) || front_pid <= 0) {
+    last_front[0] = last_front[1] = 0;
+    last_is_agent = 0;
+    finder_to_front();
+    return;
+  }
+  if (front[0] != last_front[0] || front[1] != last_front[1]) {
+    last_front[0] = front[0];
+    last_front[1] = front[1];
+    last_is_agent = psn_is_agent(front);
+  }
+  if (last_is_agent && !pid_has_visible_normal_window(cid, front_pid)) {
+    last_front[0] = last_front[1] = 0;
+    last_is_agent = 0;
+    finder_to_front();
+  }
+}
+
 // Opens the login keychain of the user, as loginwindow does with the password of the login.
 // SecKeychainLogin of the Security framework makes the keychain if the user has none, makes
 // it the default one and unlocks it. Without it the user has no keychain, and a program
@@ -428,10 +552,23 @@ int main(int argc, char** argv) {
   // catalogue services after Finder so that the first App Store request
   // has a live XPC endpoint. No sign-in or Store transaction is performed.
   if (live_network == kLiveHost) store_services(uid);
-  // The desktop needs some time to draw. Two reports go to the log, then nothing more.
-  sleep(30 - waited);
-  report();
-  sleep(30);
-  report();
-  for (;;) pause();
+  // The desktop needs some time to draw. Two reports go to the log, while
+  // keeping Finder in front if the last foreground app exits and leaves no
+  // menu-bar owner.
+  int elapsed_ms = waited * 1000;
+  int reported = 0;
+  for (;;) {
+    usleep(500000);
+    if (reported < 2) {
+      elapsed_ms += 500;
+      if (reported == 0 && elapsed_ms >= 30000) {
+        report();
+        reported = 1;
+      } else if (reported == 1 && elapsed_ms >= 60000) {
+        report();
+        reported = 2;
+      }
+    }
+    ensure_front_application(serial);
+  }
 }
