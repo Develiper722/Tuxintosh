@@ -6,8 +6,8 @@
   </picture>
 </p>
 <p align="center">
-  <a href="docs/desktop-readiness.md"><strong>Percentage to being DE ready · 50%</strong></a><br>
-  <img src="docs/images/desktop-readiness.svg" width="224" height="6" alt="8 of 16 desktop milestones demonstrated">
+  <a href="docs/desktop-readiness.md"><strong>Estimated DE readiness · 75%</strong></a><br>
+  <img src="docs/images/desktop-readiness.svg" width="224" height="6" alt="Estimated desktop readiness of 75%">
 </p>
 
 <h1 align="center">Tuxintosh</h1>
@@ -23,7 +23,9 @@ Tuxintosh is an experimental project to run the full x86-64 macOS Tahoe desktop 
 
 You can open Tuxintosh fullscreen from your application menu or choose **Tuxintosh** at the Linux login screen. Both modes use the same Mac installation. The optional [login session](docs/session.md) adds monitor detection, two-display support and recovery if the Mac desktop exits.
 
-**Experimental · NVIDIA only for acceleration.** The development system uses x86-64 Linux, an RTX 2070 and Qt's XCB backend. AMD and Intel GPU support is planned. The [readiness score](docs/desktop-readiness.md) counts demonstrated desktop workflows. It does not predict app compatibility or time to completion.
+**Experimental · NVIDIA only for acceleration.** The development system uses x86-64 Linux, an RTX 2070 and Qt's XCB backend. AMD and Intel GPU support is planned.
+
+The [readiness score](docs/desktop-readiness.md) estimates how usable Tuxintosh is as an everyday desktop across ten equally weighted areas. Working features earn partial credit while broader testing continues. The [verification checklist](docs/desktop-readiness.md#verification-checklist) tracks completed tests separately.
 
 ## What's new
 
