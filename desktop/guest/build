@@ -86,6 +86,12 @@ for name in LinuxFiles.app TuxIndex.app TuxMetadata org.tuxintosh.metadata.plist
 done
 install -D -m755 "$stage/TuxBridge" "$driver/../bin/TuxBridge"
 
+# Optional companion shortcut. Installation requires an explicit one-shot request.
+"${cc[@]}" -fno-objc-arc -c skydive/OpenSkydive.c -o "$stage/OpenSkydive.o"
+"$ld" -arch x86_64 -platform_version macos 13.0 "$version" -syslibroot "$sdk" \
+    -adhoc_codesign -no_fixup_chains -lSystem -o "$stage/OpenSkydive" "$stage/OpenSkydive.o"
+install -D -m755 "$stage/OpenSkydive" "$driver/../bin/TuxOpenSkydive"
+
 screenshot="$driver/../bin/Tuxintosh Screenshot.app/Contents"
 install -D -m644 screenshot/Info.plist "$screenshot/Info.plist"
 install -D -m755 "$stage/TuxintoshScreenshot" "$screenshot/MacOS/TuxintoshScreenshot"

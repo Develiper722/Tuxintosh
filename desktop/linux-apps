@@ -1404,11 +1404,92 @@ def sync_guest_driver(root, package, name):
     os.setxattr(dst, "user.idroid.owner", ownership, follow_symlinks=False)
 
 
+def install_skydive_shortcut(root, package):
+    """One-time, opt-in repair for a Dock pin pointing at the private companion."""
+    root = root.resolve(strict=True)
+    support = root / GUEST_SUPPORT.lstrip("/")
+    request = support / "install-skydive-shortcut"
+    if not request.is_file() or request.resolve() != request or request.stat().st_size:
+        return
+    app = root / "Applications/Open Skydive.app"
+    chat = root / "Applications/ChatGPT.app/Contents"
+    companion = chat / "Resources/Skydive.app/Contents"
+    icon = companion / "Resources/SkydiveAppIcon.icns"
+    dock = root / "Users/darwin/Library/Preferences/com.apple.dock.plist"
+    for path in (chat / "Info.plist", companion / "Info.plist", icon, dock):
+        if not path.is_file() or path.resolve() != path or path.stat().st_size > 8 * 1024**2:
+            raise ValueError("missing or unexpected Skydive shortcut input")
+    if (plistlib.loads((chat / "Info.plist").read_bytes()).get("CFBundleIdentifier") != "com.openai.codex"
+            or plistlib.loads((companion / "Info.plist").read_bytes()).get("CFBundleIdentifier") != "com.openai.sky.dive"):
+        raise ValueError("unrecognized companion bundle")
+    identifier = "org.tuxintosh.OpenSkydive"
+    helper = package / "metal/bin/TuxOpenSkydive"
+    if not helper.is_file() or helper.resolve() != helper or not os.access(helper, os.X_OK):
+        raise ValueError("missing companion launcher")
+    binary = helper.read_bytes()
+    if not os.path.lexists(app):
+        with tempfile.TemporaryDirectory(dir=app.parent) as tmp:
+            contents = Path(tmp) / app.name / "Contents"
+            (contents / "MacOS").mkdir(parents=True)
+            (contents / "Resources").mkdir()
+            info = dict(CFBundleIdentifier=identifier, CFBundleName="Open Skydive",
+                        CFBundleExecutable="OpenSkydive", CFBundleIconFile="Skydive.icns",
+                        CFBundlePackageType="APPL", CFBundleVersion="1", LSUIElement=True)
+            atomic_write(contents / "Info.plist", plistlib.dumps(info))
+            atomic_write(contents / "MacOS/OpenSkydive", binary, 0o755)
+            atomic_write(contents / "Resources/Skydive.icns", icon.read_bytes())
+            # Tuxintosh can start with umask 077. The guest owner of an
+            # Applications bundle is root, so Launch Services needs traversal.
+            for directory in (contents.parent, contents, contents / "MacOS", contents / "Resources"):
+                directory.chmod(0o755)
+            contents.parent.rename(app)
+    exe = app / "Contents/MacOS/OpenSkydive"
+    info_path = app / "Contents/Info.plist"
+    if (info_path.resolve() != info_path or info_path.stat().st_size > 65536
+            or plistlib.loads(info_path.read_bytes()).get("CFBundleIdentifier") != identifier
+            or exe.resolve() != exe or not exe.is_file() or exe.stat().st_size != len(binary)
+            or exe.read_bytes() != binary or not os.access(exe, os.X_OK)):
+        raise ValueError("another Open Skydive app already exists")
+
+    # Update only the exact original pin. Do not add a pin or change a user's
+    # chosen positions. The old bookmark would resolve back to the raw helper.
+    original = dock.read_bytes()
+    prefs = plistlib.loads(original)
+    pins = [tile.get("tile-data", {}) for tile in prefs.get("persistent-apps", [])]
+    old = "file:///Users/darwin/.codex/skydive/Skydive.app/"
+    for pin in pins:
+        if (pin.get("bundle-identifier") != "com.openai.sky.dive"
+                or pin.get("file-data", {}).get("_CFURLString") != old):
+            continue
+        backup = support / "dock-before-skydive.plist"
+        if os.path.lexists(backup):
+            raise ValueError("existing Skydive Dock backup")
+        with backup.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(original)
+        for key in ("book", "file-mod-date", "parent-mod-date"):
+            pin.pop(key, None)
+        pin["file-data"] = {"_CFURLStringType": 15, "_CFURLString": "file:///Applications/Open%20Skydive.app/"}
+        pin["bundle-identifier"] = identifier
+        pin["file-label"] = "Open Skydive"
+        data = plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY, sort_keys=False)
+        if dock.read_bytes() != original:
+            raise ValueError("Dock preferences changed during setup")
+        atomic_write(dock, data, 0o600)
+        set_guest_owner(dock)
+        break
+    request.unlink()
+
+
 def sync_root(root, package):
     root = Path(root)
     package = Path(package).resolve(strict=True)
     if not root.is_dir():
         raise ValueError(f"Mac root is missing: {root}")
+    try:
+        install_skydive_shortcut(root, package)
+    except (OSError, ValueError, TypeError, AttributeError, plistlib.InvalidFileException) as exc:
+        print(f"Optional Skydive shortcut skipped: {exc}", file=sys.stderr)
     for name in ("TuxRealtimeVideo.dylib", "TuxLauncherGL.dylib"):
         sync_guest_driver(root.resolve(strict=True), package, name)
     apps_dir = root / GUEST_APPS.lstrip("/")

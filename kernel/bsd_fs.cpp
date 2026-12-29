@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/openat2.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -409,6 +410,12 @@ int clone_tree(const char* src, const char* dst, bool own, bool copy_acl, int de
         if (r < 0) e = d::err(errno);
         break;
       }
+    }
+    // cp -cRpP relies on clonefile to preserve regular-file timestamps.
+    // Keep the destination pinned, including on the byte-copy fallback.
+    if (!e && d::g_macos_ssv) {
+      const struct timespec times[] = {st.st_atim, st.st_mtim};
+      if (futimens(out, times) != 0) e = d::err(errno);
     }
     close(in);
     close(out);
@@ -1293,13 +1300,45 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
 // options (FSOPT_*).
 constexpr uint32_t kCmnSet = 0x51C7FF00u, kCmnVolSet = 0x00006700u, kVolSet = 0x80002000u, kFileSet = 0x20u;
 constexpr uint64_t kAttrMaxBuffer = 8192;
-// Not following a link, which FSOPT_NOFOLLOW and FSOPT_NOFOLLOW_ANY ask for, is done below.
-// The other restriction a lookup can carry - nothing outside the starting directory,
-// FSOPT_RESOLVE_BENEATH - is not one ikernel can keep: a path is resolved to a host path
-// here (path::resolve) and the host then looks that up again for each operation, so what
-// was checked is not held until the file is changed. A call that asks for it is refused
-// before anything is looked at, not answered as if the restriction held.
-constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
+
+// Apple's cp -p uses FSOPT_RESOLVE_BENEATH when restoring tree timestamps.
+// Pin the target with the host's scoped walk. Require the guest's volume and
+// symlink mapping to agree before authorizing changes to that descriptor.
+int pin_beneath(int dirfd, const char* name, int flags, bool no_links, int* held) {
+  if (*name == '/') return d::EXDEV_;
+  char mapped[path::kMax];
+  int base;
+  if (dirfd == d::AT_FDCWD_) {
+    if (int e = path::resolve(".", true, mapped)) return e;
+    base = open(mapped, O_DIRECTORY | O_PATH | O_CLOEXEC);
+  } else {
+    base = fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
+  }
+  if (base < 0) return d::err(errno);
+  struct open_how how{};
+  how.flags = flags;
+  how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | (no_links ? RESOLVE_NO_SYMLINKS : 0);
+  int fd = static_cast<int>(syscall(SYS_openat2, base, name, &how, sizeof how));
+  int e = 0;
+  if (fd < 0) {
+    e = errno == ENOSYS ? d::ENOTSUP_ : d::err(errno);
+  } else {
+    e = at_path(base, name, !(flags & O_NOFOLLOW), mapped, nullptr, no_links);
+    if (!e) {
+      struct stat scoped{}, guest{};
+      if (fstat(fd, &scoped) || fstatat(AT_FDCWD, mapped, &guest, flags & O_NOFOLLOW ? AT_SYMLINK_NOFOLLOW : 0))
+        e = d::err(errno);
+      else if (scoped.st_dev != guest.st_dev || scoped.st_ino != guest.st_ino)
+        e = d::EXDEV_;
+      else if (d::is_macos_sealed_host_path(mapped) || d::is_macos_sealed_fd(fd))
+        e = d::EROFS_;
+    }
+    if (e) close(fd);
+    else *held = fd;
+  }
+  close(base);
+  return e;
+}
 
 // setattrlist, fsetattrlist and setattrlistat, in the order of XNU's setattrlist_internal:
 // the file is found first, then the list is validated and the buffer unpacked, the caller
@@ -2513,12 +2552,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_setattrlistat;
       int64_t dirfd = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_;
       uint64_t opts = isat ? a[5] : a[4];
-      if (opts & kFsoptRestrictedLookup) {
-        ILOG(kMissing, "%s: lookup options %#llx are not kept", bsd_name(n),
-             static_cast<unsigned long long>(opts & kFsoptRestrictedLookup));
-        *out = Sys::fail(d::ENOTSUP_);
-        return true;
-      }
       char name[kDarwinPathMax];
       if ((e = copy_in_path(a[isat ? 1 : 0], name))) { *out = Sys::fail(e); return true; }
       // A path that ends in a slash names a directory: a link there is followed, and
@@ -2536,11 +2569,19 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // FSOPT_NOFOLLOW_ANY refuses a link anywhere in the path, not only in the last
       // component: the resolver answers ELOOP for one in the middle.
       const bool no_links = (opts & kFsoptNoFollowAny) != 0;
-      if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links))) { *out = Sys::fail(e); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      // The file itself, held from here to the last change (do_setattrlist).
-      int held = open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0));
-      if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
+      const int flags = O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0);
+      int held;
+      if (opts & kFsoptResolveBeneath) {
+        if ((e = pin_beneath(static_cast<int>(dirfd), name, flags, no_links, &held))) {
+          *out = Sys::fail(e);
+          return true;
+        }
+      } else {
+        if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links))) { *out = Sys::fail(e); return true; }
+        if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+        held = open(hp, flags);
+        if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
+      }
       *out = do_setattrlist(held, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts);
       close(held);
       return true;
