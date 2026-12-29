@@ -8,6 +8,7 @@
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1082,6 +1083,58 @@ int mapped_root(const MapInfo& mi) {
          id > 0 && id < kEntries ? id : -1;
 }
 
+// Apfelkern: On Btrfs, fstat() returns the subvolume's anonymous st_dev while
+// /proc/self/maps prints the superblock's s_dev. Fast path checks direct equality;
+// on Btrfs mismatch, verify and cache the superblock device and canonical directory
+// so another subvolume on the same filesystem cannot collide on st_ino.
+bool same_maps_dev(int fd, const struct stat& st, const MapInfo& mi) {
+  if (major(st.st_dev) == mi.dev_major && minor(st.st_dev) == mi.dev_minor) return true;
+  if (major(st.st_dev) != 0 || mi.dev_major != 0) return false;
+  struct statfs fs{};
+  if (fstatfs(fd, &fs) != 0 || static_cast<uint32_t>(fs.f_type) != 0x9123683e) return false;
+  const char* slash = strrchr(mi.path, '/');
+  if (!slash || slash == mi.path) return false;
+  const size_t dir_len = static_cast<size_t>(slash - mi.path);
+
+  static std::atomic_flag lock = ATOMIC_FLAG_INIT;
+  static dev_t cached_dev = 0;
+  static uint32_t cached_minor = 0;
+  static size_t cached_dir_len = 0;
+  static char cached_dir[path::kMax];
+
+  {
+    while (lock.test_and_set(std::memory_order_acquire)) {}
+    const bool hit = cached_dev == st.st_dev && cached_dir_len == dir_len &&
+                     cached_minor == mi.dev_minor && dir_len > 0 &&
+                     memcmp(cached_dir, mi.path, dir_len) == 0;
+    lock.clear(std::memory_order_release);
+    if (hit) return true;
+  }
+
+  if (st.st_size <= 0) return false;
+  void* probe = mmap(nullptr, kHostPage, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (probe == MAP_FAILED) return false;
+  MapInfo probe_mi{};
+  const bool ok = map_info(reinterpret_cast<uintptr_t>(probe), &probe_mi);
+  munmap(probe, kHostPage);
+  if (!ok || probe_mi.inode != st.st_ino || probe_mi.dev_major != 0) return false;
+  const char* pslash = strrchr(probe_mi.path, '/');
+  if (!pslash || pslash == probe_mi.path) return false;
+  const size_t pdir_len = static_cast<size_t>(pslash - probe_mi.path);
+  if (pdir_len >= sizeof cached_dir) return false;
+
+  while (lock.test_and_set(std::memory_order_acquire)) {}
+  cached_dev = st.st_dev;
+  cached_minor = probe_mi.dev_minor;
+  cached_dir_len = pdir_len;
+  memcpy(cached_dir, probe_mi.path, pdir_len);
+  cached_dir[pdir_len] = '\0';
+  lock.clear(std::memory_order_release);
+
+  return probe_mi.dev_minor == mi.dev_minor && pdir_len == dir_len &&
+         memcmp(probe_mi.path, mi.path, dir_len) == 0;
+}
+
 // Hold the root across open, destination replacement and publication of
 // any alias. A recycled slot must never untrack or supply a different file.
 struct MappedRoot {
@@ -1122,7 +1175,7 @@ struct MappedRoot {
     fd = snapshot::open_backing(name, O_RDONLY | O_NOFOLLOW);
     struct stat st{};
     if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        major(st.st_dev) != mi.dev_major || minor(st.st_dev) != mi.dev_minor ||
+        !same_maps_dev(fd, st, mi) ||
         st.st_ino != mi.inode || offset > uint64_t(st.st_size) ||
         len > uint64_t(st.st_size) - offset) return false;
     // An interior mprotect can split a single exported buffer across
