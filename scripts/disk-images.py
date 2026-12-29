@@ -8,6 +8,9 @@ import argparse, contextlib, ctypes, errno, hashlib, os, re, shutil, signal, sta
 HOME = "Users/darwin"
 BOX = "Library/Application Support/Apfelkern/DiskImages"
 DEST = HOME + "/Downloads/Opened Disk Images"
+GUEST_OWNER = struct.pack('<II',501,20)
+# v1 folders can have intact contents but no owner after a Finder move.
+TREE_ATTR = 'user.apfelkern.tree-v2'
 ID = re.compile(r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\.request")
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 FILE = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
@@ -84,11 +87,15 @@ def validate(tree):
         if stat.S_ISLNK(mode):
             if os.path.isabs(os.readlink(p)) or not p.resolve(strict=True).is_relative_to(tree):
                 raise Problem("The image contains a link outside its folder.")
+            continue
         elif stat.S_ISDIR(mode):
             p.chmod(0o755)
             todo.extend(p.iterdir())
         elif stat.S_ISREG(mode): p.chmod(0o755 if mode & 0o111 else 0o644)
         else: raise Problem("Unsupported file type in disk image.")
+        # /Users implicitly gives these files to the login. Record that owner
+        # on the staged inodes so a rename into /Applications retains it.
+        os.setxattr(p,'user.idroid.owner',GUEST_OWNER,follow_symlinks=False)
 
 # The top directory's mtime misses edits or removals inside a bundle. Keep
 # a compact record of the descendants without rereading their file data.
@@ -162,7 +169,7 @@ def open_image(root, state, tool, raw):
                     try:
                         if (os.getxattr(prev,'user.apfelkern.source')==stamp and
                             os.fstat(prev).st_mtime_ns==int(os.getxattr(prev,'user.apfelkern.mtime')) and
-                            os.getxattr(prev,'user.apfelkern.tree-v1')==tree_stamp(prev)):
+                            os.getxattr(prev,TREE_ATTR)==tree_stamp(prev)):
                             return response
                     except (OSError,ValueError,RecursionError,struct.error):pass
                     finally:os.close(prev)
@@ -183,7 +190,7 @@ def open_image(root, state, tool, raw):
                 with contextlib.suppress(OSError,ValueError,RecursionError,struct.error):
                     fd=os.open(tree,DIR)
                     try:
-                        os.setxattr(fd,'user.apfelkern.tree-v1',tree_stamp(fd))
+                        os.setxattr(fd,TREE_ATTR,tree_stamp(fd))
                         os.setxattr(fd,'user.apfelkern.mtime',str(os.fstat(fd).st_mtime_ns).encode())
                         os.setxattr(fd,'user.apfelkern.source',stamp)
                     finally: os.close(fd)
@@ -445,7 +452,7 @@ def process(root,state,tool,box,name,volumes=None):
     tmp=out+'.'+os.urandom(8).hex()
     fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=box)
     with os.fdopen(fd,'wb') as fp:
-        os.setxattr(fp.fileno(),'user.idroid.owner',struct.pack('<II',501,20))
+        os.setxattr(fp.fileno(),'user.idroid.owner',GUEST_OWNER)
         fp.write(reply.encode())
     os.replace(tmp,out,src_dir_fd=box,dst_dir_fd=box)
     print('Apfelkern disk image:',reply.splitlines()[0],flush=True)
@@ -463,7 +470,7 @@ def main():
     volumes=ImageVolumes(a.root,tool) if a.volumes else None
     with contextlib.ExitStack() as cleanup, folder(a.root,BOX,True) as box:
         if volumes:cleanup.callback(volumes.close)
-        os.setxattr(box,'user.idroid.owner',struct.pack('<II',501,20))
+        os.setxattr(box,'user.idroid.owner',GUEST_OWNER)
         while os.getppid()==a.watch_pid:
             if volumes:volumes.reap()
             for name in os.listdir(box):
