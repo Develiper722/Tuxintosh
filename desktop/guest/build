@@ -36,6 +36,10 @@ link=("$ld" -arch x86_64 -platform_version macos 13.0 "$version" -syslibroot "$s
     -adhoc_codesign -no_fixup_chains -lSystem -framework CoreFoundation -framework VideoToolbox \
     -dylib -install_name @rpath/TuxRealtimeVideo.dylib -o "$stage/TuxRealtimeVideo.dylib" "$stage/RealtimeVideo.o"
 install -m755 "$stage/TuxRealtimeVideo.dylib" "$driver/TuxRealtimeVideo.dylib"
+"${cc[@]}" -fno-objc-arc -c LauncherGL.m -o "$stage/LauncherGL.o"
+"${link[@]}" -framework AppKit -dylib -install_name @rpath/TuxLauncherGL.dylib \
+    -o "$stage/TuxLauncherGL.dylib" "$stage/LauncherGL.o"
+install -m755 "$stage/TuxLauncherGL.dylib" "$driver/TuxLauncherGL.dylib"
 "${cc[@]}" -c TuxBridge.m -o "$stage/TuxBridge.o"
 "${link[@]}" -framework AppKit -framework ImageIO -framework CoreFoundation \
     -framework CoreAudio -framework CoreGraphics -o "$stage/TuxBridge" "$stage/TuxBridge.o"

@@ -1305,9 +1305,10 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   // Keep this selection local to one Intel app's launch. Leave dyld policy,
   // explicit loader settings, and all other guest programs alone.
   std::vector<const char*> compatible;
-  if (exe.platform == 1 && video::useRealtimeVideo(guest_path, envp)) {
+  const char* binding = exe.platform == 1 ? video::driverBinding(guest_path, envp) : nullptr;
+  if (binding) {
     for (auto p = envp; p && *p; ++p) compatible.push_back(*p);
-    compatible.push_back(video::kBinding);
+    compatible.push_back(binding);
     compatible.push_back(nullptr);
     envp = compatible.data();
   }

@@ -1374,21 +1374,22 @@ def ensure_spotlight(root):
     return markers, restored, merged
 
 
-def sync_realtime_video(root, package):
-    """Install only our packaged codec helper. No change to application bundles."""
-    name = "TuxRealtimeVideo.dylib"
+def sync_guest_driver(root, package, name):
+    """Install only the desktop's packaged drivers, outside application bundles."""
+    if name not in ("TuxRealtimeVideo.dylib", "TuxLauncherGL.dylib"):
+        raise ValueError("Unknown guest driver")
     src = package / "metal" / "driver" / name
     if not src.exists():
         return  # a minimal build with no desktop drivers
     if src.resolve(strict=True) != src or not src.is_file() or not 4096 <= src.stat().st_size <= 262144:
-        raise ValueError("Invalid realtime video driver")
+        raise ValueError("Invalid guest driver")
     support = root / GUEST_SUPPORT.lstrip("/")
     if support.resolve() != support:
         raise ValueError("Refusing a redirected guest driver directory")
     support.mkdir(parents=True, exist_ok=True)
     dst = support / name
     if dst.is_symlink() or (dst.exists() and (not dst.is_file() or dst.stat().st_nlink != 1)):
-        raise ValueError("Invalid realtime video destination")
+        raise ValueError("Invalid guest driver destination")
     data = src.read_bytes()
     if not dst.exists() or dst.stat().st_size != len(data) or dst.read_bytes() != data:
         atomic_write(dst, data, 0o755)
@@ -1408,7 +1409,8 @@ def sync_root(root, package):
     package = Path(package).resolve(strict=True)
     if not root.is_dir():
         raise ValueError(f"Mac root is missing: {root}")
-    sync_realtime_video(root.resolve(strict=True), package)
+    for name in ("TuxRealtimeVideo.dylib", "TuxLauncherGL.dylib"):
+        sync_guest_driver(root.resolve(strict=True), package, name)
     apps_dir = root / GUEST_APPS.lstrip("/")
     apps_dir.mkdir(parents=True, exist_ok=True)
     support = root / GUEST_LINUX.lstrip("/")

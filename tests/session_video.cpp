@@ -16,5 +16,16 @@ int main() {
   assert(!strcmp(two, one));
   assert(!packageVideoPath(unknown, sizeof unknown));
   assert(!packageVideoPath(small, sizeof small));
+  using idroid::video::Driver;
+  using idroid::video::driverFor;
+  assert(driverFor("/Applications/Minecraft.app/Contents/MacOS/launcher") == Driver::launcherGL);
+  assert(driverFor("/Applications/Other.app/Contents/MacOS/launcher") == Driver::none);
+  assert(driverFor("/Applications/Minecraft.app/Contents/MacOS/launcher-Helper") == Driver::none);
+  assert(driverFor("/Users/test/.codex/skydive/Skydive.app/Contents/MacOS/Skydive") == Driver::realtime);
+  assert(driverFor("/Users/test/Library/Java/bin/java") == Driver::none);
+  char gl[128] = "/test/metal/kernel/ikernel-dual";
+  assert(packageVideoPath(gl, sizeof gl, Driver::launcherGL));
+  assert(!strcmp(gl, "/test/metal/driver/TuxLauncherGL.dylib"));
+  assert(!packageVideoPath(unknown, sizeof unknown, Driver::none));
   puts("PASS single and dual video driver lookup, unknown names and short buffers");
 }
