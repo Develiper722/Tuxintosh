@@ -32,7 +32,8 @@ SCRATCH = STATE / "boot"
 # The shared Vulkan device faulted during ChatGPT startup after login.
 # Keep the desktop, ChatGPT's native window and Brave accelerated. This
 # build can use either the generic Aperitif helper or a dedicated GPU one.
-GPU_EXCLUDE = ("WallpaperAgent", "Codex (Aperitif)", "Codex (Aperitif GPU)",
+GPU_EXCLUDE = ("WallpaperAgent", "WallpaperAerialsExtension",
+               "Codex (Aperitif)", "Codex (Aperitif GPU)",
                "Codex (GPU)", "Codex (Service)")
 SURFACE_MB = 1024
 
@@ -315,6 +316,82 @@ def finish_adopted_guest(boot, kernel):
             return
 
 
+def parse_panel_size(value):
+    match = re.fullmatch(r"([0-9]+)x([0-9]+)", value or "")
+    if not match:
+        raise argparse.ArgumentTypeError("expected WxH (for example 1920x1080 or 1920x1200)")
+    w, h = map(int, match.groups())
+    if not (320 <= w <= 4095 and 320 <= h <= 4095):
+        raise argparse.ArgumentTypeError("panel dimensions must be between 320 and 4095")
+    return f"{w}x{h}"
+
+def fit_edid_rate(w, h, hz):
+    # Match kernel/intel_timing.h's 16-bit 10 kHz EDID pixel-clock ceiling.
+    max_hz = 655350000 // ((w + 60) * (h + 20))
+    if max_hz < 10:
+        return None
+    return min(300, max(10, min(hz, max_hz)))
+
+def parse_xrandr_mode(output, monitor):
+    # Extract the active mode (* marker) for the selected output, or the
+    # primary/first connected output when no monitor name was supplied.
+    blocks = []
+    current = None
+    for line in output.splitlines():
+        if not line:
+            continue
+        if not line[0].isspace():
+            match = re.match(r"^(\S+)\s+connected\b(.*)$", line)
+            if match:
+                current = (match[1], "primary" in match[2].split(), [])
+                blocks.append(current)
+            else:
+                current = None
+        elif current is not None:
+            current[2].append(line)
+    chosen = None
+    if monitor:
+        chosen = next((b for b in blocks if b[0] == monitor), None)
+    if chosen is None and not monitor:
+        chosen = next((b for b in blocks if b[1]), blocks[0] if blocks else None)
+    if chosen is None:
+        return None, None
+    for row in chosen[2]:
+        if "*" not in row:
+            continue
+        size = re.match(r"^\s*([0-9]+)x([0-9]+)\b", row)
+        rate = re.search(r"([0-9]+(?:\.[0-9]+)?)\*", row)
+        if not (size and rate):
+            continue
+        w, h = int(size[1]), int(size[2])
+        if not (320 <= w <= 4095 and 320 <= h <= 4095):
+            continue
+        hz = fit_edid_rate(w, h, round(float(rate[1])))
+        if hz is None:
+            continue
+        return f"{w}x{h}", hz
+    return None, None
+
+def detect_display_mode(monitor):
+    try:
+        output = subprocess.check_output(["/usr/bin/xrandr", "--query"], text=True,
+                                         timeout=1, stderr=subprocess.DEVNULL)
+        return parse_xrandr_mode(output, monitor)
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+        return None, None
+
+def resolve_display_mode(size, rate, monitor):
+    detected_size = detected_rate = None
+    if size is None or rate is None:
+        detected_size, detected_rate = detect_display_mode(monitor)
+    final_size = size or detected_size or "1920x1080"
+    w, h = map(int, final_size.split("x"))
+    if rate is None:
+        final_rate = fit_edid_rate(w, h, detected_rate or 72) or 72
+    else:
+        final_rate = rate
+    return final_size, final_rate
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -322,11 +399,14 @@ def main():
     mode.add_argument("--software", action="store_true", help="use the original kernel and software display")
     parser.add_argument("--diagnostic", action="store_true", help="include per-client GPU timings for this run")
     parser.add_argument("--apps-only", action="store_true", help="use Metal in apps and software desktop composition")
-    parser.add_argument("--rate", type=int, choices=range(10,301), metavar="HZ", default=72)
+    parser.add_argument("--rate", type=int, choices=range(10,301), metavar="HZ", default=None,
+                        help="guest refresh rate in Hz (default: match launch monitor, else 72)")
     parser.add_argument("--unpaced", "--uncapped", action="store_true", help="skip display and transport waits for benchmarks, keeping --rate as the virtual clock")
-    parser.add_argument("--size", default="1920x1080", choices=["1920x1080","1600x900","1280x720"])
+    parser.add_argument("--size", type=parse_panel_size, default=None, metavar="WxH",
+                        help="guest display size (default: match launch monitor, else 1920x1080)")
     args = parser.parse_args()
     monitor = launch_monitor()
+    args.size, args.rate = resolve_display_mode(args.size, args.rate, monitor)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = (STATE / "desktop.lock").open("a")
     try:
