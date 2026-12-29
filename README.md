@@ -29,6 +29,7 @@ The [readiness score](docs/desktop-readiness.md) estimates how usable Tuxintosh 
 
 ## What's new
 
+- **Brave startup.** If Brave stays in the Dock without opening a window, try the [optional startup workaround](desktop/guest/README.md#brave-startup). It covers a stalled Apple token service on matching Intel Tahoe installations.
 - **A separate login.** The session checks the display layout before each boot. It can use two equal-sized displays side by side. Safe mode starts with one display and software graphics. Use **Ctrl + Alt + Delete → Log out** to leave the session.
 - **Desktop continuity.** The Mac guest keeps background services running under memory pressure and can register more audit sessions as apps come and go. Linux can still run out of memory. [Memory settings](desktop/README.md#memory-under-load) explain the new per-app limit.
 - **Linux apps on the Mac desktop.** The bridge handles more window controls, tray menus, clipboard formats and audio routing. Tap Super for Mission Control or press Super + Space for Spotlight.
