@@ -192,6 +192,7 @@ struct Portal : QObject {
                 wl_pointer_send_frame(it.value()->handle);
     }
     void clearPointerFocus(){
+        hiddenPointer.clear();
         auto* previous=frameTarget();
         seat->setMouseFocus(nullptr);
         pointerFrame(previous);
@@ -213,7 +214,7 @@ struct Portal : QObject {
     // Qt 6.4 leaves origin() set after cancelDrag(). Track a real start
     // and the optional wl_data_source separately. Never drop on a stale
     // destination, or send cancellation to a client that has disconnected.
-    struct DragResource : wl_listener {
+    struct WatchedResource : wl_listener {
         wl_resource* handle=nullptr;
         bool supplied=false;
         void clear(){
@@ -226,11 +227,63 @@ struct Portal : QObject {
             if(!handle)return;
             notify=[](wl_listener* l,void*){
                 wl_list_remove(&l->link);
-                static_cast<DragResource*>(l)->handle=nullptr;
+                static_cast<WatchedResource*>(l)->handle=nullptr;
             };
             wl_resource_add_destroy_listener(handle,this);
         }
-    } dragSource, localDevice;
+    } dragSource, localDevice, hiddenPointer;
+    uint32_t enterSerial=0;
+    enum class CursorMode { Normal, Camera, Confined, Hidden };
+    struct CursorState {
+        int id=0;
+        CursorMode mode=CursorMode::Normal;
+        QPointF position;
+        QSize size;
+        bool operator==(const CursorState&) const=default;
+    } sentCursor;
+    uint32_t cursorRevision=0, cursorTime=0;
+    void updateCursor(){
+        // A lock consumes deltas. Confinement also uses the raw input path,
+        // but the menu still needs a native pointer at its clipped position.
+        CursorState state;
+        auto i=windows.find(mouse);
+        if(mouse && keyboard && i!=windows.end() && keyboard==root(mouse) &&
+           i->second.published && !windows.at(keyboard).minimized &&
+           i->second.view && seat->mouseFocus()==i->second.view){
+            if(pointer.cameraLocked()){
+                state.mode=CursorMode::Camera;
+                // A hide belonging to the camera cannot outlive its lock.
+                hiddenPointer.clear();
+            }else if(hiddenPointer.handle)state.mode=CursorMode::Hidden;
+            else if(pointer.captured()){
+                state.mode=CursorMode::Confined;
+                state.position=pointerPosition;
+                state.size=i->second.destination;
+            }
+            if(state.mode!=CursorMode::Normal)state.id=mouse;
+        }
+        if(!state.id){
+            if(sentCursor.id && (unlinkat(bridge,"cursor.json",0)==0 || errno==ENOENT))
+                sentCursor={};
+            return;
+        }
+        // Coalesce mouse reports at display cadence. Renew a stationary
+        // lease independently of frame commits so a dead portal fails open.
+        const uint32_t now=comp.currentTimeMsecs();
+        if(state==sentCursor && now-cursorTime<250)return;
+        const char* mode=state.mode==CursorMode::Camera?"camera":
+                         state.mode==CursorMode::Hidden?"hidden":"confined";
+        if(!++cursorRevision)++cursorRevision;
+        QJsonObject obj{{"id",state.id},{"session",qint64(gpu.session)},
+                        {"revision",qint64(cursorRevision)},{"mode",QLatin1String(mode)}};
+        if(state.mode==CursorMode::Confined){
+            obj["x"]=state.position.x();obj["y"]=state.position.y();
+            obj["width"]=state.size.width();obj["height"]=state.size.height();
+        }
+        if(publish(bridge,"cursor.json",QJsonDocument(obj).toJson(QJsonDocument::Compact))){
+            sentCursor=state;cursorTime=now;
+        }
+    }
     QPointer<QWaylandSurface> dragOrigin, localTarget;
     // Qt 6.4 implements only the v4 seat requests. Release v5 seat
     // resources after dispatch, never while a logger is inspecting them.
@@ -260,8 +313,26 @@ struct Portal : QObject {
     wl_protocol_logger* inputLogger=nullptr;
     bool pointerRebound=false;
     static void inputRequest(void* ptr,wl_protocol_logger_type dir,const wl_protocol_logger_message* msg){
-        if(dir!=WL_PROTOCOL_LOGGER_REQUEST)return;
         auto* portal=static_cast<Portal*>(ptr);
+        if(dir!=WL_PROTOCOL_LOGGER_REQUEST){
+            if(msg->message_opcode==WL_POINTER_ENTER && msg->arguments_count==4 &&
+               !strcmp(wl_resource_get_class(msg->resource),"wl_pointer")){
+                portal->enterSerial=msg->arguments[0].u;
+                portal->hiddenPointer.clear();
+            }
+            return;
+        }
+        // A null cursor surface requests software-drawn or invisible input.
+        // Never let another client or an old enter event hide the Mac cursor.
+        if(msg->arguments_count==4 && !strcmp(msg->message->name,"set_cursor") &&
+           !strcmp(wl_resource_get_class(msg->resource),"wl_pointer")){
+            auto* view=portal->seat->mouseFocus();
+            if(view && view->surface() && view->surface()->resource() &&
+               view->surface()->waylandClient()==wl_resource_get_client(msg->resource) &&
+               msg->arguments[0].u==portal->enterSerial)
+                portal->hiddenPointer.set(msg->arguments[1].o?nullptr:msg->resource);
+            return;
+        }
         if(!strcmp(msg->message->name,"get_pointer") &&
            !strcmp(wl_resource_get_class(msg->resource),"wl_seat")){
             auto* view=portal->seat->mouseFocus();
@@ -458,6 +529,7 @@ struct Portal : QObject {
             pointerPosition=pt;pointerMove(i->second.view,pt,pt);
         });
         fifo=eventPipe(input);
+        unlinkat(bridge,"cursor.json",0);
         if(fifo>=0){
             auto* n=new QSocketNotifier(fifo,QSocketNotifier::Read,this);
             connect(n,&QSocketNotifier::activated,this,[this]{
@@ -479,6 +551,7 @@ struct Portal : QObject {
                 // initial mapping alone must not defer the next commit.
                 w.sentOnCommit=w.sentOnCommit && w.sent!=sent;
             }
+            updateCursor();
             output->sendFrameCallbacks();
             wl_display_flush_clients(comp.display());
         };
@@ -515,6 +588,8 @@ struct Portal : QObject {
         if(frameNotifier)frameNotifier->setEnabled(false);
         if(frameClock>=0)close(frameClock);
         tick.stop();
+        hiddenPointer.clear();
+        unlinkat(bridge,"cursor.json",0);
         if(inputLogger)wl_protocol_logger_destroy(inputLogger);
         cancelDrag();
         if(fifo>=0){if(samePipe(fifo,input))unlinkat(input,"events",0);close(fifo);}

@@ -7,6 +7,8 @@ here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 out=${1:-"$here/../../../build/metal/bin/linux-portal"}
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$here/cursor-state.c" -lm -o "$tmp/cursor-state"
+"$tmp/cursor-state"
 protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
 bindings=()
 for feature in relative-pointer pointer-constraints xdg-decoration xdg-activation xdg-shell; do

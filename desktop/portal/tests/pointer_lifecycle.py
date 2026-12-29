@@ -35,6 +35,7 @@ with tempfile.TemporaryDirectory(prefix="pointer-check-") as tmp:
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         window = base / "win-1.json"
         wait(window.exists)
+        cursor = base / "cursor.json"
         with (base / "input/events").open("wb", buffering=0) as fifo:
             click = b"1 move 18 20\n1 button 272 1 18 20\n1 button 272 0 18 20\n1 scroll 0 1 18 20\n"
             fifo.write(b"1 focus 1\n" + click)
@@ -45,9 +46,17 @@ with tempfile.TemporaryDirectory(prefix="pointer-check-") as tmp:
                 time.sleep(.12)
                 step("t")
                 if cmd == "a":
+                    step("h")
+                    wait(cursor.exists)
+                    assert json.loads(cursor.read_bytes())["mode"] == "hidden"
                     step("r")
+                    wait(lambda: not cursor.exists())
                     fifo.write(click + b"1 leave\n1 move 19 20\n")
                     time.sleep(.12)
+                else:
+                    step("s")  # Old enter serial from the released binding.
+                    step("t")  # Let the next display tick publish any stale hide.
+                    assert not cursor.exists(), "a stale client hid the pointer"
             # An ungrabbed popup is visible when the parent is clicked.
             # Touching the owner outside the popup must still deliver a pair.
             step("p")
@@ -55,11 +64,16 @@ with tempfile.TemporaryDirectory(prefix="pointer-check-") as tmp:
             fifo.write(b"1 button 272 1 130 80\n1 button 272 0 130 80\n")
             time.sleep(.12)
             step("t")
+            step("h")
+            wait(cursor.exists)
         output = client.communicate(b"q", timeout=3)[0].decode().splitlines()
         assert not client.returncode and server.poll() is None, output
         assert output.count("enter") >= 2 and output.count("frame") >= 6, output
         assert [x for x in output if x.startswith("button")] == ["button 272 1", "button 272 0"] * 3, output
         assert output.count("axis 0 -10.000") == 2, output
+        client = None
+        wait(lambda: not cursor.exists())
+        print("PASS cursor restoration on pointer release and client exit, stale hide rejected")
         print("PASS clicks and scrolling after delayed mouse binding, release, rebind and popups")
     finally:
         for p in (client, server):

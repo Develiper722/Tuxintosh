@@ -144,9 +144,14 @@ static void delta(void* data,struct zwp_relative_pointer_v1* p,uint32_t hi,uint3
 }
 static const struct zwp_relative_pointer_v1_listener motion={delta};
 #include "selection.inc"
+static uint32_t enter_serial, first_enter;
 static void enter_pointer(void *ctx, struct wl_pointer *p, uint32_t seq, struct wl_surface *s, wl_fixed_t x,wl_fixed_t y) {
- (void)ctx;(void)p;(void)seq;(void)s;(void)x;(void)y;
- if(pointer_test)puts("enter");
+ (void)ctx;(void)p;(void)s;(void)x;(void)y;
+ if(pointer_test){
+    if(!first_enter)first_enter=seq;
+    enter_serial=seq;
+    puts("enter");
+ }
 }
 static void leave_pointer(void *ctx, struct wl_pointer *p, uint32_t seq, struct wl_surface *s) {
  (void)ctx;(void)p;(void)seq;(void)s;
@@ -196,6 +201,10 @@ static void pointer_lifecycle(void){
             new_window(2);
         }else if(cmd=='t'){
             // A roundtrip acknowledges all pending pointer events.
+        }else if(cmd=='h' || cmd=='s'){
+            assert(pointer && enter_serial);
+            if(cmd=='s')assert(first_enter!=enter_serial);
+            wl_pointer_set_cursor(pointer,cmd=='s'?first_enter:enter_serial,NULL,0,0);
         }else if(cmd=='r'){
             assert(pointer);
             wl_pointer_release(pointer);
