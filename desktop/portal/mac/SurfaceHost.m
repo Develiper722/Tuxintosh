@@ -127,6 +127,22 @@ static BOOL postRequest(const char *kind) {
 }
 static id<MTLDevice> gpu;
 static id<MTLCommandQueue> queue;
+
+// The guest driver may rely on a waiter to pump completion. Keep one waiter
+// for the shared Metal queue, in commit order, away from AppKit and input.
+static void waitForFrame(id<MTLCommandBuffer> cmd,dispatch_block_t completed) {
+    static dispatch_queue_t waits;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        waits=dispatch_queue_create("org.tuxintosh.portal.frame-waits",DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(waits,^{
+        @autoreleasepool {
+            [cmd waitUntilCompleted];
+            dispatch_async(dispatch_get_main_queue(),completed);
+        }
+    });
+}
 #include "draw.inc"
 #include "WindowState.h"
 #include "CursorState.h"
@@ -277,14 +293,14 @@ static NSSize logicalSize(NSDictionary *d){
 }
 - (void)raiseWindow;
 @property(nonatomic) unsigned key, session;
-@property(nonatomic) long long sequence;
+@property(nonatomic) long long sequence, pending, newest;
 @property(nonatomic) BOOL popup,clientFrame,subsurface,awaitingParent;
 @property(nonatomic,strong) NSData *lastMetadata;
 @property(nonatomic) BOOL metadataPresented;
 - (void)apply:(NSDictionary *)d parent:(Surface *)owner;
 @property(nonatomic,strong) NSWindow *shell;
 - (void)open:(NSSize)size index:(int)index;
-- (BOOL)present:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token;
+- (id<MTLCommandBuffer>)submit:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token;
 @end
 @implementation Surface
 // Physical left/right information is present for ordinary hardware events.
@@ -705,6 +721,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 // compositor to publish a fresh token once. A later successful frame rearms
 // recovery. SHM uploads can safely use their existing bytes again.
 - (BOOL)finish:(id<MTLCommandBuffer>)cmd token:(uint32_t)token {
+    if(frames<3)fprintf(stderr,"frame id=%u status=%ld\n",_key,(long)cmd.status);
     if(cmd.status==MTLCommandBufferStatusCompleted){
         failedToken=0;refreshSent=NO;frames++;return YES;
     }
@@ -717,15 +734,15 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     }
     return NO;
 }
-- (BOOL)present:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token {
+- (id<MTLCommandBuffer>)submit:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token {
     NSUInteger w=size.width,h=size.height,row=(4*w+255)&~(NSUInteger)255;
-    if(token && (!portalID || w<16 || token==failedToken))return NO;
-    if(!token && pixels.length!=4UL*w*h)return NO;
+    if(token && (!portalID || w<16 || token==failedToken))return nil;
+    if(!token && pixels.length!=4UL*w*h)return nil;
     extent=size;
     if(!CGSizeEqualToSize(metal.drawableSize,size))metal.drawableSize=size;
     if(!token) {
     if(!staging || staging.length<row*h)staging=[gpu newBufferWithLength:row*h options:MTLResourceStorageModeShared];
-    if(!staging.contents)return NO;
+    if(!staging.contents)return nil;
     void *dst=staging.contents;
     const void *src=pixels.bytes;
     if(row==4*w)memcpy(dst,src,row*h);
@@ -733,7 +750,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     }
     id<CAMetalDrawable> drawable=[metal nextDrawable];
     id<MTLTexture> target=drawable.texture;
-    if(!target||target.width!=w||target.height!=h){if(!frames)fprintf(stderr,"missing or mismatched drawable\n");return NO;}
+    if(!target||target.width!=w||target.height!=h){if(!frames)fprintf(stderr,"missing or mismatched drawable\n");return nil;}
     // An exact BGRA upload can land in the native drawable directly. Cropped
     // and alpha-corrected surfaces still use the full texture pass.
     BOOL full=(crop.size.width<=0 || crop.size.height<=0 ||
@@ -744,11 +761,11 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         desc.storageMode=MTLStorageModeManaged;desc.usage=MTLTextureUsageShaderRead;
         source=[gpu newTextureWithDescriptor:desc];
     }
-    if(sample && !source)return NO;
+    if(sample && !source)return nil;
     id<MTLCommandBuffer> cmd=[queue commandBuffer];
-    if(!cmd)return NO;
+    if(!cmd)return nil;
     if(token) {
-        if(!source)return NO;
+        if(!source)return nil;
         uint32_t pid=portalID,x=(uint32_t)w,y=(uint32_t)h;
         // The private GPU service replaces this control message with a copy
         // from a shared GPU allocation. No Linux frame pixels pass through AppKit.
@@ -770,9 +787,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     if(frames<2)[drawable addPresentedHandler:^(id<MTLDrawable> d) {
         fprintf(stderr,"drawable presented=%.4f\n",d.presentedTime);
     }];
-    [cmd presentDrawable:drawable];[cmd commit];[cmd waitUntilCompleted];
-    if(frames<3)fprintf(stderr,"frame id=%u status=%ld presented=%.3f\n",_key,(long)cmd.status,drawable.presentedTime);
-    return [self finish:cmd token:token];
+    [cmd presentDrawable:drawable];[cmd commit];
+    return cmd;
 }
 @end
 @interface Host : NSObject <NSApplicationDelegate> {
@@ -1002,6 +1018,10 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                 [view apply:d parent:parent];view.lastMetadata=json;view.metadataPresented=(seq==view.sequence);
             }
             if(seq<=view.sequence)continue;
+            // Process window state even under GPU pressure, but leave newer
+            // pixels with the producer until our staging resources are free.
+            view.newest=seq;
+            if(view.pending)continue;
             NSSize size=NSMakeSize(w,h);
             BOOL dma=[d[@"transport"] isEqual:@"dma"];
             NSData *pixels=dma ? nil : load([path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bgra"],4*w*h);
@@ -1019,9 +1039,22 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                 [view apply:d parent:parent];view.lastMetadata=json;
                 mapped=YES;emptySince=0;
             }
-            if([view present:pixels size:size dmaSequence:(dma?(uint32_t)seq:0)]){
-                view.sequence=seq;view.metadataPresented=YES;
-            }else retry=YES;
+            uint32_t token=dma?(uint32_t)seq:0;
+            id<MTLCommandBuffer> cmd=[view submit:pixels size:size dmaSequence:token];
+            if(!cmd){retry=YES;continue;}
+            view.pending=view.newest=seq;
+            waitForFrame(cmd,^{
+                // A relaunch can reuse an ID before an old command finishes.
+                if(self->windows[identifier]!=view || self->failed || self->linuxExited)return;
+                view.pending=0;
+                BOOL ok=[view finish:cmd token:token];
+                if(ok)view.sequence=seq;
+                view.metadataPresented=ok && view.newest==seq;
+                if(!view.metadataPresented)self->retry=YES;
+                // Consume only the latest replacement. A failed frame with
+                // no successor uses the normal timer/refresh recovery path.
+                if(view.newest>seq)[self tick:nil];
+            });
         }
         for(NSNumber *k in gone) {
             Surface *view=windows[k];
