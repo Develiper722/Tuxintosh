@@ -117,7 +117,8 @@ static int appInfo(int parent,const char *name,struct stat *info){
     if(fstat(fd,info)||!S_ISREG(info->st_mode)||info->st_nlink!=1||info->st_size<=0||info->st_size>maxAppInfo){close(fd);return -1;}
     return fd;
 }
-static BOOL enrichApp(int fd,const struct stat *info,CSSearchableItemAttributeSet *attributes){
+static BOOL enrichApp(int fd,const struct stat *info,CSSearchableItemAttributeSet *attributes,
+                      NSMutableDictionary *aliases,NSString *path){
     if(fd<0)return NO;
     NSMutableData *data=[NSMutableData dataWithLength:(NSUInteger)info->st_size];
     if(pread(fd,data.mutableBytes,data.length,0)!=(ssize_t)data.length)return NO;
@@ -126,7 +127,7 @@ static BOOL enrichApp(int fd,const struct stat *info,CSSearchableItemAttributeSe
        ![d[@"CFBundleIdentifier"] isKindOfClass:NSString.class]||![d[@"CFBundleIdentifier"] hasPrefix:@"org.apfelkern.portal."]||
        ![d[@"CFBundleExecutable"] isEqual:@"SurfaceHost"]||![d[@"ApfelkernAppID"] isKindOfClass:NSString.class]||
        ![d[@"TuxintoshSearchTerms"] isKindOfClass:NSArray.class])return NO;
-    if(!attributes)return YES;
+
     NSMutableOrderedSet *words=[NSMutableOrderedSet orderedSetWithArray:attributes.keywords?:@[]];
     NSMutableOrderedSet *extra=[NSMutableOrderedSet orderedSet];
     NSUInteger inspected=0;
@@ -136,6 +137,7 @@ static BOOL enrichApp(int fd,const struct stat *info,CSSearchableItemAttributeSe
            [term rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location!=NSNotFound)continue;
         [words addObject:term];[extra addObject:term];
     }
+    if(extra.count)aliases[path]=[extra.array componentsJoinedByString:@" "];
     attributes.keywords=words.array;attributes.alternateNames=extra.array;
     attributes.textContent=[words.array componentsJoinedByString:@" "];
     return YES;
@@ -148,7 +150,9 @@ static BOOL publish(NSArray *items,BOOL add){
     return YES;
 }
 
+#include "Foreground.inc"
 @implementation Catalog {
+    NSMutableDictionary *_aliases;
     NSMutableDictionary<NSString *,NSNumber *> *_rows,*_dirs,*_wrappers;
     NSMutableDictionary<NSString *,NSSet<NSString *> *> *_children;
     NSMutableDictionary<NSString *,NSNumber *> *_watches;
@@ -237,7 +241,7 @@ static BOOL publish(NSArray *items,BOOL add){
 }
 - (void)forget:(NSString *)p {
     for(NSString *child in _children[p])[self forget:child];
-    [self unwatch:p];[_wrappers removeObjectForKey:p];[_children removeObjectForKey:p];[_dirs removeObjectForKey:p];
+    [self unwatch:p];[_aliases removeObjectForKey:p];[_wrappers removeObjectForKey:p];[_children removeObjectForKey:p];[_dirs removeObjectForKey:p];
     if(_rows[p]){[_rows removeObjectForKey:p];[_pendingRemoval addObject:p];}
 }
 - (void)flush{
@@ -336,7 +340,8 @@ static BOOL publish(NSArray *items,BOOL add){
         BOOL changed=_republish||![prior isEqual:signature];
         if(changed || (_full&&info>=0)){
             CSSearchableItem *item=changed ? SearchItem(p,isDir,nil) : nil;
-            if(info>=0 && enrichApp(info,&st,item.attributeSet)) _wrappers[p]=signature;
+            [_aliases removeObjectForKey:p];
+            if(info>=0 && enrichApp(info,&st,item.attributeSet,_aliases,p)) _wrappers[p]=signature;
             else [_wrappers removeObjectForKey:p];
             if(changed){
                 if((prior.unsignedLongLongValue&7)==Document)[self unwatch:p];
@@ -418,7 +423,7 @@ static BOOL publish(NSArray *items,BOOL add){
         [self closeWatchers];
         _paths=[NSMutableDictionary dictionary];_watches=[NSMutableDictionary dictionary];
         _queue=kqueue();if(_queue>=0)fcntl(_queue,F_SETFD,FD_CLOEXEC);
-        _dirs=[NSMutableDictionary dictionary];_wrappers=[NSMutableDictionary dictionary];_children=[NSMutableDictionary dictionary];
+        _dirs=[NSMutableDictionary dictionary];_aliases=[NSMutableDictionary dictionary];_wrappers=[NSMutableDictionary dictionary];_children=[NSMutableDictionary dictionary];
         _dirty=[NSMutableSet set];_edits=[NSMutableSet set];_polled=[NSMutableSet set];
         NSInteger index=0;
         for(NSString *base in roots()){
@@ -455,6 +460,7 @@ static BOOL publish(NSArray *items,BOOL add){
     if(_capped && !_full)_sweepDeadline=MIN(_sweepDeadline,now()+15000);
     fprintf(stderr,"SPOTLIGHT_MAC files=%lu dirs=%lu added=%lu removed=%lu scan_ms=%llu total_ms=%llu ok=%d capped=%d full=%d visited=%lu watches=%lu\n",
         _rows.count,_dirs.count,_added,_pendingRemoval.count,scanned-start,now()-start,!_failed,_capped,_full,_entries,_watches.count);
+    if(!_failed && (_full||_added||_pendingRemoval.count))publishNames(_rows,_aliases);
     _pendingRemoval=nil;_items=nil;
     if(_failed){_rows=nil;_retry=YES;return NO;}
     _republish=NO;_retry=NO;return YES;

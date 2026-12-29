@@ -72,6 +72,8 @@ struct Surface {
   uint64_t ack_after;
   // Apfelkern: reclaim a scrub interrupted by the verified death of its owner.
   int32_t scrub_pid;
+  uint8_t* values;
+  uint32_t values_size, value_generation;
 };
 
 // Apfelkern: a reaping process cannot see the former client's local mappings.
@@ -98,11 +100,15 @@ struct Table {
   std::atomic<uint32_t> debit_retries;  // Apfelkern: avoid a table scan on the normal path
   std::atomic<uint32_t> pending_acks;
   unsigned ack_cursor;
+  uint32_t value_bytes;
   // Apfelkern: earliest pending retry after a full unsuccessful scan.
   uint64_t next_poll;
   // Apfelkern: scan 512 bytes on task exit, touching just the current scrubs.
   uint64_t scrubbing[(kMaxSurfaces + 63) / 64];
   Owner owners[ipc::kMaxTasks];  // Apfelkern
+  // Hints only. Index zero is both a valid slot and the initial guess.
+  // The caller holds the same lock for publication, validation and use.
+  uint16_t by_id[kMaxSurfaces];
   Surface s[kMaxSurfaces];
 };
 
@@ -127,8 +133,21 @@ void file_of(uint32_t id, char* out, size_t cap) {
 }
 
 Surface* find(uint32_t id) {
-  for (auto& s : g->s)
+  // Display and capture clients repeatedly pass a small pool of frames.
+  // Check the full ID and lifetime even on a hit. A slot may have been
+  // reclaimed or the low ID bits may have collided since the last use.
+  static_assert(kMaxSurfaces <= UINT16_MAX);
+  auto& hint = g->by_id[id % kMaxSurfaces];
+  if (hint < kMaxSurfaces) {
+    auto& s = g->s[hint];
     if (s.used && !s.dying && s.id == id) return &s;
+  }
+  for (auto& s : g->s) {
+    if (s.used && !s.dying && s.id == id) {
+      hint = static_cast<uint16_t>(&s - g->s);
+      return &s;
+    }
+  }
   return nullptr;
 }
 
@@ -175,12 +194,27 @@ bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
   return true;
 }
 
+// No saved pointers or retained mappings. Under g_local_lock, both a
+// vector reallocation and a shifted or cleared entry are safe misses.
+Local* find_local(uint32_t id) {
+  static uint16_t slots[512];
+  auto& hint = slots[id % 512];
+  if (hint < g_local.size() && g_local[hint].id == id) return &g_local[hint];
+  for (size_t i = 0; i < g_local.size(); ++i) {
+    if (g_local[i].id != id) continue;
+    hint = static_cast<uint16_t>(i);
+    return &g_local[i];
+  }
+  return nullptr;
+}
+
 // This process's mapping of surface id, as it is now.
 bool local(uint32_t id, Local* out) {
   std::lock_guard<std::mutex> hold(g_local_lock);
-  for (auto& l : g_local)
-    if (l.id == id) { *out = l; return true; }
-  return false;
+  const Local* l = find_local(id);
+  if (!l) return false;
+  *out = *l;
+  return true;
 }
 
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
@@ -247,8 +281,8 @@ void retry_debits(const Local& l) {
 bool change_shared_use(uint32_t id, bool add) {
   {
     std::lock_guard<std::mutex> hold(g_local_lock);
-    for (const Local& l : g_local) {
-      if (l.id != id) continue;
+    if (const auto* entry = find_local(id)) {
+      const Local& l = *entry;
       retry_debits(l);
       adjust_uses(l.addr, add);
       return true;
@@ -304,8 +338,12 @@ bool change_shared_use(uint32_t id, bool add) {
 // its part of the surface RAM from `ram_at`.
 bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
   std::lock_guard<std::mutex> hold(g_local_lock);
-  for (auto& l : g_local)
-    if (l.id == id) { retry_debits(l); l.refs++; *out = l; return true; }
+  if (auto* l = find_local(id)) {
+    retry_debits(*l);
+    ++l->refs;
+    *out = *l;
+    return true;
+  }
   char f[path::kMax + 64];
   uint64_t len = kStatePage + alloc_size;
   int fd = -1;
@@ -351,13 +389,10 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
 
 void detach(uint32_t id) {
   std::lock_guard<std::mutex> hold(g_local_lock);
-  for (size_t i = 0; i < g_local.size(); ++i) {
-    if (g_local[i].id != id) continue;
-    if (--g_local[i].refs > 0) return;
-    vm::release(g_local[i].addr, g_local[i].len);
-    g_local.erase(g_local.begin() + static_cast<long>(i));
-    return;
-  }
+  Local* l = find_local(id);
+  if (!l || --l->refs > 0) return;
+  vm::release(l->addr, l->len);
+  g_local.erase(g_local.begin() + (l - g_local.data()));
 }
 
 // Apfelkern: both transitions hold the table lock. A reaper may inherit
@@ -484,6 +519,10 @@ void drop_global(uint32_t id, int count = 1, bool retiring = false) {
     Surface* s = find(id);
     if (s && (s->refs -= count) <= 0) {
       gone = true;
+      g->value_bytes -= s->values_size;
+      shm::free(s->values);
+      s->values = nullptr;
+      s->values_size = s->value_generation = 0;
       if (s->pending_debits) g->debit_retries.fetch_sub(1, std::memory_order_relaxed);
       in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
       if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
@@ -805,6 +844,53 @@ void init() {
   task_owner(ipc::current_task(), proc::self_pid());
 }
 
+// Each IOSurface has its own immutable serialized value snapshot. Clients
+// share its size and generation through the mapped state page. The pointer,
+// authoritative length and revision always stay in the kernel arena.
+int32_t read_values(uint32_t id, uint32_t* generation, std::vector<uint8_t>& bytes) {
+  shm::Hold h(g->lock);
+  Client** slot = client_slot(id);
+  if (!slot || !*slot || !(*slot)->refs) return kIOReturnNotFound;
+  Surface* s = find(id);
+  if (!s) return kIOReturnNotFound;
+  *generation = s->value_generation;
+  bytes.clear();
+  if (s->values_size) bytes.assign(s->values, s->values + s->values_size);
+  return 0;
+}
+
+int32_t write_values(uint32_t id, uint32_t* generation, const std::vector<uint8_t>& bytes) {
+  constexpr uint32_t kPerSurface = 1u << 20, kTotal = 32u << 20;
+  if (bytes.empty() || bytes.size() > kPerSurface) return kIOReturnBadArgument;
+  // Same order as the use-count trap. A concurrent unmap cannot release the
+  // local page while the new revision is being published.
+  std::lock_guard<std::mutex> local_guard(g_local_lock);
+  if (const auto* entry = find_local(id)) {
+    const Local& l = *entry;
+    shm::Hold h(g->lock);
+    Client** slot = client_slot(id);
+    if (!slot || !*slot || !(*slot)->refs) return kIOReturnNotFound;
+    Surface* s = find(id);
+    if (!s) return kIOReturnNotFound;
+    if (s->value_generation != *generation) return kValuesRetry;
+    const auto size = static_cast<uint32_t>(bytes.size());
+    const uint32_t other = g->value_bytes - s->values_size;
+    if (size > kTotal - other) return kIOReturnNoMemory;
+    auto* data = static_cast<uint8_t*>(shm::alloc(size));
+    memcpy(data, bytes.data(), size);
+    auto* old = s->values;
+    s->values = data;
+    s->values_size = size;
+    g->value_bytes = other + size;
+    *generation = s->value_generation = s->value_generation ? (s->value_generation | 1u) + 2u : 1u;
+    word(l, 0x28)->store(size, std::memory_order_release);
+    word(l, 0x20)->store(*generation, std::memory_order_release);
+    shm::free(old);
+    return 0;
+  }
+  return kIOReturnNotFound;
+}
+
 // How many refused creates this process has logged: allocation failures, and the compressed
 // formats WebKit is expected to retry as linear, each with a limit of its own. A new process
 // (fork, spawn, exec) starts again at 0.
@@ -899,7 +985,8 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         for (auto& s : g->s)
           if (!s.used) {
             id = g->next_id++;
-            s = {true, id, 0, p, in_ram, false, false, false, ram_at, ram_len, 0, 0, 0};
+            g->by_id[id % kMaxSurfaces] = static_cast<uint16_t>(&s - g->s);
+            s = {true, id, 0, p, in_ram, false, false, false, ram_at, ram_len, 0, 0, 0, nullptr, 0, 0};
             if (!reserve_client(s)) {
               s.used = false;
               return kIOReturnNoMemory;
@@ -951,8 +1038,8 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       // Keep the mapping alive while writing the same shared block the
       // framework may also access directly in another process.
       std::lock_guard<std::mutex> hold(g_local_lock);
-      for (const auto& l : g_local) {
-        if (l.id != in[0]) continue;
+      if (const auto* entry = find_local(static_cast<uint32_t>(in[0]))) {
+        const Local& l = *entry;
         auto* state = reinterpret_cast<uint64_t*>(l.addr + kState2);
         if (selector == 33) {
           __atomic_store_n(state + in[1], in[2], __ATOMIC_RELEASE);
@@ -1003,9 +1090,9 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       }
       return 0;
     }
-    // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
+    // Other properties and bookkeeping: bulk attachments, purgeable
     // state, ownership, timestamps, accelerator binding, notifications.
-    case 5: case 9: case 11: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
+    case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
     case 27: case 31: case 43: case 44: case 50: case 52: case 54:
       return 0;
     default:
@@ -1019,8 +1106,8 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
     case 0: case 1: {  // increment / decrement the global use count (id, category)
       // Apfelkern: an unmapping cannot race the use-count update.
       std::lock_guard<std::mutex> hold(g_local_lock);
-      for (const Local& l : g_local) {
-        if (l.id != id) continue;
+      if (const auto* entry = find_local(id)) {
+        const Local& l = *entry;
         retry_debits(l);
         // Apfelkern: one global use per using process. An unbalanced
         // decrement must not borrow another client's or a live port's use.

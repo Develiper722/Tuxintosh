@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // One instance per Linux application, one AppKit window per xdg_toplevel.
 #import <AppKit/AppKit.h>
+#import <IOKit/hidsystem/IOLLEvent.h>
 #import "../../guest/files/TuxBrand.h"
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -14,6 +15,7 @@
 #include <errno.h>
 #include <string.h>
 #include <math.h>
+#include <dispatch/dispatch.h>
 
 static int blur;
 static uint32_t portalID;
@@ -22,6 +24,7 @@ static NSString *requestDir;
 static NSString *name, *fixedTitle;
 static NSNumber *left, *top;
 static BOOL foreground=YES;
+static BOOL sessionWindows=NO;
 
 // Bridge paths are macOS paths, not paths in the outer Linux mount namespace.
 // An invalid explicit path must never connect this app to the default bridge.
@@ -36,6 +39,7 @@ static NSString *pathSetting(id value) {
     return path;
 }
 static BOOL configure(NSBundle *bundle) {
+    sessionWindows=[[bundle objectForInfoDictionaryKey:@"TuxintoshSessionWindows"] boolValue];
     id surface=[bundle objectForInfoDictionaryKey:@"ApfelkernSurfaceDirectory"];
     if(surface) {
         NSString *path=pathSetting(surface);
@@ -84,6 +88,8 @@ static void surfaceLog(const char *fmt, ...) {
     }
 }
 static BOOL postRequest(const char *kind) {
+    // The session owns this display across many independent service calls.
+    if(sessionWindows)return YES;
     if(!requestDir.length || !portalID) {
         surfaceLog("request %s failed: missing request directory or app id\n",kind);
         return NO;
@@ -121,6 +127,7 @@ static BOOL postRequest(const char *kind) {
 static id<MTLDevice> gpu;
 static id<MTLCommandQueue> queue;
 #include "draw.inc"
+#include "WindowState.h"
 static unsigned packet;
 // Physical key positions. The compositor supplies its xkb keymap to the client.
 static const unsigned short codes[128] = {
@@ -143,6 +150,30 @@ static void input(unsigned key, const char *fmt, ...) {
     // A single small write preserves packet order and wakes the compositor
     // immediately. Keep the original file queue for kernels without FIFO I/O.
     static int pipefd=-1;
+    static double checkAt;
+    static unsigned queued;
+    double now=CACurrentMediaTime();
+    if(now>=checkAt){
+        // The service display can be restarted while its Mac accessory
+        // stays open. Never keep writing to an unlinked predecessor.
+        checkAt=now+.25;
+        if(pipefd>=0){
+            struct stat current,path;
+            snprintf(tmp,sizeof tmp,"%s/input/events",root.fileSystemRepresentation);
+            if(fstat(pipefd,&current) || lstat(tmp,&path) || !S_ISFIFO(path.st_mode) ||
+               current.st_dev!=path.st_dev || current.st_ino!=path.st_ino) {
+                close(pipefd);pipefd=-1;
+            }
+        }
+        if(pipefd<0){
+            // Drain fallback packets before switching transports. The
+            // compositor reads files in sequence after earlier FIFO data.
+            struct stat st;
+            snprintf(dst,sizeof dst,"%s/input/in-%010u",root.fileSystemRepresentation,queued);
+            if(!queued || (lstat(dst,&st) && errno==ENOENT))pipefd=-1;
+            else pipefd=-2;
+        }
+    }
     if(pipefd==-1){
         snprintf(tmp,sizeof tmp,"%s/input/events",root.fileSystemRepresentation);
         int fd=open(tmp,O_WRONLY|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
@@ -162,6 +193,7 @@ static void input(unsigned key, const char *fmt, ...) {
     if(fd<0){ if(packet<8) perror("event open"); return; }
     ssize_t sent=write(fd,line,n);close(fd);
     if(sent!=n || rename(tmp,dst)){ if(packet<8)perror("event queue");unlink(tmp); }
+    else queued=packet;
 }
 // The Wayland bridge uses 120 units per detent, or ten surface points.
 // Retain sub-unit remainders per view so slow scrolling does not drift or
@@ -230,24 +262,66 @@ static NSSize logicalSize(NSDictionary *d){
     BOOL forceOpaque,passThrough;
     NSInteger stackRevision;
     NSUInteger frames;
+    uint32_t failedToken;
+    BOOL refreshSent;
     NSTrackingArea *tracking;
     NSEvent *downEvent;
-    BOOL desiredFull,desiredZoom,adjusting;
-    NSInteger minimized,dragged,resized,resizeEdges,raised;
+    TXWindowState mode;
+    BOOL adjusting,queuedAction,sentMini;
+    NSInteger dragged,resized,resizeEdges;
     NSRect initialFrame;
     NSPoint initialPointer;
     double scrollCarry[2];
 }
+- (void)raiseWindow;
 @property(nonatomic) unsigned key, session;
 @property(nonatomic) long long sequence;
-@property(nonatomic) BOOL popup,clientFrame,subsurface;
+@property(nonatomic) BOOL popup,clientFrame,subsurface,awaitingParent;
 @property(nonatomic,strong) NSData *lastMetadata;
+@property(nonatomic) BOOL metadataPresented;
 - (void)apply:(NSDictionary *)d parent:(Surface *)owner;
 @property(nonatomic,strong) NSWindow *shell;
 - (void)open:(NSSize)size index:(int)index;
 - (BOOL)present:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token;
 @end
 @implementation Surface
+// Physical left/right information is present for ordinary hardware events.
+// Synthesized events sometimes provide only the aggregate AppKit flag.
+static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
+    static const struct {unsigned left,right,maskLeft,maskRight;NSUInteger group;} pairs[]={
+        {56,60,NX_DEVICELSHIFTKEYMASK,NX_DEVICERSHIFTKEYMASK,NSEventModifierFlagShift},
+        {59,62,NX_DEVICELCTLKEYMASK,NX_DEVICERCTLKEYMASK,NSEventModifierFlagControl},
+        {58,61,NX_DEVICELALTKEYMASK,NX_DEVICERALTKEYMASK,NSEventModifierFlagOption},
+        {55,54,NX_DEVICELCMDKEYMASK,NX_DEVICERCMDKEYMASK,NSEventModifierFlagCommand},
+    };
+    unsigned result=0;
+    for(unsigned i=0;i<sizeof pairs/sizeof pairs[0];++i){
+        if(!(flags & pairs[i].group))continue;
+        unsigned left=1u<<(pairs[i].left-54),right=1u<<(pairs[i].right-54);
+        if(flags & (pairs[i].maskLeft|pairs[i].maskRight)){
+            if(flags & pairs[i].maskLeft)result|=left;
+            if(flags & pairs[i].maskRight)result|=right;
+        }else if(edge==pairs[i].left || edge==pairs[i].right){
+            unsigned bit=1u<<(edge-54);
+            unsigned next=(previous & (left|right))^bit;
+            result|=next ? next : bit;
+        }else{
+            unsigned existing=previous & (left|right);
+            result|=existing ? existing : left;
+        }
+    }
+    return result;
+}
+- (void)syncModifiers:(NSUInteger)flags edge:(unsigned)edge {
+    if(_subsurface || _popup || !_shell.keyWindow || !NSApp.isActive)return;
+    unsigned previous=0;
+    for(unsigned k=54;k<=62;++k)if(k!=57 && mods[k])previous|=1u<<(k-54);
+    unsigned next=modifierBits(flags,edge,previous);
+    for(unsigned k=54;k<=62;++k)if(k!=57 && ((previous^next)&(1u<<(k-54)))){
+        mods[k]=!!(next&(1u<<(k-54)));
+        input(_key,"key %d %d",codes[k],mods[k]);
+    }
+}
 - (void)editShortcut:(NSInteger)code {
     if(!NSApp.isActive || !_shell.keyWindow || _subsurface || _popup)return;
     // Temporarily release prior Super presses so the Linux client gets Ctrl
@@ -277,6 +351,7 @@ static NSSize logicalSize(NSDictionary *d){
 - (NSView *)hitTest:(NSPoint)p {return passThrough ? nil : [super hitTest:p];}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {(void)event; return YES;}
 - (void)keyDown:(NSEvent *)e {
+    [self syncModifiers:e.modifierFlags edge:0];
     if(e.keyCode<128 && codes[e.keyCode] && !e.isARepeat)input(_key,"key %d 1",codes[e.keyCode]);
 }
 - (void)keyUp:(NSEvent *)e {
@@ -284,14 +359,29 @@ static NSSize logicalSize(NSDictionary *d){
 }
 - (void)flagsChanged:(NSEvent *)e {
     unsigned k=e.keyCode;
-    if(k<128 && codes[k]){mods[k]=!mods[k];input(_key,"key %d %d",codes[k],mods[k]);}
+    if(k==57){
+        // Caps Lock is a latched flag. xkb toggles it once per press.
+        input(_key,"key 58 1");input(_key,"key 58 0");
+    }else [self syncModifiers:e.modifierFlags edge:k];
+}
+- (NSPoint)bufferPoint:(NSPoint)location {
+    NSPoint p=[self convertPoint:location fromView:nil];
+    NSRect bounds=self.bounds;
+    NSPoint result=NSMakePoint((p.x-NSMinX(bounds))*extent.width/MAX(1,NSWidth(bounds)),
+        (NSMaxY(bounds)-p.y)*extent.height/MAX(1,NSHeight(bounds)));
+    // A pixel on the bottom row must not look like a release outside a grab.
+    // Keep real out-of-bounds drags unclamped for the compositor.
+    if(NSPointInRect(p,bounds)) {
+        result.x=MIN(extent.width-1,MAX(0,result.x));
+        result.y=MIN(extent.height-1,MAX(0,result.y));
+    }
+    return result;
 }
 - (NSPoint)point:(NSEvent *)e {
-    NSPoint p=[self convertPoint:e.locationInWindow fromView:nil];
-    return NSMakePoint(p.x*extent.width/MAX(1,self.bounds.size.width),
-        (self.bounds.size.height-p.y)*extent.height/MAX(1,self.bounds.size.height));
+    return [self bufferPoint:e.locationInWindow];
 }
 - (void)button:(NSEvent *)e down:(int)d {
+    if(d)[self syncModifiers:e.modifierFlags edge:0];
     NSPoint p=[self point:e]; input(_key,"button %d %d %d %d",272+(int)MIN(4,e.buttonNumber),d,(int)p.x,(int)p.y);
 }
 - (void)mouseDown:(NSEvent *)e {
@@ -306,6 +396,7 @@ static NSSize logicalSize(NSDictionary *d){
         NSTrackingMouseEnteredAndExited|NSTrackingActiveInActiveApp|NSTrackingMouseMoved owner:self userInfo:nil];
     [self addTrackingArea:tracking];
 }
+- (void)mouseEntered:(NSEvent *)e {[self mouseMoved:e];}
 - (void)mouseExited:(NSEvent *)e {(void)e;input(_key,"leave");}
 - (void)rightMouseDown:(NSEvent *)e {[self button:e down:1];}
 - (void)rightMouseUp:(NSEvent *)e {[self button:e down:0];}
@@ -330,25 +421,152 @@ static NSSize logicalSize(NSDictionary *d){
 - (void)rightMouseDragged:(NSEvent *)e {[self mouseMoved:e];}
 - (void)otherMouseDragged:(NSEvent *)e {[self mouseMoved:e];}
 - (void)scrollWheel:(NSEvent *)e {
+    [self syncModifiers:e.modifierFlags edge:0];
+    if(!(NSEvent.pressedMouseButtons&31))input(_key,"buttons-up");
     forwardScroll(_key,e,[self point:e],extent,scrollCarry);
 }
-- (void)windowDidBecomeKey:(NSNotification *)n {(void)n;input(_key,"focus 1");}
-- (void)windowDidResignKey:(NSNotification *)n {
-    (void)n;memset(mods,0,sizeof mods);downEvent=nil;resizeEdges=0;input(_key,"focus 0");
-}
-- (void)windowDidEnterFullScreen:(NSNotification *)n {(void)n;desiredFull=YES;input(_key,"fullscreen 1");}
-- (void)windowDidExitFullScreen:(NSNotification *)n {(void)n;desiredFull=NO;input(_key,"fullscreen 0");}
-- (void)windowDidFailToEnterFullScreen:(NSWindow *)w {(void)w;desiredFull=NO;input(_key,"fullscreen 0");}
-- (void)windowDidEndLiveResize:(NSNotification *)n {
-    (void)n;
-    if(!_popup && !desiredFull && desiredZoom!=_shell.zoomed){
-        desiredZoom=_shell.zoomed;input(_key,"maximized %d",desiredZoom);
+- (void)windowDidBecomeKey:(NSNotification *)n {
+    (void)n;input(_key,"focus 1");
+    // A picker or Cmd-Tab can return keyboard focus to a stationary pointer.
+    // The seat cleared the old pointer focus on resign. Restore the actual
+    // hit view without moving the system cursor or activating another window.
+    if(!_shell || _popup || _subsurface || !_shell.keyWindow)return;
+    [self syncModifiers:NSEvent.modifierFlags edge:0];
+    NSPoint p=_shell.mouseLocationOutsideOfEventStream;
+    NSView *hit=[self hitTest:[self.superview convertPoint:p fromView:nil]];
+    if([hit isKindOfClass:Surface.class]){
+        Surface *surface=(Surface *)hit;
+        NSPoint q=[surface bufferPoint:p];
+        input(surface.key,"move %d %d",(int)q.x,(int)q.y);
     }
 }
+- (void)windowDidResignKey:(NSNotification *)n {
+    if(clipTarget==_key)endCopy();
+    (void)n;memset(mods,0,sizeof mods);downEvent=nil;resizeEdges=0;input(_key,"focus 0");
+}
+- (void)publishMode:(const char *)kind value:(BOOL)value {
+    if(mode.revision)input(_key,"%s %d %d",kind,!!value,mode.revision);
+    else input(_key,"%s %d",kind,!!value);
+}
+- (void)resized {
+    NSSize s=self.bounds.size;
+    if(!_popup && !adjusting && s.width>0 && s.height>0)
+        input(_key,"resize %d %d",(int)s.width,(int)s.height);
+}
+- (void)queueActions {
+    // Wait for mapping and the current AppKit delegate call to finish.
+    if(queuedAction || !_shell || _popup)return;
+    queuedAction=YES;
+    __weak Surface *weakSelf=self;
+    dispatch_async(dispatch_get_main_queue(),^{[weakSelf applyActions];});
+}
+- (void)finishFull:(BOOL)full {
+    if(!_shell || (mode.busy!=TXEnter && mode.busy!=TXLeave))return;
+    if(txEndFull(&mode,full))[self publishMode:"fullscreen" value:full];
+    // A temporary exit solely to reach Dock must not reconfigure
+    // a still-fullscreen Linux game to the restored window's size.
+    if(full || !mode.full)[self resized];
+    [self queueActions];
+}
+- (void)finishMini:(BOOL)mini {
+    if(!_shell)return;
+    if(mode.busy==TXMinimize || mode.busy==TXRaise)mode.busy=TXNothing;
+    if(mini!=sentMini){
+        sentMini=mini;
+        input(_key,"minimized %d",!!mini);
+    }
+    [self queueActions];
+}
+- (void)begin:(TXAction)action native:(BOOL)local {
+    txBeginWindowAction(&mode,action,local);
+    // A refused transition may not deliver a completion notification (for
+    // instance a window that ceased to be fullscreen-capable mid-animation).
+    unsigned ticket=mode.ticket;
+    __weak Surface *weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        Surface *view=weakSelf;
+        if(!view.shell || view->mode.ticket!=ticket || view->mode.busy!=action)return;
+        if(action==TXEnter || action==TXLeave)
+            [view finishFull:(view.shell.styleMask&NSWindowStyleMaskFullScreen)!=0];
+        else [view finishMini:view.shell.miniaturized];
+    });
+}
+- (void)applyActions {
+    queuedAction=NO;
+    if(!_shell || _popup || _subsurface)return;
+    BOOL full=(_shell.styleMask&NSWindowStyleMaskFullScreen)!=0;
+    TXAction op=txNextWindowAction(&mode,full,_shell.miniaturized,_shell.zoomed);
+    switch(op){
+        case TXLeave:
+        case TXEnter:
+            [self begin:op native:NO];
+            [_shell toggleFullScreen:nil];
+            break;
+        case TXMinimize:
+            [self begin:op native:NO];
+            [_shell miniaturize:nil];
+            break;
+        case TXRaise:
+            [NSApp unhideWithoutActivation];
+            if(_shell.miniaturized){
+                [self begin:op native:NO];
+                [_shell deminiaturize:nil];
+            }
+            [_shell makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+            [self queueActions];
+            break;
+        case TXZoom:
+            adjusting=YES;
+            [_shell zoom:nil];
+            adjusting=NO;
+            [self resized];
+            if(mode.zoom!=_shell.zoomed){
+                mode.zoom=_shell.zoomed;
+                [self publishMode:"maximized" value:mode.zoom];
+            }
+            break;
+        case TXNothing:break;
+    }
+}
+- (void)raiseWindow {
+    mode.visibility=TXRaise;
+    [self queueActions];
+}
+- (void)windowWillEnterFullScreen:(NSNotification *)n {
+    (void)n;if(!mode.busy)[self begin:TXEnter native:YES];
+}
+- (void)windowWillExitFullScreen:(NSNotification *)n {
+    (void)n;if(!mode.busy)[self begin:TXLeave native:YES];
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)n {(void)n;[self finishFull:YES];}
+- (void)windowDidExitFullScreen:(NSNotification *)n {(void)n;[self finishFull:NO];}
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)w {(void)w;[self finishFull:NO];}
+- (void)windowDidFailToExitFullScreen:(NSWindow *)w {(void)w;[self finishFull:YES];}
+- (void)windowWillMiniaturize:(NSNotification *)n {
+    (void)n;if(!mode.busy)[self begin:TXMinimize native:YES];
+}
+- (void)windowDidMiniaturize:(NSNotification *)n {(void)n;[self finishMini:YES];}
+- (void)windowDidDeminiaturize:(NSNotification *)n {(void)n;[self finishMini:NO];}
+- (void)sendZoomIfNeeded {
+    if(_shell && !_popup && !mode.busy && !mode.zoomPending && !mode.full && mode.zoom!=_shell.zoomed){
+        mode.zoom=_shell.zoomed;
+        [self publishMode:"maximized" value:mode.zoom];
+    }
+}
+- (BOOL)windowShouldZoom:(NSWindow *)window toFrame:(NSRect)frame {
+    (void)window;(void)frame;
+    if(!adjusting){
+        __weak Surface *weakSelf=self;
+        dispatch_async(dispatch_get_main_queue(),^{[weakSelf sendZoomIfNeeded];});
+    }
+    return YES;
+}
+- (void)windowDidEndLiveResize:(NSNotification *)n {(void)n;[self sendZoomIfNeeded];}
 - (BOOL)windowShouldClose:(NSWindow *)win {(void)win;input(_key,"close");return NO;}
 - (void)windowDidResize:(NSNotification *)n {
-    (void)n;NSSize s=self.bounds.size;
-    if(!_popup && !adjusting && s.width>0 && s.height>0)input(_key,"resize %d %d",(int)s.width,(int)s.height);
+    (void)n;
+    if(mode.busy!=TXEnter && mode.busy!=TXLeave)[self resized];
 }
 - (void)open:(NSSize)size index:(int)index {
     extent=size;lastLogical=size;
@@ -357,8 +575,9 @@ static NSSize logicalSize(NSDictionary *d){
     self.layer=metal;self.wantsLayer=YES;
     if(_subsurface){self.autoresizingMask=NSViewMinYMargin;return;}
     NSRect f=NSMakeRect(0,0,size.width,size.height);
-    NSWindowStyleMask style=(_popup || _clientFrame) ? NSWindowStyleMaskBorderless :
-         NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable;
+    NSWindowStyleMask style=(_popup || _clientFrame) ? NSWindowStyleMaskBorderless : NSWindowStyleMaskTitled;
+    // Client-decorated top levels still need the AppKit capabilities.
+    if(!_popup)style|=NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable;
     PortalWindow *window=[[PortalWindow alloc] initWithContentRect:f styleMask:style backing:NSBackingStoreBuffered defer:NO];
     window.popup=_popup;
     _shell=window;
@@ -384,7 +603,7 @@ static NSSize logicalSize(NSDictionary *d){
     [_shell setFrameOrigin:NSMakePoint(x+index*18,y-index*18)];
     [_shell makeFirstResponder:self];
     if(_popup)return;
-    if(foreground && (index==0 || NSApp.active)) {
+    if(foreground && (sessionWindows || index==0 || NSApp.active)) {
         [_shell makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
     } else {
         [_shell orderFront:nil];
@@ -424,6 +643,7 @@ static NSSize logicalSize(NSDictionary *d){
         self.frame=NSMakeRect([d[@"x"] doubleValue],NSHeight(owner.bounds)-[d[@"y"] doubleValue]-size.height,size.width,size.height);
         return;
     }
+    _awaitingParent=!owner && [d[@"parent"] unsignedIntValue]!=0;
     if(owner && owner!=self && _shell.parentWindow!=owner.shell){
         [_shell.parentWindow removeChildWindow:_shell];
         [owner.shell addChildWindow:_shell ordered:NSWindowAbove];
@@ -440,7 +660,7 @@ static NSSize logicalSize(NSDictionary *d){
         if(!_shell.visible)[_shell orderFront:nil];
         return;
     }
-    if(!NSEqualSizes(lastLogical,size) && !self.inLiveResize && !resizeEdges && !desiredFull && !desiredZoom &&
+    if(!NSEqualSizes(lastLogical,size) && !self.inLiveResize && !resizeEdges && !mode.busy && !mode.full && !mode.zoom &&
        ![d[@"fullscreen"] boolValue] && ![d[@"maximized"] boolValue] && !NSEqualSizes(size,self.bounds.size)){
         adjusting=YES;
         NSRect old=_shell.frame;
@@ -457,23 +677,12 @@ static NSSize logicalSize(NSDictionary *d){
     if(max.height<min.height)max.height=4096;
     if(!NSEqualSizes(min,_shell.contentMinSize))_shell.contentMinSize=min;
     if(!NSEqualSizes(max,_shell.contentMaxSize))_shell.contentMaxSize=max;
-    if([d[@"raise"] integerValue]>raised){
-        raised=[d[@"raise"] integerValue];
-        if(NSApp.active){
-            if(_shell.miniaturized)[_shell deminiaturize:nil];
-            [_shell makeKeyAndOrderFront:nil];
-        }
-    }
-    if([d[@"minimize"] integerValue]>minimized){
-        minimized=[d[@"minimize"] integerValue];[_shell miniaturize:nil];
-    }
-    if([d[@"fullscreen"] boolValue]!=desiredFull){
-        desiredFull=!desiredFull;
-        if(((_shell.styleMask&NSWindowStyleMaskFullScreen)!=0)!=desiredFull)[_shell toggleFullScreen:nil];
-    }
-    if(!desiredFull && [d[@"maximized"] boolValue]!=desiredZoom){
-        desiredZoom=!desiredZoom;
-        if(_shell.zoomed!=desiredZoom)[_shell zoom:nil];
+    BOOL wasFull=mode.full,wasZoom=mode.zoom;
+    if(txReadMode(&mode,[d[@"mode_revision"] intValue],[d[@"fullscreen"] boolValue],
+                  [d[@"maximized"] boolValue],[d[@"minimize"] intValue],[d[@"raise"] intValue])){
+        if(_shell.miniaturized && !mode.visibility && ((!wasFull && mode.full) || (!wasZoom && mode.zoom)))
+            mode.visibility=TXRaise;
+        [self queueActions];
     }
     if([d[@"move"] integerValue]>dragged){
         dragged=[d[@"move"] integerValue];
@@ -487,26 +696,52 @@ static NSSize logicalSize(NSDictionary *d){
         if(downEvent && (NSEvent.pressedMouseButtons&1))resizeEdges=[d[@"edges"] integerValue];
     }
 }
+// Direct GPU frame tokens are single-use. On a failed command, ask the
+// compositor to publish a fresh token once. A later successful frame rearms
+// recovery. SHM uploads can safely use their existing bytes again.
+- (BOOL)finish:(id<MTLCommandBuffer>)cmd token:(uint32_t)token {
+    if(cmd.status==MTLCommandBufferStatusCompleted){
+        failedToken=0;refreshSent=NO;frames++;return YES;
+    }
+    if(token){
+        failedToken=token;
+        if(!refreshSent){
+            refreshSent=YES;
+            input(_key,"refresh %u %u",token>>16,token&65535);
+        }
+    }
+    return NO;
+}
 - (BOOL)present:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token {
     NSUInteger w=size.width,h=size.height,row=(4*w+255)&~(NSUInteger)255;
-    if(token && (!portalID || w<16))return NO;
+    if(token && (!portalID || w<16 || token==failedToken))return NO;
     if(!token && pixels.length!=4UL*w*h)return NO;
     extent=size;
     if(!CGSizeEqualToSize(metal.drawableSize,size))metal.drawableSize=size;
     if(!token) {
     if(!staging || staging.length<row*h)staging=[gpu newBufferWithLength:row*h options:MTLResourceStorageModeShared];
     if(!staging.contents)return NO;
-    for(NSUInteger y=0;y<h;y++)memcpy((char*)staging.contents+y*row,(const char*)pixels.bytes+y*4*w,4*w);
+    void *dst=staging.contents;
+    const void *src=pixels.bytes;
+    if(row==4*w)memcpy(dst,src,row*h);
+    else for(NSUInteger y=0;y<h;y++)memcpy((char*)dst+y*row,(const char*)src+y*4*w,4*w);
     }
     id<CAMetalDrawable> drawable=[metal nextDrawable];
     id<MTLTexture> target=drawable.texture;
     if(!target||target.width!=w||target.height!=h){if(!frames)fprintf(stderr,"missing or mismatched drawable\n");return NO;}
-    if((pipeline||token) && (source.width!=w || source.height!=h)) {
+    // An exact BGRA upload can land in the native drawable directly. Cropped
+    // and alpha-corrected surfaces still use the full texture pass.
+    BOOL full=(crop.size.width<=0 || crop.size.height<=0 ||
+              NSEqualRects(crop,NSMakeRect(0,0,w,h)));
+    BOOL sample=pipeline && (token || forceOpaque || !full);
+    if((sample||token) && (source.width!=w || source.height!=h)) {
         MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
         desc.storageMode=MTLStorageModeManaged;desc.usage=MTLTextureUsageShaderRead;
         source=[gpu newTextureWithDescriptor:desc];
     }
+    if(sample && !source)return NO;
     id<MTLCommandBuffer> cmd=[queue commandBuffer];
+    if(!cmd)return NO;
     if(token) {
         if(!source)return NO;
         uint32_t pid=portalID,x=(uint32_t)w,y=(uint32_t)h;
@@ -523,24 +758,27 @@ static NSSize logicalSize(NSDictionary *d){
         }
     } else {
     id<MTLBlitCommandEncoder> enc=[cmd blitCommandEncoder];
-    [enc copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row*h sourceSize:MTLSizeMake(w,h,1) toTexture:(source && pipeline ? source : target) destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    [enc copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row*h sourceSize:MTLSizeMake(w,h,1) toTexture:(sample ? source : target) destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
     [enc endEncoding];
     }
-    if(pipeline && source)drawSurface(cmd,source,target,forceOpaque,crop);
+    if(sample)drawSurface(cmd,source,target,forceOpaque,crop);
     if(frames<2)[drawable addPresentedHandler:^(id<MTLDrawable> d) {
         fprintf(stderr,"drawable presented=%.4f\n",d.presentedTime);
     }];
     [cmd presentDrawable:drawable];[cmd commit];[cmd waitUntilCompleted];
     if(frames<3)fprintf(stderr,"frame id=%u status=%ld presented=%.3f\n",_key,(long)cmd.status,drawable.presentedTime);
-    if(cmd.status!=MTLCommandBufferStatusCompleted)return NO;
-    frames++;return YES;
+    return [self finish:cmd token:token];
 }
 @end
 @interface Host : NSObject <NSApplicationDelegate> {
     NSMutableDictionary<NSNumber *, Surface *> *windows;
     NSTimer *timer;
+    dispatch_source_t changes;
+    BOOL scanning, notified, retry;
+    struct timespec lastChange;
+    double nextWatch, nextScan;
     NSWindow *splash;
-    BOOL mapped, failed;
+    BOOL mapped, failed, linuxExited;
     NSData *lastRaise;
     double launchTime, emptySince;
 }
@@ -550,6 +788,7 @@ static NSSize logicalSize(NSDictionary *d){
 - (void)fail:(NSString *)message {
     if(failed)return;
     failed=YES;[timer invalidate];timer=nil;
+    [self stopWatching];
     surfaceLog("fatal: %s\n",message.UTF8String ?: "unknown error");
     if(splash){splash.delegate=nil;[splash close];splash=nil;}
     NSAlert *alert=[NSAlert new];
@@ -561,21 +800,97 @@ static NSSize logicalSize(NSDictionary *d){
     [alert runModal];
     [NSApp terminate:nil];
 }
+- (void)stopWatching {
+    notified=NO;
+    if(changes){dispatch_source_cancel(changes);changes=nil;}
+}
+- (void)watch {
+    // The producer atomically renames completed metadata into this directory.
+    // Vnode notifications coalesce bursts. A timer still covers older kernels,
+    // clipboard polling, incomplete sibling surfaces and lost notifications.
+    if(changes || CACurrentMediaTime()<nextWatch)return;
+    nextWatch=CACurrentMediaTime()+0.5;
+    int fd=open(root.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0)return;
+    unsigned long gone=DISPATCH_VNODE_DELETE|DISPATCH_VNODE_RENAME|DISPATCH_VNODE_REVOKE;
+    changes=dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE,fd,DISPATCH_VNODE_WRITE|gone,dispatch_get_main_queue());
+    if(!changes){close(fd);return;}
+    __weak Host *weakHost=self;
+    dispatch_source_set_cancel_handler(changes,^{close(fd);});
+    dispatch_source_set_event_handler(changes,^{
+        Host *owner=weakHost;
+        if(!owner || !owner->changes)return;
+        if(dispatch_source_get_data(owner->changes)&gone)[owner stopWatching];
+        else owner->notified=YES;
+        [owner tick:nil];
+    });
+    dispatch_resume(changes);
+}
 - (void)tick:(NSTimer *)sender {
-    (void)sender;
-    if(failed)return;
+    if(failed || scanning)return;
+    scanning=YES;
+    @autoreleasepool {
+        [self watch];
+        [self scan:sender];
+    }
+    scanning=NO;
+}
+- (Surface *)reopenTarget {
+    Surface *candidate=nil;
+    for(NSNumber *key in [windows.allKeys sortedArrayUsingSelector:@selector(compare:)]){
+        Surface *v=windows[key];
+        if(!v.shell || v.popup || v.subsurface)continue;
+        if(v.shell.keyWindow)return v;
+        if(!candidate || (candidate.shell.parentWindow && !v.shell.parentWindow))candidate=v;
+    }
+    return candidate;
+}
+- (void)scan:(NSTimer *)sender {
     if(clipRead>=0){
         Surface *owner=windows[@(clipTarget)];
         pollCopy(NSApp.active && owner.shell.keyWindow?owner.key:0);
     }
+    // Avoid a directory walk per refresh for an idle window. The timer
+    // still polls the clipboard, retries partial frames and checks for
+    // missed directory changes. Never assume notifications are available.
+    if(notified && windows.count){
+        struct stat st;
+        if(!stat(root.fileSystemRepresentation,&st)){
+            double now=CACurrentMediaTime();
+            if(sender && !retry && now<nextScan &&
+               st.st_mtimespec.tv_sec==lastChange.tv_sec &&
+               st.st_mtimespec.tv_nsec==lastChange.tv_nsec)return;
+            lastChange=st.st_mtimespec;
+            nextScan=now+0.1;
+        }
+    }
+    retry=NO;
     NSData *error=load([root stringByAppendingPathComponent:@"error"],8192);
-    if(error && !windows.count) {
+    if(error && !windows.count && !sessionWindows) {
         NSString *message=[[NSString alloc] initWithData:error encoding:NSUTF8StringEncoding];
         if(!message)message=@"The Linux application could not start.";
         [self fail:message];
         return;
     }
     NSArray *files=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil];
+    if(!files){
+        // A missing portal is a real teardown. Transient directory read
+        // errors must not discard the user's windows or trigger an exit.
+        struct stat info;
+        if(lstat(root.fileSystemRepresentation,&info) && errno==ENOENT)files=@[];
+        else {retry=YES;return;}
+    }
+    if(!sessionWindows && [files containsObject:@"exited"] && ![files containsObject:@"tray-active"]){
+        // Only the launch request that actually ended may quit this app.
+        NSData *tag=load([root stringByAppendingPathComponent:@"exited"],64);
+        NSData *mine=[[NSString stringWithFormat:@"%d\n",getpid()] dataUsingEncoding:NSUTF8StringEncoding];
+        if([mine isEqualToData:tag]){
+            linuxExited=YES;
+            [timer invalidate];timer=nil;[self stopWatching];
+            [NSApp terminate:nil];
+            return;
+        }
+    }
     if(files) {
         NSMutableSet *gone=[NSMutableSet setWithArray:windows.allKeys];
         for(NSString *file in files) @autoreleasepool {
@@ -585,30 +900,34 @@ static NSSize logicalSize(NSDictionary *d){
             NSNumber *identifier=@(key); [gone removeObject:identifier];
             NSString *path=[root stringByAppendingPathComponent:file];
             NSData *json=load(path,16384);
-            if(!json)continue;
+            if(!json){retry=YES;continue;}
+            Surface *view=windows[identifier];
+            if(view.metadataPresented && !view.subsurface && !view.popup &&
+               !view.shell.parentWindow && [json isEqualToData:view.lastMetadata] && !view.awaitingParent)continue;
             NSDictionary *d=[NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
             if(![d isKindOfClass:NSDictionary.class]||![d[@"id"] isEqual:identifier])continue;
             int w=[d[@"width"] intValue],h=[d[@"height"] intValue];
             long long seq=[d[@"seq"] longLongValue];
-            Surface *view=windows[identifier];
             unsigned session=[d[@"session"] unsignedIntValue];
             if(!session || w<1||h<1||w>4096||h>4096||seq<1||seq>UINT32_MAX)continue;
+            if(view && view.session==session && seq<view.sequence)continue;
             if(view && view.session!=session){
                 if(view.subsurface)[view removeFromSuperview];
                 view.shell.delegate=nil;[view.shell.parentWindow removeChildWindow:view.shell];[view.shell close];view.shell=nil;
                 [windows removeObjectForKey:identifier];view=nil;
             }
             Surface *parent=windows[d[@"parent"]];
-            if(([d[@"popup"] boolValue] || [d[@"subsurface"] boolValue]) && !parent)continue;
+            if(parent.session!=session)parent=nil;
+            if(([d[@"popup"] boolValue] || [d[@"subsurface"] boolValue]) && !parent){retry=YES;continue;}
             if(view && (![json isEqualToData:view.lastMetadata] || (view.subsurface && view.superview!=parent)
-              || (view.popup && view.shell.parentWindow!=parent.shell))){
-                [view apply:d parent:parent];view.lastMetadata=json;
+              || (!view.subsurface && view.shell.parentWindow!=parent.shell))){
+                [view apply:d parent:parent];view.lastMetadata=json;view.metadataPresented=(seq==view.sequence);
             }
             if(seq<=view.sequence)continue;
             NSSize size=NSMakeSize(w,h);
             BOOL dma=[d[@"transport"] isEqual:@"dma"];
             NSData *pixels=dma ? nil : load([path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bgra"],4*w*h);
-            if((!dma && pixels.length!=4UL*w*h) || ![json isEqualToData:load(path,16384)])continue;
+            if((!dma && pixels.length!=4UL*w*h) || ![json isEqualToData:load(path,16384)]){retry=YES;continue;}
             if(!view) {
                 if(windows.count>=64)continue;
                 if(splash){splash.delegate=nil;[splash close];splash=nil;}
@@ -616,11 +935,15 @@ static NSSize logicalSize(NSDictionary *d){
                 windows[identifier]=view; view.key=key;view.session=session;
                 view.popup=[d[@"popup"] boolValue];view.clientFrame=[d[@"client_frame"] boolValue];
                 view.subsurface=[d[@"subsurface"] boolValue];
+                if(timer && windows.count==1)
+                    timer.fireDate=[NSDate dateWithTimeIntervalSinceNow:1./72];
                 [view open:logicalSize(d) index:(int)windows.count-1];
                 [view apply:d parent:parent];view.lastMetadata=json;
                 mapped=YES;emptySince=0;
             }
-            if([view present:pixels size:size dmaSequence:(dma?(uint32_t)seq:0)])view.sequence=seq;
+            if([view present:pixels size:size dmaSequence:(dma?(uint32_t)seq:0)]){
+                view.sequence=seq;view.metadataPresented=YES;
+            }else retry=YES;
         }
         for(NSNumber *k in gone) {
             Surface *view=windows[k];
@@ -633,23 +956,33 @@ static NSSize logicalSize(NSDictionary *d){
         if(windows.count && [files containsObject:@"raise"]) {
             NSData *token=load([root stringByAppendingPathComponent:@"raise"],128);
             if(token && ![token isEqualToData:lastRaise]) {
-                NSNumber *first=[windows.allKeys sortedArrayUsingSelector:@selector(compare:)].firstObject;
-                NSWindow *win=windows[first].shell;
-                lastRaise=[token copy];
-                [NSApp unhideWithoutActivation];
-                if(win.miniaturized)[win deminiaturize:nil];
-                [win makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
-                fprintf(stderr,"raised id=%u\n",first.unsignedIntValue);
+                Surface *target=[self reopenTarget];
+                if(target){
+                    lastRaise=[token copy];
+                    [target raiseWindow];
+                }
             }
         }
     }
     double now=[NSDate timeIntervalSinceReferenceDate];
     if(windows.count){emptySince=0;return;}
+    if(sessionWindows || [files containsObject:@"tray-active"]) {
+        // Closing the last window of a tray app hides it. Leave its client
+        // alive for the next status item click, Dock reopen or explicit Quit.
+        if (!sessionWindows) {
+            if(splash){splash.delegate=nil;[splash close];splash=nil;}
+            mapped=YES;
+            emptySince=0;
+        }
+        // Directory notifications deliver new windows immediately even if
+        // the fallback timer is asleep. Do not spin at 72 Hz between dialogs.
+        if(timer)timer.fireDate=[NSDate dateWithTimeIntervalSinceNow:0.20];
+        return;
+    }
     if(mapped) {
         if(!emptySince)emptySince=now;
         if(now-emptySince>=1.2) {
-            [timer invalidate];timer=nil;
-            postRequest("stop");
+            [timer invalidate];timer=nil;[self stopWatching];
             [NSApp terminate:nil];
         }
         return;
@@ -671,16 +1004,16 @@ static NSSize logicalSize(NSDictionary *d){
     [splash makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 }
-- (BOOL)applicationShouldHandleReopen:(NSWindow *)sender hasVisibleWindows:(BOOL)flag {
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;(void)flag;
-    if(windows.count) {
-        NSNumber *first=[windows.allKeys sortedArrayUsingSelector:@selector(compare:)].firstObject;
-        NSWindow *win=windows[first].shell;
-        [NSApp unhideWithoutActivation];
-        if(win.miniaturized)[win deminiaturize:nil];
-        [win makeKeyAndOrderFront:nil];
+    Surface *target=[self reopenTarget];
+    if(target) {
+        [target raiseWindow];
+        return NO;
     } else if(splash && !failed) {
         [splash makeKeyAndOrderFront:nil];
+    } else if(!sessionWindows && !failed && mapped) {
+        postRequest("start");
     }
     return YES;
 }
@@ -697,14 +1030,23 @@ static NSSize logicalSize(NSDictionary *d){
         surfaceLog("could not write start request to %s\n",requestDir.UTF8String ?: "(null)");
     else
         surfaceLog("started app=%s id=%u\n",name.UTF8String,portalID);
-    NSImage *icon=[[NSImage alloc] initWithContentsOfFile:[bundle pathForResource:@"AppIcon" ofType:@"icns"]];
-    if(icon) NSApp.applicationIconImage=icon;
+    // Let AppKit and IconServices display the bundle as Finder does, with
+    // the system mask, sizing and any custom Finder icon. Assigning the raw
+    // Linux artwork to applicationIconImage overrides that representation.
+    NSImage *icon=NSApp.applicationIconImage;
+    if(!icon){
+        icon=[NSWorkspace.sharedWorkspace iconForFile:bundle.bundlePath];
+        if(icon)NSApp.applicationIconImage=icon;
+    }
     NSMenu *main=[NSMenu new],*app=[[NSMenu alloc] initWithTitle:name];
     NSMenuItem *item=[main addItemWithTitle:name action:NULL keyEquivalent:@""];
     item.submenu=app;
     [app addItemWithTitle:[@"Hide " stringByAppendingString:name] action:@selector(hide:) keyEquivalent:@"h"];
     [app addItem:NSMenuItem.separatorItem];
-    [app addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
+    if(sessionWindows)
+        [app addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"q"];
+    else
+        [app addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
     NSString *appID=[bundle objectForInfoDictionaryKey:@"ApfelkernAppID"];
     terminal=[name.lowercaseString isEqual:@"kitty"] || [appID.lowercaseString isEqual:@"kitty"] ||
         [appID hasPrefix:@"file-"] || [[bundle objectForInfoDictionaryKey:@"ApfelkernTerminal"] boolValue];
@@ -718,27 +1060,40 @@ static NSSize logicalSize(NSDictionary *d){
     [main addItemWithTitle:@"Window" action:NULL keyEquivalent:@""].submenu=win;
     [win addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
     [win addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+    [win addItemWithTitle:@"Toggle Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"]
+        .keyEquivalentModifierMask=NSEventModifierFlagControl|NSEventModifierFlagCommand;
     [win addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
     NSApp.mainMenu=main;NSApp.windowsMenu=win;
     gpu=MTLCreateSystemDefaultDevice();queue=[gpu newCommandQueue];
     surfaceLog("app=%s icon=%d device=%s kind=%s portal=%u\n",name.UTF8String,icon!=nil,gpu.name.UTF8String ?: "(none)",NSStringFromClass([gpu class]).UTF8String ?: "(none)",portalID);
     if(!queue){[self fail:@"Metal is unavailable."];return;}
-    [self showSplash];
+    if(!sessionWindows)[self showSplash];
     makePipeline();
     [self tick:nil];
     if(failed)return;
     timer=[NSTimer timerWithTimeInterval:1./72 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
 }
+- (void)applicationDidBecomeActive:(NSNotification *)note {
+    // Key-window and application notifications may be delivered in either
+    // order. Reconcile a stationary cursor when the key window never changed.
+    for(Surface *v in windows.allValues)
+        if(v.shell.isKeyWindow && !v.popup)[v windowDidBecomeKey:note];
+}
 - (void)applicationDidResignActive:(NSNotification *)note {
-    (void)note;endCopy();
-    for(NSNumber *k in [[windows.allKeys sortedArrayUsingSelector:@selector(compare:)] reverseObjectEnumerator])
-        if(windows[k].popup)input(k.unsignedIntValue,"close");
+    endCopy();
+    for(NSNumber *k in [[windows.allKeys sortedArrayUsingSelector:@selector(compare:)] reverseObjectEnumerator]){
+        Surface *v=windows[k];
+        if(v.popup)input(k.unsignedIntValue,"close");
+        else if(!v.subsurface)[v windowDidResignKey:note];
+    }
 }
 - (void)applicationWillTerminate:(NSNotification *)note {
-    (void)note;endCopy();[timer invalidate];
-    postRequest("stop");
-    for(NSNumber *k in windows)input(k.unsignedIntValue,"close");
+    (void)note;endCopy();[timer invalidate];[self stopWatching];
+    if(!linuxExited){
+        for(Surface *v in windows.allValues)if(!v.subsurface)input(v.key,"close");
+        postRequest("stop");
+    }
     fprintf(stderr,"quit surfaces=%lu events=%u\n",(unsigned long)windows.count,packet);
 }
 @end
@@ -751,7 +1106,7 @@ int main(void) {
         }
         signal(SIGPIPE,SIG_IGN);
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp setActivationPolicy:sessionWindows ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
         Host *host=[Host new];NSApp.delegate=host;[NSApp run];NSApp.delegate=nil;
     }
     return 0;

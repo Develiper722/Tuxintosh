@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <QtWaylandCompositor/private/qwlregion_p.h>
+#include <QtWaylandCompositor/private/qwaylandsurface_p.h>
 #include <QElapsedTimer>
 #include <QSocketNotifier>
 #include <cmath>
@@ -31,6 +32,9 @@ class PointerBridge final : public QObject {
     QByteArray local;
     QElapsedTimer clock;
     qint64 lastRequest=-1000,lastAck=-1000;
+    bool checkQueued=false;
+    int quickRetries=0;
+    qint64 lastInput=-1000;
     uint32_t current=0;
     QPointer<QWaylandSurface> focused;
     QPointF cursor;
@@ -85,7 +89,10 @@ class PointerBridge final : public QObject {
         auto* p=new Constraint(self,r,s,lock,lifetime==ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
         p->region=rects(region);
         p->commit=connect(s,&QWaylandSurface::redraw,self,[p]{
-            if(p->pendingRegion){p->region=p->pending;p->pendingRegion=false;}
+            if(p->pendingRegion){
+                p->region=p->pending;p->pendingRegion=false;
+                p->owner->checkSoon();
+            }
         });
         self->constraints.insert(p);
         wl_resource_set_implementation(r,lock?static_cast<const void*>(&lockImpl):static_cast<const void*>(&confineImpl),p,[](wl_resource* r){
@@ -95,12 +102,22 @@ class PointerBridge final : public QObject {
             self->constraints.erase(p);
             disconnect(p->commit);delete p;
         });
+        self->checkSoon();
     }
     static void bindConstraints(wl_client* c,void* ptr,uint32_t,uint32_t id){
         static const struct zwp_pointer_constraints_v1_interface iface{destroy,makeConstraint<true>,makeConstraint<false>};
         auto* r=wl_resource_create(c,&zwp_pointer_constraints_v1_interface,1,id);
         if(!r){wl_client_post_no_memory(c);return;}
         wl_resource_set_implementation(r,&iface,ptr,nullptr);
+    }
+    // A lock is often requested immediately after a click. Coalesce requests
+    // until this batch of Wayland messages has finished (Xwayland may replace
+    // a temporary confinement with a lock), without waiting for a video tick.
+    // Re-evaluate the live state instead of keeping a borrowed constraint.
+    void checkSoon(){
+        if(checkQueued || !focused || constraints.empty())return;
+        checkQueued=true;
+        QMetaObject::invokeMethod(this,[this]{checkQueued=false;tick();},Qt::QueuedConnection);
     }
     void tell(const char* op){
         if(sock<0 || !current)return;
@@ -122,6 +139,26 @@ class PointerBridge final : public QObject {
         const QPoint point(int(std::floor(pos.x())),int(std::floor(pos.y())));
         return QRect(QPoint(),focused->destinationSize()).contains(point) &&
             p->region.contains(point) && focused->inputRegionContains(point);
+    }
+    QPointF confinedPosition(double dx,double dy)const {
+        const auto size=focused->destinationSize();
+        QPointF to(std::clamp(cursor.x()+dx,0.,double(size.width()-1)),
+                   std::clamp(cursor.y()+dy,0.,double(size.height()-1)));
+        if(allowed(active,to))return to;
+        // A large delta crossing the client-defined edge must not discard
+        // the motion along the edge. Clip to the current input rectangle.
+        // Only intersect regions for an actual boundary crossing.
+        const auto region=active->region & QRect(QPoint(),size)
+            & QWaylandSurfacePrivate::get(focused)->inputRegion;
+        const QPoint here(int(std::floor(cursor.x())),int(std::floor(cursor.y())));
+        for(const auto& rect:region)if(rect.contains(here)){
+            if(!allowed(active,QPointF(to.x(),cursor.y())))
+                to.setX(std::clamp(to.x(),double(rect.left()),double(rect.right())));
+            if(!allowed(active,to))
+                to.setY(std::clamp(to.y(),double(rect.top()),double(rect.bottom())));
+            return allowed(active,to)?to:cursor;
+        }
+        return cursor;
     }
     void readHost(){
         for(int i=0;i<512;i++){
@@ -150,10 +187,8 @@ class PointerBridge final : public QObject {
                     zwp_relative_pointer_v1_send_relative_motion(r,now>>32,uint32_t(now),dx,dy,dx,dy);
                 if(!active->lock){
                     // Keep the virtual pointer in the surface and client region.
-                    auto size=focused->destinationSize();
-                    QPointF to(std::clamp(cursor.x()+x,0.,double(size.width()-1)),
-                               std::clamp(cursor.y()+y,0.,double(size.height()-1)));
-                    if(allowed(active,to)){cursor=to;move(current,cursor);}
+                    const auto to=confinedPosition(x,y);
+                    if(to!=cursor){cursor=to;move(current,cursor);}
                 }
             }
         }
@@ -186,15 +221,35 @@ public:
     void focus(uint32_t id,QWaylandSurface* surface,QPointF pos){
         if(sock<0)return;
         if(current!=id || focused!=surface){drop();current=id;focused=surface;}
-        if(!active)cursor=pos;
+        if(!active){
+            cursor=pos;
+            if(wanted){
+                const auto now=clock.elapsed();
+                // After idle, the first real input can be the start of F6
+                // handoff. Rearm once per burst, never once per mouse report.
+                if(now-lastInput>=250){lastRequest=-1000;quickRetries=4;checkSoon();}
+                lastInput=now;
+            }else checkSoon();
+        }
     }
     bool captured()const{return active!=nullptr;}
     void tick(){
         if(sock<0)return;
         auto t=clock.elapsed();
         if(wanted && (!allowed(wanted,cursor) || (active && t-lastAck>750)))drop();
-        if(!focused || t-lastRequest<250)return;
-        if(!wanted)for(auto* c:constraints)if(allowed(c,cursor)){wanted=c;break;}
+        // F6 may arrive after the initial request. Limit fast retry to four
+        // unanswered attempts, then use the normal idle/heartbeat interval.
+        // An explicit ACTIVE from the focused host is still mandatory.
+        const bool pending=wanted && !active;
+        // Short first retry, then progressively back off. Work is clocked
+        // by existing frame wakes. No second timer runs while waiting.
+        const int retryMs=pending && quickRetries>0 ? (12 << (4-quickRetries)) : 250;
+        if(!focused || t-lastRequest<retryMs)return;
+        if(!wanted){
+            for(auto* c:constraints)if(allowed(c,cursor)){
+                wanted=c;quickRetries=4;lastInput=t;break;
+            }
+        }else if(pending && quickRetries>0)--quickRetries;
         if(wanted){tell("LOCK");lastRequest=t;}
     }
     ~PointerBridge()override{

@@ -212,7 +212,11 @@ struct Ipc {
 
 Ipc* g;                // shared
 Entry* g_names_all;    // [kMaxTasks][kMaxNames], shared
-uint32_t* g_rev_all;   // [kMaxTasks][kMaxPorts]: port id -> name index of its send/receive entry
+// Only the slot is stored here. A Mach name, including its generation,
+// remains 32 bits. Slot zero means absent and the last valid slot is 65535.
+using NameIndex = uint16_t;
+static_assert(kMaxNames - 1u <= UINT16_MAX);
+NameIndex* g_rev_all;   // [kMaxTasks][kMaxPorts]: port id -> name index of its send/receive entry
 int g_task = -1;       // this process's task
 
 // Collects futex words to wake AFTER g->lock is released so SYS_futex(FUTEX_WAKE) never
@@ -287,7 +291,7 @@ struct IpcHold {
 };
 
 Entry* names(int t) { return g_names_all + static_cast<size_t>(t) * kMaxNames; }
-uint32_t* rev(int t) { return g_rev_all + static_cast<size_t>(t) * kMaxPorts; }
+NameIndex* rev(int t) { return g_rev_all + static_cast<size_t>(t) * kMaxPorts; }
 
 void note_rev_task(Port& p, int t) {
   if (p.ref_overflow) return;
@@ -311,7 +315,7 @@ void remove_rev_task(Port& p, int t) {
 }
 
 void set_rev(int t, uint32_t id, uint32_t idx) {
-  rev(t)[id] = idx;
+  rev(t)[id] = static_cast<NameIndex>(idx);
   note_rev_task(g->ports[id], t);
 }
 
@@ -1770,7 +1774,7 @@ int new_task(int32_t pid) {
 void init(int32_t pid) {
   g = shm::make<Ipc>();
   g_names_all = shm::make<Entry>(static_cast<size_t>(kMaxTasks) * kMaxNames);
-  g_rev_all = shm::make<uint32_t>(static_cast<size_t>(kMaxTasks) * kMaxPorts);
+  g_rev_all = shm::make<NameIndex>(static_cast<size_t>(kMaxTasks) * kMaxPorts);
   g->port_hi = 1;
   g->port_free_head = 0;
   g->port_free_tail = 0;

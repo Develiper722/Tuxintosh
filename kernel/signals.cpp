@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#if defined(__x86_64__) && defined(__linux__)
+#include "arch/x86_64/voice_cpu.h"
+#endif
+
 #include "signals.h"
 
 #include <asm/sigcontext.h>
@@ -1182,12 +1186,38 @@ void retire_exec_peers() {
 }
 
 void threads_retired_reset() {
-  // After fork: the list's lock may have been held by a thread that is not here. The
-  // blocks listed are threads' of the parent, gone here: the next new threads take them.
-  g_retired_lock.store(0);
-  // The threads of the parent but this one are not here.
-  for (auto& slot : g_live)
-    if (slot.load() != g_tls_th) slot.store(nullptr);
+  // Only the forking thread survives. Keep its alternate stack and the
+  // reusable retired pool. A peer still in g_live has its own private
+  // thread_prepare mapping, which would otherwise become unreachable here.
+#ifdef __x86_64__
+  constexpr uintptr_t size = ThreadHost::kStackSize;
+  const uintptr_t frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  const int saved = errno;
+  // Skip reclamation if fork interrupted a retirement, or if we cannot
+  // confirm the caller's block from both host TLS and the active stack.
+  const bool reclaim = g_tls_th && g_tls_th == apfelkern_fast_th &&
+                       frame - reinterpret_cast<uintptr_t>(g_tls_th) < size &&
+                       !g_retired_lock.load(std::memory_order_acquire);
+#endif
+  g_retired_lock.store(0);  // The thread holding it may have vanished.
+  for (auto& slot : g_live) {
+    ThreadHost* peer = slot.load();
+    if (!peer || peer == g_tls_th) continue;
+    slot.store(nullptr);
+#ifdef __x86_64__
+    const uintptr_t base = reinterpret_cast<uintptr_t>(peer);
+    if (!reclaim || (base & (size - 1)) || vm::in_guest(base) || vm::in_guest(base + size - 1)) continue;
+    // The registry and pool can land on different copy-on-write pages.
+    // Never invalidate a block that take_retired could still hand out.
+    bool pooled = false;
+    for (int i = 0; i < g_nretired; ++i)
+      if (g_retired[i].base == base) pooled = true;
+    if (!pooled) munmap(peer, size);
+#endif
+  }
+#ifdef __x86_64__
+  errno = saved;
+#endif
 }
 
 ThreadHost* thread_prepare() {
@@ -1206,6 +1236,7 @@ ThreadHost* thread_prepare() {
   auto* th = reinterpret_cast<ThreadHost*>(base);
   memset(th, 0, offsetof(ThreadHost, fast_q));
 #ifdef __x86_64__
+  th->trim_exec_stack = 0;
   th->magic = ThreadHost::kMagic;  // Apfelkern: no host register to keep (arch/x86_64/entry.S)
 #else
   th->fast_uc.uc_mcontext.fault_address = 0;
@@ -1597,7 +1628,32 @@ extern "C" ThreadHost* idroid_thread_host_for_enter() {
   return current_thread();
 }
 
+#ifdef __x86_64__
+// entry.S resets rsp to the top of this private block on every fast call.
+// Only the first one after entering a new image trims the abandoned exec
+// frames. Never do this from a signal handler or inside exec itself.
+static __attribute__((noinline)) void trim_old_exec_stack(ThreadHost* th) {
+  th->trim_exec_stack = 0;
+  constexpr uintptr_t size = ThreadHost::kStackSize;
+  constexpr uintptr_t keep = 4 * vm::kPage;  // Active frames and hot trap scratch.
+  constexpr uintptr_t begin = ThreadHost::kAltStackOffset;
+  static_assert(begin % vm::kPage == 0 && size > begin + keep);
+  const uintptr_t base = reinterpret_cast<uintptr_t>(th);
+  uintptr_t sp;
+  asm volatile("movq %%rsp, %0" : "=r"(sp) : : "memory");
+  if (th != g_tls_th || th != apfelkern_fast_th || (base & (size - 1)) ||
+      sp - base >= size || sp - base < size - keep / 2 ||
+      vm::in_guest(base) || vm::in_guest(base + size - 1)) return;
+  const int saved = errno;
+  madvise(reinterpret_cast<void*>(base + begin), size - begin - keep, MADV_DONTNEED);
+  errno = saved;
+}
+#endif
+
 extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
+#ifdef __x86_64__
+  if (__builtin_expect(th->trim_exec_stack != 0, 0)) trim_old_exec_stack(th);
+#endif
   call_enter(th, uc);
   trap::dispatch(uc);
   call_leave(th, uc);
@@ -1606,6 +1662,14 @@ extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
 extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   auto* uc = static_cast<ucontext_t*>(ctx);
   uint64_t pc = UC_PC(uc);
+#if defined(__x86_64__) && defined(__linux__)
+  if (sig == SIGSEGV && si && si->si_code == SI_KERNEL) {
+    const int saved = errno;
+    const bool handled = apfelkern::voice_cpu::dispatch(uc, read_for_log);
+    errno = saved;
+    if (handled) return;
+  }
+#endif
 #ifdef __x86_64__
   // Apfelkern: one async-signal-safe warning per process if the host stack
   // is under pressure. Do not print registers, addresses or guest data.
@@ -2418,6 +2482,9 @@ void guest_signals_on_exec(ThreadHost* th) {
   g_need_reap_children.store(false, std::memory_order_relaxed);
   memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
+#ifdef __x86_64__
+    th->trim_exec_stack = 1;
+#endif
     // Apfelkern: fork/exec preserve the ordinary mask, not a parent's exit state.
     if (__atomic_exchange_n(&th->exiting, 0, __ATOMIC_ACQ_REL)) sync_host_sigmask(th->guest_sigmask);
     th->pending_sigs = 0;

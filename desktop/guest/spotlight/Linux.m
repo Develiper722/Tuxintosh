@@ -70,7 +70,7 @@ static NSDictionary *dictionary(NSData *packet) {
 static BOOL atomicWrite(int dir,NSString *name,NSDictionary *object) {
     NSData *bytes=[NSJSONSerialization dataWithJSONObject:object options:0 error:nil];
     if (!bytes || bytes.length>16384) return NO;
-    NSString *tmp=[@"." stringByAppendingString:NSUUID.UUID.UUIDString.lowercaseString];
+    NSString *tmp=[@"." stringByAppendingString:[name hasPrefix:@"query-"]?name:NSUUID.UUID.UUIDString.lowercaseString];
     int fd=openat(dir,tmp.UTF8String,O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW|O_WRONLY,0600);
     if (fd<0) return NO;
     NSUInteger used=0;
@@ -111,6 +111,8 @@ static NSDictionary *fetch(int dir,NSDictionary *cursor) {
                       reset,[reply[@"more"] boolValue],[reply[@"items"] count])) return nil;
     return reply;
 }
+
+#include "QuickLinux.inc"
 
 @implementation LinuxFeed {
     BOOL _disabled, _invalid, _absent;

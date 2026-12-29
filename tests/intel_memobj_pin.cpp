@@ -17,14 +17,17 @@ void logf(const char*, ...) { abort(); }
 [[noreturn]] void fatal(const char*, ...) { abort(); }
 namespace iosurface { void port_gone(uint32_t) { abort(); } }
 namespace gpu { void event_port_gone(uint64_t) { abort(); } }
-namespace proc { int map_scan_pids(int32_t (&)[kMaxProcs], int32_t&) { return 0; } }  // no mapped guest pages
+namespace proc {
+int32_t self_pid() { return 1; }
+int map_scan_pids(int32_t (&)[kMaxProcs], int32_t&) { return 0; }  // no mapped guest pages
+}
 namespace path { const char* shm_dir() { return scratch; } }
 }  // namespace idroid
 
 using namespace idroid;
 static ipc::Ipc space;
 static ipc::Entry names[ipc::kMaxNames];
-static uint32_t reverse[ipc::kMaxPorts];
+static ipc::NameIndex reverse[ipc::kMaxPorts];
 static memobj::Table table;
 constexpr int kBytes = 65536;
 
@@ -152,7 +155,7 @@ static void inherited_backings() {
   assert(p != MAP_FAILED);
   for (int i = 0; i < 4; ++i) memobj::port_gone(backing('B'));
   snap::Retired retired;
-  { shm::Hold h(table.lock); memobj::collect_snapshots_locked(retired); }
+  { shm::Hold h(table.lock); memobj::collect_pinned_locked(retired, true); }
   assert(retired.count == 4 && snap::nfiles == 5);
   snap::before_fork();
   const auto child = fork();
@@ -217,6 +220,7 @@ int main() {
   space.task_hi = 1;
   space.port_hi = 1;
   space.tasks[0].used = true;
+  space.tasks[0].pid = proc::self_pid();
   memobj::g = &table;
   control();
   protected_lookup(false);

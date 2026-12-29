@@ -24,6 +24,8 @@ PROJECT = Path(__file__).resolve().parents[1]
 HERE = PROJECT / "build/metal"
 APP = HERE.parent / "runtime" / "bin" / "apfelkern"
 KERNEL = HERE / "kernel" / "ikernel"
+DUAL_KERNEL = KERNEL.with_name("ikernel-dual")
+DUAL_LOGIN = KERNEL.with_name("loginwindow-dual")
 DEFAULT_ROOT = Path.home() / ".local/share/Apfelkern/root"
 BUNDLE = "reims-graphics.bundle"
 ICD = "/usr/share/vulkan/icd.d/nvidia_icd.json"
@@ -122,6 +124,9 @@ def begin_gpu(addr, verbose, portal_dir=None):
     home.mkdir(exist_ok=True, mode=0o700)
     env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
                VK_DRIVER_FILES=ICD, VK_ICD_FILENAMES=ICD, REIMS_VGPU_LOG="info")
+    if os.getenv("TUX_DEFAULT_HEAP") != "1":
+        env.setdefault("MALLOC_ARENA_MAX", "8")
+        env.setdefault("MALLOC_MMAP_THRESHOLD_", "262144")
     if portal_dir is not None:
         env.update(VK_LAYER_PATH=str(HERE / "bin/linux-portal"),
                    VK_INSTANCE_LAYERS="VK_LAYER_APFELKERN_portal",
@@ -221,7 +226,8 @@ def already_running(packages, root, proc=Path("/proc")):
     owned = {HERE.parent, packages / "Apfelkern"}
     owned.update(packages.glob("Apfelkern-*"))
     binaries = {str(p / f) for p in owned for f in
-                ("runtime/bin/apfelkern", "metal/kernel/ikernel", "runtime/kernel/ikernel")}
+                ("runtime/bin/apfelkern", "metal/kernel/ikernel", "metal/kernel/ikernel-dual",
+                 "runtime/kernel/ikernel")}
     system = os.fsencode(root.resolve() / "System") + b"/"
     for item in proc.iterdir():
         if not item.name.isdecimal():
@@ -230,7 +236,7 @@ def already_running(packages, root, proc=Path("/proc")):
             exe = os.readlink(item / "exe").removesuffix(" (deleted)")
             if exe in binaries:
                 return True
-            if not exe.endswith("/ikernel") or item.stat().st_uid != os.getuid():
+            if not exe.endswith(("/ikernel", "/ikernel-dual")) or item.stat().st_uid != os.getuid():
                 continue
             # ikernel clears its command line on guest exec. Check the mapped
             # macOS system files for renamed builds, ignoring other roots.
@@ -392,6 +398,35 @@ def resolve_display_mode(size, rate, monitor):
         final_rate = rate
     return final_size, final_rate
 
+def dedicated_session():
+    return (os.environ.get("TUX_PRIVATE_BUS") == "1" and
+            os.environ.get("XDG_SESSION_DESKTOP") == "Tuxintosh" and
+            os.environ.get("XDG_SESSION_TYPE") == "wayland" and
+            bool(os.environ.get("WAYLAND_DISPLAY")) and
+            bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")))
+
+
+def metal_kernel(args, env):
+    # The login controller arranges its own outputs. Qt rechecks the actual
+    # geometry before starting the guest in case a connector disappeared.
+    env.pop("TUX_DUAL_DISPLAY", None)
+    if args.secondary and dedicated_session() and not args.apps_only:
+        if all(p.is_file() and os.access(p, os.X_OK) for p in (DUAL_KERNEL, DUAL_LOGIN)):
+            env["TUX_DUAL_DISPLAY"] = "1"
+            return DUAL_KERNEL
+        note("Dual build missing. Using one display. Run scripts/build-dual.sh to enable two.")
+    return KERNEL
+
+
+def mac_heap_defaults():
+    if os.getenv("TUX_DEFAULT_HEAP") == "1":
+        return []
+    values = ("MallocNanoMaxMagazines=1", "MallocMaxMagazines=1", "MallocMaxMediumMagazines=1",
+              "MallocLargeExpandedCacheThreshold=34359738368")
+    return [arg for value in values
+            for arg in ("--kernel-arg=--system-env", "--kernel-arg=" + value)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -404,9 +439,24 @@ def main():
     parser.add_argument("--unpaced", "--uncapped", action="store_true", help="skip display and transport waits for benchmarks, keeping --rate as the virtual clock")
     parser.add_argument("--size", type=parse_panel_size, default=None, metavar="WxH",
                         help="guest display size (default: match launch monitor, else 1920x1080)")
+    parser.add_argument("--primary", help="primary connector arranged by the Tuxintosh login")
+    parser.add_argument("--secondary", help="adjacent connector arranged by the Tuxintosh login")
     args = parser.parse_args()
-    monitor = launch_monitor()
-    args.size, args.rate = resolve_display_mode(args.size, args.rate, monitor)
+    if args.primary is not None or args.secondary is not None:
+        if not dedicated_session() or not args.primary:
+            parser.error("connector overrides require a dedicated Tuxintosh login and --primary")
+        if args.primary == args.secondary or any(
+                not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", connector)
+                for connector in (args.primary, args.secondary) if connector is not None):
+            parser.error("expected distinct output names")
+    if dedicated_session() and os.getenv("TUX_RECOVER_WAYLAND") == "1":
+        # The previous X server may still have a socket but no event loop.
+        monitor = args.primary
+        args.size = args.size or "1920x1080"
+        args.rate = args.rate or 60
+    else:
+        monitor = args.primary or launch_monitor()
+        args.size, args.rate = resolve_display_mode(args.size, args.rate, monitor)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = (STATE / "desktop.lock").open("a")
     try:
@@ -421,7 +471,18 @@ def main():
 
 
 def run_desktop(args, monitor, lock, previous):
-    env = dict(os.environ, QT_QPA_PLATFORM="xcb")
+    # A dedicated login can outlive its XWayland display. Keep XCB for
+    # relative input and permit Qt to use that login's Wayland compositor
+    # when XCB is unreachable. Leave the normal desktop app unchanged.
+    dedicated = dedicated_session()
+    platform = "xcb"
+    if dedicated:
+        platform = "xcb;wayland" if os.environ.get("DISPLAY") else "wayland"
+        if os.environ.get("TUX_RECOVER_WAYLAND") == "1":
+            platform = "wayland"
+    env = dict(os.environ, QT_QPA_PLATFORM=platform)
+    for key in ("TUX_DUAL_DISPLAY","TUX_CAPTURE_PIPE","TUX_MAC_ROOT","TUX_LINUX_MOUNT","TUX_BRIDGE_DIR"):
+        env.pop(key, None)
     if args.software:
         env["APFELKERN_SOFTWARE"] = "1"
     else:
@@ -429,7 +490,12 @@ def run_desktop(args, monitor, lock, previous):
         env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
     cmd = [APP, "--scratch", SCRATCH, "--shutdown-on-close",
            "--panel", args.size, "--refresh", str(args.rate)]
-    cmd.extend(["--fullscreen-output", monitor] if monitor else ["--fullscreen"])
+    if dedicated and args.primary:
+        # The native Wayland and XWayland connector names need not match.
+        cmd.append("--fullscreen-left")
+    else:
+        cmd.extend(["--fullscreen-output", monitor] if monitor else ["--fullscreen"])
+    kernel = APP.parent.parent / "kernel/ikernel"
     host = window = audio = mic = radio = disks = speaker_dir = apps = portal_dir = None
     desktop=None
     resources = contextlib.ExitStack()
@@ -484,13 +550,17 @@ def run_desktop(args, monitor, lock, previous):
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
             else:
-                cmd.extend(["--root", DEFAULT_ROOT, "--kernel", KERNEL, "--kernel-arg=--gpu", "--kernel-arg=" + addr])
+                kernel = metal_kernel(args, env)
+                cmd.extend(["--root", DEFAULT_ROOT, "--kernel", kernel, "--kernel-arg=--gpu", "--kernel-arg=" + addr])
+                cmd.extend(mac_heap_defaults())
                 try:
                     # Apfelkern: keep the Intel compatibility identifier intact.
                     # Supply the native inventory to the matching Metal kernel.
                     pc = runpy.run_path(str(HERE / "bin/pc-inventory.py"))
-                    cmd.extend(["--kernel-arg=--pc-hardware", "--kernel-arg=" + pc["hardware_data"](monitor)])
-                    panel = pc["panel_identity"](monitor)
+                    randr_name = monitor if platform != "wayland" else None
+                    cmd.extend(["--kernel-arg=--pc-hardware", "--kernel-arg=" + pc["hardware_data"](randr_name)])
+                    # Only the EDID helper expects the short HDMI spelling.
+                    panel = pc["panel_identity"](monitor.replace("HDMI-A-", "HDMI-", 1) if monitor else None)
                     if panel:
                         cmd.extend(["--kernel-arg=--pc-monitor", "--kernel-arg=" + panel])
                     card = pc["video_device"]()
@@ -516,6 +586,7 @@ def run_desktop(args, monitor, lock, previous):
                             desktop=runpy.run_path(str(HERE/"bin/desktop.py"))["Desktop"](HERE/"bin", DEFAULT_ROOT, STATE)
                             mount=desktop.start()
                             env["TUX_SESSION_DIR"]=str(desktop.run)
+                            env["TUX_LINUX_MOUNT"]=str(mount)
                             cmd.extend(["--kernel-arg=--linux-volume","--kernel-arg="+str(mount)])
                             note("Filtered Linux volume and search service started.")
                         except (OSError,RuntimeError,ValueError,subprocess.SubprocessError) as exc:
@@ -533,6 +604,10 @@ def run_desktop(args, monitor, lock, previous):
                             stdin=subprocess.DEVNULL)
                     except OSError as exc:
                         note(f"Linux application service unavailable: {exc}")
+        if host is None and (dedicated or (DEFAULT_ROOT / "sbin/launchd").is_file()):
+            # Keep safe mode on the same installation even when Qt has no
+            # saved root. First-run app setup can still choose a location.
+            cmd.extend(["--root", DEFAULT_ROOT, "--kernel", kernel])
         player = HERE / "bin/apfelkern-audio"
         if player.is_file() and host is not None:
             try:
@@ -549,8 +624,18 @@ def run_desktop(args, monitor, lock, previous):
         bridge = HERE / "bin/microphone.py"
         if bridge.is_file() and host is not None and os.environ.get("TUX_MIC_SOURCE"):
             try:
+                catalog = DEFAULT_ROOT / "Library/Application Support/Apfelkern/mic-list.bin"
+                previous_list = catalog.stat().st_ino if catalog.is_file() else None
                 mic = subprocess.Popen(["/usr/bin/python3", "-I", bridge, "--root", DEFAULT_ROOT,
+                                        "--kernel-name", kernel.name,
                                         "--watch-pid", str(os.getpid())], stdin=subprocess.DEVNULL)
+                # Publish the input list before the guest audio driver enumerates devices.
+                deadline = time.monotonic() + 1.9
+                while mic.poll() is None and time.monotonic() < deadline:
+                    if (catalog.is_file() and catalog.stat().st_ino != previous_list
+                            and (catalog.parent / "mic.sock").is_socket()):
+                        break
+                    time.sleep(0.015)
             except OSError as exc:
                 note(f"Microphone input unavailable: {exc}")
         links = HERE / "bin/host-connectivity.py"
@@ -595,6 +680,13 @@ def run_desktop(args, monitor, lock, previous):
         # Hold the old directory so its inode cannot be reused by Qt.
         old = os.open(SCRATCH, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
         resources.callback(os.close, old)
+        bridge_module = HERE / "bin/desktop-bridge.py"
+        if bridge_module.is_file():
+            try:
+                bridge_context = runpy.run_path(str(bridge_module))["bridge"]
+                resources.enter_context(bridge_context(DEFAULT_ROOT, HERE / "bin/TuxBridge", env))
+            except (OSError, ValueError) as exc:
+                note(f"Apple shortcuts and extended clipboard unavailable: {exc}")
         window = subprocess.Popen(cmd, env=env)
         window_fd = os.pidfd_open(window.pid)
         resources.callback(os.close, window_fd)
@@ -627,7 +719,7 @@ def run_desktop(args, monitor, lock, previous):
                 window.terminate()
                 window.wait()
             try:
-                finish_adopted_guest(boot, KERNEL if host else APP.parent.parent / "kernel/ikernel")
+                finish_adopted_guest(boot, kernel)
             except OSError as exc:
                 note(f"Could not confirm guest teardown: {exc}")
         window_fd = None

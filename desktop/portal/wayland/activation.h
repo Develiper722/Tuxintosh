@@ -7,7 +7,9 @@
 #include <functional>
 
 // Activation is local to a single application display. Tokens are single-use,
-// short-lived, issued only to the focused client after a real input event.
+// short-lived and tied to the focused client after a real input event.
+// The satellite can also restore its own already-miniaturized surface.
+// That token cannot activate any other surface or survive restoration.
 class Activation {
     struct Token {
         Activation* owner;
@@ -19,7 +21,10 @@ class Activation {
     wl_display* display=nullptr;
     QElapsedTimer lastGesture;
     QPointer<QWaylandSurface> source;
-    QByteArray grant;
+    QByteArray grant,restoreGrant;
+    QElapsedTimer restoreAge;
+    QPointer<QWaylandSurface> restoring;
+    std::function<bool(QWaylandSurface*)> iconic;
     std::function<QWaylandSurface*()> focused;
     std::function<void(QWaylandSurface*)> raise;
     static void destroy(wl_client*,wl_resource* r){wl_resource_destroy(r);}
@@ -42,7 +47,10 @@ class Activation {
         auto* owner=t->owner;
         auto* window=owner->focused();
         const auto random=QUuid::createUuid().toByteArray(QUuid::WithoutBraces);
-        if(window && window->waylandClient()==c && (!t->source || t->source==window) &&
+        if(!t->serial && t->source && t->source->waylandClient()==c && owner->iconic(t->source)){
+            owner->restoring=t->source;
+            owner->restoreAge.start();owner->restoreGrant=random;
+        }else if(window && window->waylandClient()==c && (!t->source || t->source==window) &&
            owner->lastGesture.isValid() && owner->lastGesture.elapsed()<5000 &&
            t->serial && uint32_t(wl_display_get_serial(owner->display)-t->serial)<512){
             owner->grant=random;owner->source=window;
@@ -57,8 +65,15 @@ class Activation {
         t->owner=static_cast<Activation*>(wl_resource_get_user_data(mgr));
         wl_resource_set_implementation(r,&iface,t,[](wl_resource* ptr){delete static_cast<Token*>(wl_resource_get_user_data(ptr));});
     }
-    static void activate(wl_client*,wl_resource* mgr,const char* value,wl_resource* target){
+    static void activate(wl_client* c,wl_resource* mgr,const char* value,wl_resource* target){
         auto* owner=static_cast<Activation*>(wl_resource_get_user_data(mgr));
+        if(!owner->restoreGrant.isEmpty() && owner->restoreGrant==value){
+            owner->restoreGrant.clear();
+            auto* surface=QWaylandSurface::fromResource(target);
+            if(surface && surface==owner->restoring && surface->waylandClient()==c &&
+               owner->restoreAge.elapsed()<2000 && owner->iconic(surface))owner->raise(surface);
+            return;
+        }
         if(owner->grant.isEmpty() || owner->grant!=value)return;
         owner->grant.clear();
         if(!owner->source || owner->source!=owner->focused() || owner->lastGesture.elapsed()>=5000)return;
@@ -71,11 +86,14 @@ class Activation {
         wl_resource_set_implementation(r,&iface,ptr,nullptr);
     }
 public:
-    void setup(wl_display* d,std::function<QWaylandSurface*()> get,std::function<void(QWaylandSurface*)> send){
+    void setup(wl_display* d,std::function<QWaylandSurface*()> get,std::function<void(QWaylandSurface*)> send,
+               std::function<bool(QWaylandSurface*)> canRestore){
+        iconic=std::move(canRestore);
         display=d;focused=std::move(get);raise=std::move(send);
         global=wl_global_create(display,&xdg_activation_v1_interface,1,this,bind);
     }
+    void restored(QWaylandSurface* s){if(s==restoring)restoreGrant.clear();}
     void gesture(){lastGesture.start();grant.clear();}
-    void cancel(){lastGesture.invalidate();grant.clear();}
+    void cancel(){lastGesture.invalidate();grant.clear();restoreGrant.clear();}
     ~Activation(){if(global)wl_global_destroy(global);}
 };

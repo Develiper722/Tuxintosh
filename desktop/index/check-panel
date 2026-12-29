@@ -1,0 +1,115 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Synthetic query latency, caps and live opt-out alongside sync traffic."""
+import json,os,stat,subprocess,tempfile,time,uuid
+from pathlib import Path
+
+BASE=Path(__file__).resolve().parent
+VOLUME='/Volumes/Linux'
+clock=time.monotonic
+os.umask(0o077)
+
+def post(verb,**params):
+    token=str(uuid.uuid4())
+    name=verb+'-'+token+'.json'
+    temp=ipc/('.'+name)
+    temp.write_text(json.dumps(dict(v=1,id=token,**params)))
+    temp.rename(ipc/name)
+    return token
+
+def read(prefix,token):
+    path=ipc/(prefix+'-'+token+'.json')
+    deadline=clock()+3
+    while clock()<deadline:
+        assert app.poll() is None
+        try:attr=path.lstat()
+        except FileNotFoundError:
+            time.sleep(.0002)
+            continue
+        assert stat.S_ISREG(attr.st_mode) and stat.S_IMODE(attr.st_mode)==0o600
+        assert attr.st_size<=192*1024
+        reply=json.loads(path.read_bytes())
+        path.unlink()
+        assert reply['id']==token and reply['v']==1
+        return reply
+    raise AssertionError('no reply')
+
+def lookup(q,scope=VOLUME,measure=False):
+    start=clock()
+    req=post('query',panel=True,scope=scope,query=q)
+    reply=read('reply',req)
+    if measure and reply['indexing']:times.append(1000*(clock()-start))
+    items=reply['items']
+    assert len(items)<=48 and all(it['path'].startswith(VOLUME+'/') for it in items)
+    assert len(items)==len({it['path'] for it in items})
+    assert set(reply)=={'v','id','items','more','indexing'}
+    assert all(set(it)=={'path','match','dir'} for it in items)
+    return [(Path(it['path']).name,it['match']) for it in items]
+
+with tempfile.TemporaryDirectory() as folder:
+    root=Path(folder)
+    projection=root/'projection'
+    state=root/'state'
+    ipc=root/'ipc'
+    docs=projection/'home/demo/Documents'
+    ipc.mkdir()
+    docs.mkdir(parents=True)
+    (projection/'.index-synthetic').touch()
+    (docs/'Café').write_text('exact')
+    (docs/'Cafe Notes.md').write_text('substantial')
+    (docs/'A Cafe Note.md').write_text('marked')
+    (docs/'Essay.txt').write_text('source word cafe and nimbus')
+    (docs/'private').mkdir()
+    (docs/'private'/'Hidden.txt').write_text('prohibited')
+    for i in range(2800):
+        d=docs/f'part-{i//10:03d}'
+        d.mkdir(exist_ok=True)
+        (d/f'Piece-{i:04d}.md').write_text('test paragraph '+str(i))
+    app=subprocess.Popen([BASE/'linux-search.py','--fixture','--state',state,'--ipc',ipc,
+                           '--home','/home/demo','--mount',projection])
+    try:
+        times=[]
+        cursor={}
+        count=0
+        while True:
+            request=post('sync',**cursor)
+            lookup(['ca','cafe','piece-11','nimbus','missing'][count%5],measure=True)
+            page=read('batch',request)
+            count+=1
+            cursor={'epoch':page['epoch'],'after':page['after']}
+            if not page['more'] and not page['indexing']:break
+            if not page['more']:time.sleep(.002)
+        assert times
+        times.sort()
+        print('Panel queries during indexing and export',len(times),'p50/p95/max ms',
+              *(round(times[round((len(times)-1)*p)],2) for p in (.5,.95,1.0)))
+        assert lookup('cafe')==[('Café','exact'),('Cafe Notes.md','prefix'),
+                                ('A Cafe Note.md','name'),('Essay.txt','text')]
+        assert lookup('nimbus')==[('Essay.txt','text')]
+        assert len(lookup('Piece'))==48
+        assert not lookup('prohibited') and not lookup('ext:md') and not lookup('kind:folder')
+        assert not lookup('') and not lookup('nimbus',VOLUME+'/../home') and not lookup('x'*257)
+        print('PASS exact, prefix, substring, text, diacritics, literal terms, scope, limits and private files')
+        (docs/'Essay.txt').unlink()
+        assert not lookup('nimbus')
+        (docs/'.noindex').touch()
+        assert not lookup('cafe')
+        print('PASS removed files and opt-out revalidated before export')
+        token=post('query',scope=VOLUME,query='unused',panel=True)
+        pending=ipc/('reply-'+token+'.json')
+        until=clock()+2
+        while clock()<until and not pending.exists():time.sleep(.005)
+        assert pending.exists()
+        for stale in (pending,ipc/('.query-'+token+'.json')):
+            if not stale.exists():stale.touch()
+            os.utime(stale,(1,1))
+        until=clock()+2
+        while clock()<until and (pending.exists() or stale.exists()):time.sleep(.02)
+        assert not pending.exists() and not stale.exists()
+        (ipc/'enabled').write_text('0')
+        assert not lookup('cafe')
+        print('PASS stale and abandoned messages removed, indexing disabled')
+    finally:
+        app.terminate()
+        assert app.wait(timeout=5)==0
+    assert not list(ipc.glob('*.json'))

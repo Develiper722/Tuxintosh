@@ -1,6 +1,6 @@
 # Linux desktop integration
 
-Tuxintosh runs in the current Linux session. Linux applications keep their own executables, settings and data. The bridge gives them windows inside the Mac desktop. No video stream or second login is involved.
+Tuxintosh can run inside another Linux desktop or in its [own login session](../docs/session.md). Linux applications keep their own executables, settings and data. The bridge presents their buffers in Mac windows without a video stream.
 
 ## Build requirements
 
@@ -11,6 +11,7 @@ Start with the [base build](../README.md#build-and-install). The desktop pass is
 | [Application windows](portal/) | Qt 6 Wayland Compositor and matching private Qt headers, Wayland client and server development files, wayland-scanner, wayland-protocols, xkbcommon, libdrm, XWayland 23.1 or later, XCB and xcb-util-cursor, curl, tar, patch and Cargo |
 | [Mac helpers](guest/) | A macOS SDK with x86-64 framework stubs and SDKSettings.json, Clang and ld64.lld |
 | App discovery and icons | System Python 3.12 or later with Pillow. PyGObject, Cairo, Rsvg and GdkPixbuf handle additional icon formats. The launcher uses `/usr/bin/python3` in isolated mode. |
+| Linux sound and tray | A C compiler, pkg-config, libpipewire-0.3-dev, PipeWire, python3-dbus, python3-gi, python3-pil and gir1.2-gtk-3.0 |
 | [Linux files](volume/) | Linux with openat2 and faccessat2, FUSE 3, access to /dev/fuse, an ordinary user account and user extended attributes |
 | [Search](index/) | SQLite 3.43 or newer with FTS5 and trigram support. Install pdftotext for searchable PDFs. |
 | Optional actions | Kitty for terminal actions, COSMIC Store for Debian packages, Zenity for the Linux run confirmation, Bubblewrap for disk image staging and PipeWire tools for microphone input |
@@ -25,6 +26,30 @@ The X11 helper is built from a verified upstream archive plus a [small patch](po
 4. [desktop.py](desktop.py) manages a filtered, writable filesystem and a separate search worker. The [guest service](guest/) sends eligible results to the normal Spotlight interface. The file indexing switch is independent of Linux app registration.
 5. [Finder Services](file_actions.py) operate on selected Linux paths. The terminal action opens a directory in Kitty. The executable switch applies to ordinary user-owned files. Package installation is handed to a Linux program.
 
+## Sound and menu bar
+
+When TuxBridge reports a ready Mac speaker, the launcher offers new Linux apps a private PipeWire output. It forwards 48 kHz stereo sound to Core Audio for playback through the Mac mixer. The Mac volume and mute controls then apply once. A Mac app that shares system audio using ScreenCaptureKit can include this mix. Screen recording permissions and the sharing app’s sound setting still apply. Sharing an isolated application may omit the bridge process.
+
+The integration only selects playback for apps launched through the bridge. It leaves the microphone and system default device alone. Apps that explicitly target a device, use a custom audio configuration or start before the Mac is ready may play directly. The Mac slider adjusts eligible direct streams through temporary PipeWire gains. Direct ALSA and standalone PulseAudio bypass this integration.
+
+Linux apps that publish a StatusNotifierItem or AppIndicator can show a native Mac menu bar icon. Click to activate the app or open its menu, depending on the app. Right-click or Control-click for the menu. The bridge supports DBusMenu commands, submenus, check marks and disabled entries. Apps that keep their icon when their last window closes can stay in the tray. Click the Dock icon to request their window again. Legacy XEmbed-only icons are unsupported.
+
+## Application window requests
+
+The Wayland compositor and the X11 adapter forward window changes to AppKit. A revision number keeps an old fullscreen or zoom completion from undoing a newer request. Only the associated Mac window changes. The Mac window host exits when the app quits and its last window and tray item are gone. The Dock uses the icon declared by the application bundle, as Finder does.
+
+## Spotlight
+
+Apple’s Spotlight panel uses the current catalog for Mac filenames and application aliases. For eligible unscoped queries with Linux indexing on, the agent can also ask the filtered Linux index for quick name and text matches. The query passes through a private temporary request and reply, consumed on delivery and swept after timeouts. Disable Linux indexing to exclude Linux file results. Linux desktop entries remain registered as Mac app bundles. Finder and mdfind retain the regular Core Spotlight query budget.
+
+The Intel kernel supports disk reservations for Core ML’s compiler. On Tahoe, Spotlight sometimes recompiles the English query model repeatedly while processing a single character. After four rapid reads of that model’s header, the panel uses its built-in fallback until the reads stop for 1.2 seconds. Names and text remain searchable. Natural-language suggestions may rank differently during a burst. Set `TUX_SPOTLIGHT_UNLIMITED_ML=1` in the launcher environment to allow unrestricted reloads. This limit applies only to the Spotlight executable and leaves the system model files alone.
+
+## Linux app data and sign-in
+
+Bridged apps use the Linux user's normal home and profile directories. On a dedicated Tuxintosh login, the bridge checks whether it is the user's only session before attaching the apps and their desktop portals to the user bus. This lets applications ask the login keyring for their own data through the usual Secret Service API. The keyring must be available and unlocked. Flatpak permissions and any additional app sign-in requirements still apply.
+
+If another session or conflicting portal is present, or ownership cannot be verified, the bridge keeps an isolated bus. In that case an app can show disk-backed profiles while still requiring a fresh sign-in. Set `TUX_PRIVATE_APP_BUS=1` before launching the session to request isolation explicitly. The supervisor stays private in either mode.
+
 ## File access
 
 **Enabling the Linux volume exposes live files to guest applications.** Edits, moves and deletions affect the Linux account immediately. Use a separate test account or backups for important work. The [path policy](volume/README.md#boundaries) masks common credential stores, other users, game libraries and other mounts. It cannot identify all personal files by content. The projection is not a sandbox for untrusted Mac apps.
@@ -37,14 +62,20 @@ The host keeps the index and Finder metadata in the user's XDG state directory u
 | `TUX_DESKTOP=0` | Skip the host Linux app bridge and projection. Previously registered wrappers may still appear. |
 | `TUX_XWAYLAND=0` | Skip the per-app X11 helper. |
 | `TUX_DIRECT=0` | Disable the direct GPU transfer path for troubleshooting. |
-| `TUX_ABSOLUTE_MOUSE=1` | Keep absolute pointer positioning during F6 handoff if an app has trouble with relative input. |
-| `TUX_RAW_MOUSE=1` | Use raw mouse counts during F6 handoff instead of Linux pointer speed. Locked Linux windows already receive raw input. |
+| `TUX_ABSOLUTE_MOUSE=1` | Keep absolute pointer positioning during capture if an app has trouble with relative input. |
+| `TUX_RAW_MOUSE=1` | Use raw mouse counts during capture instead of Linux pointer speed. Locked Linux windows already receive raw input. |
 | `TUX_STEAM_VR=1` | Keep Steam's usual VR detection. By default the bridge skips a stale xrizer registration for the Steam session when no OpenXR runtime is selected. Explicit VR overrides take precedence. |
 | `TUX_GPU_DEFAULT_PAGES=1` | Let the GPU host use the default Linux page policy for this launch. |
 | `APFELKERN_RENDER_NODE` | Override NVIDIA device selection with a DRM render node. |
-| `TUX_MIC_SOURCE` | Select a PipeWire Audio/Source by exact node name. Unset means no host microphone forwarding. The bridge never falls back to a different microphone. |
+| `TUX_MIC_SOURCE` | Leave unset to disable microphone forwarding. Set an exact PipeWire Audio/Source node name to restrict forwarding to one input. Set `@DEFAULT_SOURCE@` to follow the Linux default at recording start and list up to 16 individual Linux inputs available at boot. Restart the Mac to refresh the list. A selected named input never switches to another one when unplugged. |
 
 For example, launch without sharing host files using `TUX_LINUX_FILES=0 ./scripts/tuxintosh-launch`. Changing an environment variable requires a new launch.
+
+## Memory under load
+
+When the user service manager supports it, the bridge asks for a separate Linux scope for each eligible native app and its children. Above two thirds of host RAM, Linux can slow allocations and reclaim pages from that scope. This is a soft threshold. It does not reserve RAM for the desktop or prevent a host out-of-memory event. Existing processes, Flatpak apps and launches from file descriptors can run outside these scopes.
+
+Set `TUX_APP_MEMORY_HIGH=0` to opt out. Set `TUX_DEFAULT_HEAP=1` to use the original allocator settings for the GPU host and Metal guest. Both settings apply at launch.
 
 ## Component checks
 
@@ -64,3 +95,31 @@ python3 -B desktop/guest/test_install.py
 ```
 
 After building the portal, run `desktop/portal/tests/wayland` for the offscreen window and input checks. See the [guest notes](guest/README.md#offline-checks) for the C search tests.
+
+## Clipboard
+
+The desktop launcher installs TuxBridge for the logged-in Mac user. The clipboard option controls automatic sharing. A new login can copy the existing Linux clipboard into the Mac. The helper ignores common password-manager and concealed-item markers, but unmarked secrets are ordinary text. Turn sharing off before copying sensitive data. Apple screenshot shortcuts work independently.
+
+Shift–Command–3 copies the screen. Shift–Command–4 lets you select an area. An existing file destination takes precedence unless you hold Control. Shift–Command–5 opens Apple’s toolbar. Choose Options → Save to → Clipboard for still images. Video recordings use the toolbar’s recording destination. All three use Apple’s screencapture tool. The Tuxintosh Screenshot helper supplies an application name for consent and launches the tool. It never reads screen pixels. There is no Linux capture fallback and no automatic retry after denial or cancellation.
+
+To grant access, open System Settings → Privacy & Security → Screen & System Audio Recording. Under the top heading, use + and choose Use Password if asked. In the app picker, press Command–2 for list view before selecting a file. Column view can stall while loading a preview. Add Tuxintosh Screenshot from Applications and enable its switch. Use the shortcut again. Apps such as Discord require separate approval in this same list. Reopen the relevant app if macOS requests it. An additional macOS reminder may name the session launcher loginwindow. Choose Open System Settings and verify the individual apps there.
+
+The current Intel guest uses Apple’s standalone SecurityAgent dialog for compatible administrator prompts. The embedded sheet could not deliver a credential to the authentication service. The bridge sets the user’s com.apple.Preferences UseSheets preference to false only when unset and unmanaged. The preference persists across launcher changes and can affect other administrator dialogs. To opt back into sheets, run `defaults write com.apple.Preferences UseSheets -bool true` in the Mac and reopen Settings. Neither the bridge nor the screenshot helper edits passwords or privacy grants.
+
+The system clipboard carries UTF-8 text, HTML, RTF, PNG images and file lists. TIFF and other supported bitmap representations are converted losslessly for transport. Limits per item are 8 MiB per text format, 64 MiB for PNG, 32 megapixels of decoded image data, 1 MiB for up to 4,096 file URLs and 80 MiB total. Arbitrary application-specific data and remote file promises are unsupported.
+
+File copies share references to existing local files and folders. Keep the original available until paste finishes. The Mac home, Shared, Applications and accessible paths on the mounted Linux volume are supported. Hidden or unavailable paths can prevent a whole selection from transferring. File cuts become copies so the receiving system cannot delete originals. Linux apps opened inside Mac windows also support [explicit clipboard gestures](portal/README.md).
+
+Temporary messages use a private per-login directory. Clean shutdown removes queued messages. No background clipboard service is installed in the Linux desktop. Earlier launchers without the new helper keep the original text bridge.
+
+### Screen capture consent
+
+The Mac privacy service decides whether an app can capture the display. In System Settings, open Privacy & Security, then Screen & System Audio Recording. Enable only the app you want to share from and reopen it if asked. The kernel distinguishes installed application bundles from the system image when reporting platform status. This change does not grant any app permission, and it does not implement full signature verification.
+
+## Input and session windows
+
+Focused fullscreen desktops request capture automatically on the first usable frame. During capture, tap either Windows key on its own to open Mission Control. It sends the Mac’s standard Control–Up Arrow shortcut. Hold the Windows key as Command for other shortcuts, including Command–Space for Spotlight. An ordinary F6 press sends the Mac key pair on release. Hold it for ten seconds to release both devices. The release persists across display changes until a fresh F6 press or a new launch. Focus loss, a host approval prompt or disconnect releases input safely.
+
+The dedicated Tuxintosh login can isolate service windows with a login-owned D-Bus session and a shared auxiliary Wayland display. Each service window gets its own AppKit window. This requires the login controller, the GTK 3 and Hyprland desktop portals, dbus-run-session, Python GObject and Cairo bindings. Launching from another desktop leaves its existing portal configuration alone.
+
+The GTK chooser reads the screen, workspace and window lists supplied by the Hyprland backend. You can also select part of a display. The chooser has no live preview and grants nothing on cancellation. A window inside a Mac display is only a separate source if the host advertises it. Protected Linux authentication and recovery stay on the host. Software which forces an external display or reuses an external process can still show a window there.

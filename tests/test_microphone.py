@@ -20,10 +20,40 @@ spec.loader.exec_module(mic)
 
 class Microphone(unittest.TestCase):
     def test_source(self):
-        with patch.object(subprocess, "check_output", return_value=b"[]"):
+        with patch.object(mic, "SOURCE", None), patch.object(mic, "devices") as devices:
             self.assertIsNone(mic.capture())
-        with patch.object(subprocess, "check_output", return_value=b'[{"info":{"props":{"media.class":"Audio/Source","node.name":"webcam","object.serial":42}}}]'):
+            devices.assert_not_called()
+        with patch.object(mic, "SOURCE", "unplugged"), patch.object(mic, "devices", return_value={"webcam": ("Camera", "42")}):
             self.assertIsNone(mic.capture())
+
+    def test_catalog(self):
+        devices = {"camera": ("Camera", "42"), "headset": ("Headset", "18")}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mic, "devices", return_value=devices), \
+                patch.object(mic, "SOURCE", mic.MULTI), patch.object(subprocess, "check_output", return_value="camera\n"):
+            folder = Path(tmp)
+            entries = mic.catalog(folder)
+            self.assertEqual(mic.source_serial(), "42")
+            self.assertEqual(mic.source_serial("headset"), "18")
+            self.assertIsNone(mic.source_serial("missing"))
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(len((folder/"mic-list.bin").read_bytes()), 2 * mic.RECORD.size)
+            devices["camera"] = ("Renamed", "131")
+            self.assertEqual(mic.catalog(folder), entries)
+            self.assertEqual(mic.source_serial(), "131")
+            with patch.object(mic, "SOURCE", "headset"):
+                self.assertEqual(mic.catalog(folder), {})
+                self.assertEqual((folder/"mic-list.bin").read_bytes(), b"")
+
+    def test_invalid_input(self):
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with a, b, patch.object(mic, "capture") as capture:
+            b.send(b"X" * 32)
+            owner = os.pidfd_open(os.getpid())
+            try:
+                mic.forward(a, owner, owner, {b"M" * 32: "headset"})
+            finally:
+                os.close(owner)
+            capture.assert_not_called()
 
     def test_private_endpoint(self):
         with tempfile.TemporaryDirectory() as tmp:

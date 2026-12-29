@@ -12,6 +12,14 @@
 #include <sys/wait.h>
 
 namespace idroid {
+bool retiring_on_exec(){return false;}
+static int task_slot;
+namespace proc { int32_t self_pid() { return getpid(); } }
+namespace ipc { int current_task() { return task_slot; } }
+namespace shm {
+void* alloc(size_t n) { return calloc(1,n); }
+void free(void* p) { ::free(p); }
+}
 char g_exe_path[1024] = "surface-test";
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
@@ -124,6 +132,7 @@ void check_child(int reference) {
 int main() {
   static iosurface::Table table{};
   iosurface::g = &table;
+  iosurface::task_owner(0, getpid());
   table.next_id = 1;
   int ram = backing("surface-ram-test");
   int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -176,7 +185,9 @@ int main() {
         assert(gpu::g_ram_fd < 128);
       }
       // The new image has no surface clients. A Mach port will reattach one.
-      iosurface::reset();
+      idroid::task_slot = 1;
+      iosurface::task_owner(1, getpid());
+      iosurface::reset_after_fork(true);
       check_child(ram);
     }
     int status;

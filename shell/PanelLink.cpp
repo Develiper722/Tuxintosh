@@ -37,10 +37,13 @@ void PanelLink::stop() {
 }
 
 void PanelLink::resetInput() {
-  receiving_ = displayed_ = QImage();
+  receiving_ = displayed_[0] = displayed_[1] = QImage();
+  secondary_ = false;
   patchBytes_.clear();
   negotiated_ = queriedRelative_ = relative_ = hostMotion_ = false;
-  canvas_ = {};
+  pixelMotion_ = false;
+  forgetDesktopPointer();
+  canvas_[0] = canvas_[1] = {};
   area_ = {};
   payloadRead_ = payloadSize_ = 0;
 }
@@ -55,14 +58,16 @@ bool PanelLink::beginMessage() {
   if (got < kPanelServerHeader) return false;
   quint32 h[4];
   qFromLittleEndian<quint32>(header, 4, h);
-  const bool bgrx = h[0] == kPanelBgrx;
+  secondary_ = h[0] == kPanelBgrx2 || h[0] == kPanelFrame2;
+  if (secondary_ && (!dual_ || !negotiated_)) { socket_.abort(); return false; }
+  const bool bgrx = h[0] == kPanelBgrx || h[0] == kPanelBgrx2;
   const int headerSize = bgrx ? 2 * kPanelServerHeader : kPanelServerHeader;
   if (got < headerSize) return false;
   if (socket_.skip(headerSize) != headerSize) { socket_.abort(); return false; }
-  if (!bgrx && h[0] != kPanelFrame) {
+  if (!bgrx && h[0] != kPanelFrame && h[0] != kPanelFrame2) {
     if (h[0] == kPanelPower) {
       if (native_ && !negotiated_ && h[3] == kPanelBgrx) {
-        const quint32 request[5] = {kPanelBgrx, 1, 0, 0, 0};
+        const quint32 request[5] = {kPanelBgrx, 1, dual_ ? quint32(kPanelBgrx2) : 0u, 0, 0};
         send(request);
         negotiated_ = true;
       }
@@ -75,7 +80,9 @@ bool PanelLink::beginMessage() {
       emit power(h[1] != 0, h[2]);
     } else if (h[0] == kPanelRelative && queriedRelative_ && !relative_ && h[1] == 1 && !h[3]) {
       relative_ = true;
-      hostMotion_ = (h[2] & 1u) && !qEnvironmentVariableIntValue("TUX_RAW_MOUSE");
+      pixelMotion_ = h[2] & 1u;
+      hostMotion_ = pixelMotion_ && !qEnvironmentVariableIntValue("TUX_RAW_MOUSE");
+      emit relativeAvailable();
     }
     return true;
   }
@@ -94,12 +101,12 @@ bool PanelLink::beginMessage() {
     if (a[0] >= h[1] || a[1] >= h[2] || !a[2] || !a[3] ||
         a[2] > h[1]-a[0] || a[3] > h[2]-a[1]) { socket_.abort(); return false; }
     const QRect patch(a[0], a[1], a[2], a[3]);
-    if (canvas_ != screen && patch != full) { socket_.abort(); return false; }
-    if (canvas_.isEmpty()) qInfo() << "Apfelkern native BGRX display updates" << screen;
-    canvas_ = screen;
+    if (canvas_[secondary_] != screen && patch != full) { socket_.abort(); return false; }
+    if (canvas_[secondary_].isEmpty()) qInfo() << "Apfelkern native BGRX display updates" << screen << "display" << (secondary_ ? 2 : 1);
+    canvas_[secondary_] = screen;
     if (!directImages_ || patch != full) area_ = patch;
   } else {
-    canvas_ = {};
+    canvas_[secondary_] = {};
   }
   sequence_ = h[3];
   payloadRead_ = 0;
@@ -112,7 +119,7 @@ bool PanelLink::beginMessage() {
   } else {
     // Leave the view as the sole owner. Otherwise scanLine() would copy the
     // entire previous frame to change even a single pixel.
-    displayed_ = {};
+    displayed_[secondary_] = {};
     payloadSize_ = static_cast<qsizetype>(area_.width()) * area_.height() * 4;
     patchBytes_.resize(payloadSize_);
   }
@@ -133,10 +140,10 @@ void PanelLink::read() {
     if (payloadRead_ != payloadSize_) continue;
     payloadRead_ = payloadSize_ = 0;
     if (area_.isEmpty()) {
-      receiving_.swap(displayed_);
-      emit frame(displayed_, sequence_);
+      receiving_.swap(displayed_[secondary_]);
+      emit frame(displayed_[secondary_], sequence_, secondary_);
     } else {
-      emit patch(canvas_, area_, QByteArrayView(patchBytes_));
+      emit patch(canvas_[secondary_], area_, QByteArrayView(patchBytes_), secondary_);
     }
   }
 }
@@ -156,15 +163,51 @@ void PanelLink::sendTouch(quint32 finger, quint32 phase, float x, float y) {
 }
 
 void PanelLink::sendPointer(float x, float y, quint32 buttons) {
+  forgetDesktopPointer();
   quint32 m[5] = {kPanelPointer, 0, 0, buttons, 0};
   memcpy(&m[1], &x, 4);
   memcpy(&m[2], &y, 4);
   send(m);
 }
 
+void PanelLink::sendDesktopPointer(bool right, QSize panel, float x, float y, quint32 buttons) {
+  if (panel.isEmpty() || !connected()) return;
+  if (!dual_ || !supportsRelative() || !pixelMotion_) {
+    // Do not accidentally replay a secondary click on the primary during
+    // negotiation. A missing second framebuffer never halves primary input.
+    if (!right) sendPointer(x, y, buttons);
+    return;
+  }
+  const int w = panel.width(), h = panel.height();
+  const QPoint target((right ? w : 0) + qBound(0, qRound(x * w), w - 1),
+                      qBound(0, qRound(y * h), h - 1));
+  // XWayland may enumerate these connectors in reverse. Use the panel
+  // identity supplied by the view, never the host root's X offset.
+  if (!right && (trackedPanel_ != panel || trackedCursor_.x() < w)) {
+    sendPointer(x, y, buttons);
+  } else {
+    if (trackedPanel_ != panel) {
+      // The first move after a grab or reconnect may land on the right.
+      // Anchor on the primary without a click, then cross in guest pixels.
+      trackedCursor_ = QPoint(w - 1, target.y());
+      sendPointer(float(w - 1) / w, y, 0);
+    }
+    const QPoint delta = target - trackedCursor_;
+    // Keep button-only packets, including the release after a seam drag.
+    sendDelta(delta.x(), delta.y(), buttons, true);
+  }
+  trackedPanel_ = panel;
+  trackedCursor_ = target;
+}
+
 void PanelLink::sendRelative(float dx, float dy, quint32 buttons) {
   if (!supportsRelative()) return;
-  quint32 m[5] = {kPanelRelative, 0, 0, buttons, useHostMotion() ? 1u : 0u};
+  forgetDesktopPointer();  // F6 owns the cursor independently of Qt positions.
+  sendDelta(dx, dy, buttons, useHostMotion());
+}
+
+void PanelLink::sendDelta(float dx, float dy, quint32 buttons, bool inPixels) {
+  quint32 m[5] = {kPanelRelative, 0, 0, buttons, inPixels ? 1u : 0u};
   memcpy(&m[1], &dx, 4);
   memcpy(&m[2], &dy, 4);
   send(m);

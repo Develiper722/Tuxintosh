@@ -7,7 +7,7 @@ The Mac UI uses Apple's Spotlight panel and Finder. These guest components work 
 | `LinuxFiles.app` | Adds Finder Services for opening a terminal, copying a Linux path and inspecting files. Checks that targets belong to `/Volumes/Linux`. Shows the Linux indexing switch beside Spotlight. |
 | `LinuxFinder.appex` | Bundled Finder Sync extension. Its direct menu may require approval or fail to appear. Use Finder's Services submenu when available. |
 | `TuxIndex.app` | Maintains separate Mac and Linux Core Spotlight records. Handles opening and revealing eligible results. |
-| `AccountEvents` | Uses TuxIndex's AppKit event loop to register three native Apple Account services in the current GUI session on demand. |
+| `AccountEvents` | Registers the native account and catalog services for a GUI login and retries on relevant app activations. |
 | `TuxMetadata` | Answers a subset of metadata queries for Spotlight, Finder and `mdfind` through the agent. Uses the guest's MetadataUtilities framework. |
 | Disk image helpers | The optional [disk opener](../../guest/disk-opener/) supplies the Finder app and read-only command-line client. The installer expects both in the driver directory when enabled. |
 
@@ -33,9 +33,19 @@ The Linux application manager generates the login script that registers the Find
 
 ## Apple Account support
 
-The guest installer compares the original Intel launch cache with the three job files preserved by firmware preparation. It derives private definitions for Identity Services, IMCore and Apple Media Services under `/Library/Application Support/Apfelkern/AccountJobs`. It leaves the original firmware and existing service providers in place. These three jobs stay out of the global launch cache. Registering them all on boot delayed application startup in signed-out tests.
+The guest installer compares the Intel launch cache with Apple’s preserved job definitions. It derives on-demand copies for Identity Services, IMCore and Apple Media Services under `/Library/Application Support/Apfelkern/AccountJobs`. These jobs stay out of the global launch cache. The desktop helper registers the services for the current GUI login. It also registers Commerce and Apple Media engagement when the two original job files match the reviewed Tahoe definitions. All five remain under launchd’s control. The helper retries when an account client opens and asks launchd to start both catalog components when the App Store activates. Existing services keep running.
 
-Opening System Settings, Messages, FaceTime or the App Store can trigger registration in the current user's session. A configured iCloud identity can also trigger registration. No helper stores the identity value, records activity or supplies credentials. Account sign-in and syncing still need independent verification.
+For the reviewed Intel Tahoe 26.7.3 desktop, the launcher restores seven native event subscriptions across six agents for account changes, notifications and Drive. It checks the original and active files before the Mac boots and restores the previous versions after shutdown. It skips the change if the firmware differs. If a file changed during the session, it preserves both versions for review. See [cloud_start.py](../cloud_start.py) and [cloud_events.py](../cloud_events.py). No replacement account identity, password or account token is supplied.
+
+The file-event bridge watches the Mac user's CloudStorage and Mobile Documents subtrees with a limited watch budget. It ignores unrelated Library subfolders. A signed-out machine can test local changes. Sign-in, sync between devices and App Store downloads require separate verification.
+
+To test against the matching prepared firmware, run these from the repository root. The checks read the system job definitions. They use memory and temporary copies for edits and recovery tests.
+
+```sh
+library="$HOME/.local/share/Apfelkern/root/System/Library"
+python3 -IB desktop/tests/test_cloud_events.py "$library"
+python3 -IB desktop/tests/test_cloud_start.py "$library"
+```
 
 Older firmware preparation removes five additional jobs used by Apple Account, iCloud Drive, CloudKit and push notifications. To restore these jobs from your own Intel firmware, finish all other guest installation steps first. Keep the desktop closed and use the firmware tool built by the base build.
 

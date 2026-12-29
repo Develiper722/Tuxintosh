@@ -49,6 +49,7 @@ namespace idroid::hostlink {
 
 static pid_t g_audio_owner = 0;  // the process that opened the speaker (audiomxd)
 int g_port = kDefaultPort;
+bool g_dual_panel = false;
 bool g_unpaced = false;  // Apfelkern: optional throughput measurements.
 int g_refresh_hz = kPanelDefaultHz;  // Apfelkern: shared with the shell.
 
@@ -79,7 +80,6 @@ void PanelPacer::wait(int hz) {
 
 namespace {
 
-constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
@@ -93,10 +93,10 @@ constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
-uint32_t g_changes = 0;  // changed() calls (under g_lock)
-uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (under g_lock)
-std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
-std::atomic<void (*)()> g_scanout_unlock{nullptr};
+uint32_t g_changes[2] = {};  // changed() calls (under g_lock)
+uint32_t g_host_changes[2] = {};  // those of pictures the GPU's host shows itself (under g_lock)
+std::atomic<bool (*)(Picture*, unsigned)> g_scanout_lock[2]{};
+std::atomic<void (*)()> g_scanout_unlock[2]{};
 bool g_power = true;
 uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
@@ -106,6 +106,7 @@ struct PanelClient {
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
   bool relative_query = false;  // Apfelkern: reply from the sender thread, between frames
   bool bgrx = false;  // Apfelkern: this connection requested native updates (under g_lock)
+  bool dual = false;  // Only negotiated clients receive the right display.
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
@@ -210,9 +211,10 @@ void* touch_main(void* arg) {
         client->relative_query = true;
         pthread_cond_broadcast(&g_cond);
         pthread_mutex_unlock(&g_lock);
-      } else if (w[0] == 1 && !w[1] && !w[2] && !w[3]) {
+      } else if (w[0] == 1 && (!w[1] || w[1] == kPanelBgrx2) && !w[2] && !w[3]) {
         pthread_mutex_lock(&g_lock);
         client->bgrx = true;
+        client->dual = g_dual_panel && w[1] == kPanelBgrx2;
         pthread_cond_broadcast(&g_cond);
         pthread_mutex_unlock(&g_lock);
       }
@@ -306,8 +308,10 @@ void* serve_client(void* arg) {
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   pthread_mutex_lock(&g_lock);
-  uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
-  uint32_t seen_host = g_host_changes;
+  // A separate cursor per head avoids rereading the idle screen on every
+  // mouse move. Negotiation and reconnect always send a complete first frame.
+  uint32_t seen[2] = {g_changes[0] - 1, g_changes[1] - 1};
+  uint32_t seen_host[2] = {g_host_changes[0], g_host_changes[1]};
   pthread_mutex_unlock(&g_lock);
   pthread_t reader;
   if (create_host_thread(&reader, nullptr, touch_main, &client) != 0) {
@@ -315,10 +319,10 @@ void* serve_client(void* arg) {
     return nullptr;
   }
   std::vector<uint8_t> out;
-  uint64_t sent_hash = 0;
+  uint64_t sent_hash[2] = {};
   PanelPacer pacer;  // Apfelkern: this client's frame deadlines.
-  bool bgrx = false;
-  PanelDamage damage;
+  bool bgrx = false, dual = false;
+  PanelDamage damage[2];
   int sent_power = -1;
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
   auto sensor_changed = [&]() {
@@ -330,7 +334,8 @@ void* serve_client(void* arg) {
     uint32_t hdr[4] = {};
     pthread_mutex_lock(&g_lock);
     while (!client.gone && !client.relative_query && client.bgrx == bgrx &&
-           g_changes == seen && sent_power == g_power && !sensor_changed())
+           client.dual == dual && g_changes[0] == seen[0] && (!dual || g_changes[1] == seen[1]) &&
+           sent_power == g_power && !sensor_changed())
       pthread_cond_wait(&g_cond, &g_lock);
     bool gone = client.gone;
     const bool requested = client.bgrx;
@@ -365,42 +370,57 @@ void* serve_client(void* arg) {
     // Apfelkern: negotiated rectangles follow the guest display. Legacy clients stay capped.
     if (!requested || !g_unpaced) pacer.wait(panelSendHz(requested));
     pthread_mutex_lock(&g_lock);
-    // Nothing to read for a client that takes none of the host's pictures, where every change
-    // since was one of those.
-    const bool skip = !client.host_shown && bgrx == client.bgrx && g_changes - seen == g_host_changes - seen_host;
-    bgrx = client.bgrx;
-    seen = g_changes;  // changes from here on are another picture
-    seen_host = g_host_changes;
-    pthread_mutex_unlock(&g_lock);
-    if (skip) continue;
-    auto lock = g_scanout_lock.load();
-    auto unlock = g_scanout_unlock.load();
-    Picture p;
-    if (!lock || !unlock || !lock(&p)) continue;
-    if (bgrx && !p.rgba16f) {
-      const bool changed = damage.capture(p);
-      unlock();
-      if (!changed) continue;
-      sent_hash = 0;
-      const uint32_t update[8] = {kPanelBgrx, p.width, p.height, seen,
-                                  damage.x, damage.y, damage.width, damage.height};
-      // Apfelkern: scatter the stable snapshot into the packed wire format.
-      const auto rows = damage.rows(out);
-      if (!sendPanelFrame(fd, update, sizeof update, rows.pixels, size_t{damage.width} * 4,
-                          rows.stride, damage.height)) break;
-      continue;
+    // Take a pair of sequence numbers at the same pacing deadline. Let both
+    // heads send once per tick, even when the primary is continuously busy.
+    const bool new_right = !dual && client.dual;
+    dual = client.dual;
+    bool send_head[2] = {};
+    for (unsigned head = 0; head < (dual ? 2u : 1u); ++head) {
+      const uint32_t changes = g_changes[head] - seen[head];
+      const uint32_t host_changes = g_host_changes[head] - seen_host[head];
+      send_head[head] = (head && new_right) || bgrx != client.bgrx ||
+                        (changes && (client.host_shown || changes != host_changes));
+      seen[head] = g_changes[head];
+      seen_host[head] = g_host_changes[head];
     }
-    const uint64_t hash = scan(p, &out);
-    unlock();
-    if (hash == sent_hash) continue;
-    damage.reset();
-    sent_hash = hash;
-    hdr[0] = kFrameMagic;
-    hdr[1] = p.width;
-    hdr[2] = p.height;
-    hdr[3] = seen;
-    // Apfelkern: the legacy header and contiguous RGBA frame share one send.
-    if (!sendPanelFrame(fd, hdr, sizeof hdr, out.data(), out.size(), out.size(), 1)) break;
+    bgrx = client.bgrx;
+    pthread_mutex_unlock(&g_lock);
+    if (new_right) {
+      damage[1].reset();
+      sent_hash[1] = 0;
+    }
+    bool ok = true;
+    for (unsigned head = 0; head < (dual ? 2u : 1u) && ok; ++head) {
+      if (!send_head[head]) continue;
+      auto lock = g_scanout_lock[head].load();
+      auto unlock = g_scanout_unlock[head].load();
+      Picture p;
+      if (!lock || !unlock || !lock(&p, head)) continue;
+      auto& delta = damage[head];
+      if (bgrx && !p.rgba16f) {
+        const bool changed = delta.capture(p);
+        unlock();
+        if (!changed) continue;
+        sent_hash[head] = 0;
+        const uint32_t update[8] = {head ? kPanelBgrx2 : kPanelBgrx, p.width, p.height, seen[head],
+                                    delta.x, delta.y, delta.width, delta.height};
+        const auto rows = delta.rows(out);
+        ok = sendPanelFrame(fd, update, sizeof update, rows.pixels, size_t{delta.width} * 4,
+                            rows.stride, delta.height);
+        continue;
+      }
+      const uint64_t hash = scan(p, &out);
+      unlock();
+      if (hash == sent_hash[head]) continue;
+      delta.reset();
+      sent_hash[head] = hash;
+      hdr[0] = head ? kPanelFrame2 : kPanelFrame;
+      hdr[1] = p.width;
+      hdr[2] = p.height;
+      hdr[3] = seen[head];
+      ok = sendPanelFrame(fd, hdr, sizeof hdr, out.data(), out.size(), out.size(), 1);
+    }
+    if (!ok) break;
   }
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
@@ -1375,17 +1395,18 @@ void sensor_interval(Sensor sensor, uint32_t us) {
   pthread_mutex_unlock(&g_lock);
 }
 
-void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
-  g_scanout_lock.store(lock);
-  g_scanout_unlock.store(unlock);
+void set_scanout(bool (*lock)(Picture*, unsigned), void (*unlock)(), unsigned head) {
+  if (head > 1) return;
+  g_scanout_unlock[head].store(unlock);
+  g_scanout_lock[head].store(lock);
 }
 
-void changed(bool shown_by_host) {
-  if (g_port <= 0) return;
+void changed(bool shown_by_host, unsigned head) {
+  if (g_port <= 0 || head > 1) return;
   start();
   pthread_mutex_lock(&g_lock);
-  ++g_changes;
-  if (shown_by_host) ++g_host_changes;
+  ++g_changes[head];
+  if (shown_by_host) ++g_host_changes[head];
   pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_lock);
 }

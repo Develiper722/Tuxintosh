@@ -60,7 +60,7 @@ void restore(xcb_connection_t* connection, xcb_window_t window, xcb_window_t roo
 
 HostCapture::~HostCapture() { end(); }
 
-bool HostCapture::begin(QWidget* panel) {
+bool HostCapture::begin(QWidget* panel, bool confineToView) {
   if (!panel || !panel->isVisible() || !panel->isActiveWindow() || !panel->isEnabled()) return false;
   QWindow* top = panel->window()->windowHandle();
   auto* connection = qtConnection();
@@ -78,10 +78,15 @@ bool HostCapture::begin(QWidget* panel) {
   // Query the root for this particular screen. Use Qt's existing connection
   // for every request so its normal event dispatcher receives all input.
   static constexpr char name[] = "_XWAYLAND_MAY_GRAB_KEYBOARD";
+  const auto focusRequest = xcb_get_input_focus(connection);
   const auto geometryRequest = xcb_get_geometry(connection, window);
   const auto atomRequest = xcb_intern_atom(connection, true, sizeof name - 1, name);
   const auto geometry = reply(xcb_get_geometry_reply(connection, geometryRequest, nullptr));
   const auto atom = reply(xcb_intern_atom_reply(connection, atomRequest, nullptr));
+  // The active Qt widget can lag behind an external focus change. Never
+  // claim another application's input when the deferred capture runs.
+  const auto focus = reply(xcb_get_input_focus_reply(connection, focusRequest, nullptr));
+  if (!focus || focus->focus != window) return false;
   if (!geometry || !atom || !geometry->width || !geometry->height) return false;
 
   // A core grab with owner_events=false sends motion, buttons and wheel
@@ -90,8 +95,11 @@ bool HostCapture::begin(QWidget* panel) {
   constexpr uint16_t events = XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_BUTTON_MOTION |
                               XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE |
                               XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW;
+  // Without XI2 relative motion the physical pointer must be allowed to
+  // cross the seam. Keep event ownership on the grabbing window.
+  const xcb_window_t bounds = confineToView ? window : xcb_window_t(XCB_WINDOW_NONE);
   const auto mouseRequest = xcb_grab_pointer(connection, false, window, events, XCB_GRAB_MODE_ASYNC,
-                                             XCB_GRAB_MODE_ASYNC, window, XCB_CURSOR_NONE, XCB_CURRENT_TIME);
+                                             XCB_GRAB_MODE_ASYNC, bounds, XCB_CURSOR_NONE, XCB_CURRENT_TIME);
   const auto mouse = reply(xcb_grab_pointer_reply(connection, mouseRequest, nullptr));
   if (!mouse || mouse->status != XCB_GRAB_STATUS_SUCCESS) {
     qWarning() << "Apfelkern: pointer grab failed" << (mouse ? int(mouse->status) : -1);
@@ -127,6 +135,14 @@ bool HostCapture::begin(QWidget* panel) {
   root_ = geometry->root;
   mayGrab_ = atom->atom;
   return true;
+}
+
+bool HostCapture::keyStillDown(std::uint32_t code) const {
+  // Also used to consume the trailing release after ending the grab.
+  auto* connection = qtConnection();
+  if (!connection || code < 8 || code > 255) return false;
+  const auto map = reply(xcb_query_keymap_reply(connection, xcb_query_keymap(connection), nullptr));
+  return map && (map->keys[code >> 3] & (1u << (code & 7)));
 }
 
 void HostCapture::end() {

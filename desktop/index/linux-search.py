@@ -7,7 +7,7 @@ extraction. A headless guest agent reads changes for Apple's Core Spotlight.
 IPC never accepts unrestricted reads or instructions to execute a result.
 """
 import argparse, collections, contextlib, ctypes, datetime, errno, fcntl, io, json
-import functools, os, re, select, signal, socket, sqlite3, stat, struct, subprocess
+import functools, os, queue, re, select, signal, socket, sqlite3, stat, struct, subprocess
 import sys, threading, time, unicodedata, uuid, zipfile, zlib, xml.parsers.expat
 from pathlib import Path
 
@@ -17,6 +17,7 @@ READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 MAX_INPUT = 8 << 20
 MAX_TEXT = 256 << 10
 MAX_ITEMS = 64
+MAX_PANEL_ITEMS = 48
 MAX_WIRE=192*1024
 MAX_APPLE_ITEMS=128
 MAX_APPLE_TEXT=4096
@@ -362,6 +363,7 @@ class Writer:
         self.followup={}
         self.retry_markers=0
         self.pending=set()
+        self.fresh=[]
         self.dirty=set()
         self.period=scan_seconds
         self.active=True
@@ -381,16 +383,30 @@ class Writer:
         elif below(path,self.tree.home) or path=='/home':self.priority.append(path)
         else:self.q.append(path)
     def remove(self,path):
+        self.flush()
         self.db.execute('DELETE FROM entry WHERE path=?',(path,))
         prefix=path.rstrip('/')+'/'
         self.db.execute('DELETE FROM entry WHERE path>=? AND path<?',(prefix,prefix[:-1]+'0'))
-    def directory(self,path,recursive):
-        try:fd=self.tree.folder(path,check_leaf=False)
+    def directory(self,path,recursive,parents=None):
+        try:
+            if parents is None or path=='/':
+                fd=self.tree.folder(path,check_leaf=False)
+            else:
+                # Only one crawl slice shares checked ancestors. Re-open each
+                # leaf and check its marker independently before enumeration.
+                if not self.tree.allowed(path):raise PermissionError('unindexed')
+                parent,name=os.path.split(path)
+                fd=os.open(name,FOLDER,dir_fd=self.tree.checked_parent(parent,parents))
+                try:
+                    if os.fstat(fd).st_dev!=self.tree.dev:raise PermissionError('other mount')
+                except OSError:
+                    os.close(fd);raise
         except (FileNotFoundError,PermissionError,NotADirectoryError):
             # A directory's self-delete notification may arrive *after* its
             # parent already indexed a regular file under the same name.
             # Only remove the old subtree, not that new file.
             self.blocked.pop(path,None)
+            self.flush()
             with self.db:
                 if path=='/' or self.db.execute("SELECT 1 FROM entry WHERE path=? AND kind='folder'",(path,)).fetchone():
                     self.remove(path)
@@ -406,10 +422,16 @@ class Writer:
                 with self.db:self.remove(path)
                 return
             if path in self.blocked:
+                self.flush()
                 self.blocked.pop(path,None)
                 if path!='/':self.enqueue(os.path.dirname(path),True)
                 recursive=True
             known={r[0]:r[1:] for r in self.db.execute('SELECT path,kind,size,mtime,ctime,ino FROM entry WHERE parent=?',(path,))}
+            # A new tree often has thousands of folders with only a few
+            # files each. Amortize SQLite/FTS commits across fresh folders,
+            # never across a deletion, an update, or a single crawl slice.
+            fresh=parents is not None and not known and not self.stop.is_set()
+            if not fresh:self.flush()
             candidates=[];children=[];visited=0
             with os.scandir(fd) as it:
                 for x in it:
@@ -440,9 +462,13 @@ class Writer:
                         (kind in TEXT_EXT or kind in DOC_EXT or x.name.casefold() in ('makefile','readme','license','dockerfile')))
                     candidates.append((child,path,fold(x.name),kind,*sig,int(pending)))
                     if len(candidates)==256:
+                        self.flush()
                         self.insert(candidates)
                         candidates.clear()
-            self.insert(candidates)
+            if fresh:
+                self.fresh.extend(candidates)
+                if len(self.fresh)>=256:self.flush()
+            else:self.insert(candidates)
             for deleted,old in known.items():
                 if old[0]=='folder':self.remove(deleted)
                 else:self.db.execute('DELETE FROM entry WHERE path=?',(deleted,))
@@ -458,7 +484,12 @@ class Writer:
             for child in children:self.enqueue(child,urgent=not recursive)
         except OSError:self.db.rollback()
         finally:os.close(fd)
+    def flush(self):
+        if self.fresh:
+            self.insert(self.fresh)
+            self.fresh.clear()
     def insert(self,items):
+        if not items:return
         with self.db:
             self.db.executemany('INSERT INTO entry(path,parent,name,kind,size,mtime,ctime,ino,content) VALUES (?,?,?,?,?,?,?,?,?)',items)
     def documents(self,limit=128):
@@ -563,9 +594,14 @@ class Writer:
                 self.changed(self.watch.read(0))
                 self.reconcile(t)
                 until=time.monotonic()+.024
-                while (self.priority or self.q) and time.monotonic()<until and not self.stop.is_set():
-                    d=(self.priority or self.q).popleft();self.pending.discard(d)
-                    self.directory(d,True)
+                parents={}
+                try:
+                    while (self.priority or self.q) and time.monotonic()<until and not self.stop.is_set():
+                        d=(self.priority or self.q).popleft();self.pending.discard(d)
+                        self.directory(d,True,parents)
+                    self.flush()
+                finally:
+                    for fd in parents.values():os.close(fd)
                 if not self.priority and not self.q and self.next==float('inf'):
                     self.next=time.monotonic()+self.period
                     self.initial=False
@@ -685,7 +721,11 @@ class Reader:
         # A page containing entirely obsolete paths has advanced its cursor,
         # so defer the next page to the next poll rather than wedging replay.
         return dict(epoch=current,after=after,reset=reset,enabled=True,more=more and bool(items),items=items)
-    def query(self,scope,query):
+    def query(self,scope,query,panel=False):
+        # Panel input is user-entered text, never a query language. A scoped
+        # Finder query still has the existing filters and larger result limit.
+        if panel and (scope!=VOLUME or not isinstance(query,str) or len(query)>256
+                      or not query.strip() or CONTROL.search(query)):return [],False
         if not isinstance(query,str) or len(query)>256 or '\0' in query:
             raise ValueError('query')
         if not isinstance(scope,str) or not below(scope,VOLUME):raise ValueError('volume')
@@ -696,12 +736,15 @@ class Reader:
         seen=set()
         more=False
         query=fold(query.strip())
-        term,where,args=criteria(query,scope)
-        end=time.monotonic()+.35
-        def batch(match,extra=(),params=(),join='',order=''):
+        term,where,args=(query,[],[]) if panel else criteria(query,scope)
+        limit=MAX_PANEL_ITEMS if panel else MAX_ITEMS
+        end=time.monotonic()+(.100 if panel else .35)
+        def batch(match,extra=(),params=(),source='entry e',order=''):
             nonlocal more
             if more:return
-            sql=('SELECT e.path,e.name,e.kind,e.size,e.mtime,e.ctime,e.ino FROM entry e '+join+
+            if time.monotonic()>=end or (panel and len(items)>=limit):
+                more=True;return
+            sql=('SELECT e.path,e.name,e.kind,e.size,e.mtime,e.ctime,e.ino FROM '+source+
                  ' WHERE '+' AND '.join([*where,*extra] or ['1'])+' '+order+' LIMIT 160')
             for row in self.db.execute(sql,(*args,*params)):
                 if time.monotonic()>=end:
@@ -710,7 +753,7 @@ class Reader:
                 try:
                     if not check_item(self.tree,parents,row,match=='text'):continue
                 except (OSError,ValueError):continue
-                if len(items)==MAX_ITEMS:more=True;return
+                if len(items)==limit:more=True;return
                 seen.add(row[0])
                 rank='exact' if row[1]==term else match
                 items.append({'path':VOLUME+row[0],'dir':row[2]=='folder','match':rank})
@@ -721,17 +764,21 @@ class Reader:
             elif not term:
                 batch('name')
             else:
-                batch('exact',('e.name=?',),(term,))
-                batch('prefix',('e.name>? AND e.name<?',),(term,term+'\U0010ffff'),order='ORDER BY e.name')
+                by_name='entry e INDEXED BY by_name'
+                batch('exact',('e.name=?',),(term,),by_name)
+                batch('prefix',('e.name>? AND e.name<?',),(term,term+'\U0010ffff'),by_name,'ORDER BY e.name')
+                # Pin FTS as the outer loop: with a kind or scope filter SQLite
+                # otherwise repeats the full-text lookup once per file.
                 if len(term)>=3:
                     literal='"'+term.replace('"','""')+'"'
-                    batch('name',('names MATCH ?',),(literal,),'JOIN names ON names.rowid=e.id')
+                    batch('name',('names MATCH ?',),(literal,),'names CROSS JOIN entry e ON e.id=names.rowid')
                 tokens=WORDS.findall(term)[:8]
                 if tokens and len(term)>=2:
                     phrase=' AND '.join('"'+t+'"*' for t in tokens)
-                    batch('text',('words MATCH ?',),(phrase,),'JOIN words ON words.rowid=e.id')
+                    batch('text',('words MATCH ?',),(phrase,),'words CROSS JOIN entry e ON e.id=words.rowid')
         except sqlite3.OperationalError as e:
-            if e.sqlite_errorcode!=sqlite3.SQLITE_INTERRUPT:raise
+            if e.sqlite_errorcode!=sqlite3.SQLITE_INTERRUPT and not (
+                panel and (e.sqlite_errorcode&255) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)):raise
             more=True
         finally:
             self.db.set_progress_handler(None,0)
@@ -785,7 +832,7 @@ class Catalog:
             self.task.join()
             self.reader.db.close()
             self.reader=self.writer=None
-    def batch(self,req):
+    def batch(self,req,reader=None):
         epoch=req.get('epoch','')
         after=req.get('after',0)
         limit=req.get('limit',MAX_APPLE_ITEMS)
@@ -795,14 +842,52 @@ class Catalog:
         if not self.enabled:
             return dict(enabled=False,after=0,epoch='disabled',items=[],indexing=False,
                         more=False,reset=epoch!='disabled' or after!=0)
-        result=self.reader.feed(epoch,after,limit)
-        if result['items']:self.idle.activity(len(result['items']))
+        result=(reader or self.reader).feed(epoch,after,limit)
+        if reader is None and result['items']:self.idle.activity(len(result['items']))
         result['indexing']=self.writer.active
         return result
+
+class Feeds:
+    """Do bulk exports on a separate WAL snapshot, off the request loop.
+
+    A page can check 128 paths over FUSE, costing hundreds of milliseconds.
+    Keep panel requests responsive during a crawl. The worker has one bounded
+    queue and its own read-only connection, with no timer once idle.
+    """
+    def __init__(self,inbox):
+        self.inbox=inbox
+        self.jobs=queue.Queue(maxsize=16)
+        self.stop=threading.Event()
+        self.task=threading.Thread(target=self.run,name='spotlight-feed')
+        self.task.start()
+    def run(self):
+        catalog=self.inbox.catalog
+        with contextlib.closing(sqlite3.connect(catalog.path.as_uri()+'?mode=ro',uri=True,timeout=.1)) as db:
+            db.execute('PRAGMA cache_size=-2048')
+            reader=Reader(catalog.tree,db)
+            idle=IdlePages()
+            while not self.stop.is_set():
+                try:
+                    timeout=max(0,idle.due-time.monotonic()) if idle.rows>=1024 else None
+                    job=self.jobs.get(timeout=timeout)
+                except queue.Empty:
+                    idle.release(db)
+                    continue
+                if job is None or self.stop.is_set():return
+                try:
+                    if self.inbox.setting():
+                        rows=self.inbox.handle(*job,reader=reader)
+                        if rows:idle.activity(rows)
+                except (OSError,ValueError,RecursionError,sqlite3.Error):pass
+    def close(self):
+        self.stop.set()
+        with contextlib.suppress(queue.Full):self.jobs.put_nowait(None)
+        self.task.join()
 
 class Inbox:
     def __init__(self,path,catalog):
         self.catalog=catalog
+        self.feeds=None
         self.dir=os.open(path,FOLDER)
         guest_owner(self.dir)
         self.fd=LIBC.inotify_init1(os.O_NONBLOCK|os.O_CLOEXEC)
@@ -820,7 +905,7 @@ class Inbox:
             return os.read(fd,9).strip()==b'1'
         except OSError:return False
         finally:os.close(fd)
-    def handle(self,name,verb,token):
+    def handle(self,name,verb,token,reader=None):
         if str(uuid.UUID(token))!=token:return
         fd=os.open(name,READ,dir_fd=self.dir)
         try:
@@ -834,12 +919,14 @@ class Inbox:
         req=json.loads(raw.decode())
         if not isinstance(req,dict) or req.get('v')!=1 or req.get('id')!=token:return
         if verb=='sync':
-            reply=self.catalog.batch(req)
+            reply=self.catalog.batch(req,reader)
             result='batch-'+token+'.json'
         else:
             if self.catalog.enabled:
-                self.catalog.idle.activity()
-                items,more=self.catalog.reader.query(req.get('scope'),req.get('query'))
+                panel=req.get('panel') is True
+                if panel and st.st_mode&0o077:return
+                items,more=self.catalog.reader.query(req.get('scope'),req.get('query'),panel)
+                self.catalog.idle.activity(len(items))
                 reply=dict(items=items,more=more,indexing=self.catalog.writer.active)
             else:reply=dict(items=[],more=False,indexing=False)
             result='reply-'+token+'.json'
@@ -855,6 +942,7 @@ class Inbox:
         finally:
             os.close(fd)
             with contextlib.suppress(FileNotFoundError):os.unlink(tmp,dir_fd=self.dir)
+        return len(reply['items'])
     def pump(self,stop):
         # A completed write/rename identifies exactly which request is ready.
         # Do not walk and stat the whole guest cache for every query, every
@@ -865,7 +953,13 @@ class Inbox:
         while not stop.is_set():
             if self.catalog.writer and self.catalog.writer.failed:return 1
             enabled=self.setting()
+            if self.feeds and (not enabled or not self.feeds.task.is_alive()):
+                self.feeds.close();self.feeds=None
             transition=self.catalog.transition(enabled)
+            if enabled and not self.feeds:
+                self.catalog.reader.db.execute('PRAGMA busy_timeout=8')
+                self.catalog.reader.db.execute('PRAGMA cache_size=-4096')
+                self.feeds=Feeds(self)
             if not enabled:self.catalog.watch.read(0)
             if transition or time.monotonic()>=sweep:
                 now=time.time()
@@ -875,7 +969,8 @@ class Inbox:
                         if not IPC_FILE.fullmatch(name):continue
                         try:
                             purge=not enabled and name.lstrip('.').startswith(('batch-','reply-'))
-                            if purge or now-entry.stat(follow_symlinks=False).st_mtime>(30 if name=='scope' else 5):
+                            age=now-entry.stat(follow_symlinks=False).st_mtime
+                            if purge or abs(age)>(30 if name=='scope' else 5):
                                 os.unlink(name,dir_fd=self.dir)
                             elif IPC_QUERY.fullmatch(name):pending.add(name)
                         except OSError:pass
@@ -885,6 +980,12 @@ class Inbox:
                 name=pending.pop()
                 match=IPC_QUERY.fullmatch(name)
                 if not match:continue
+                if self.feeds and match[1]=='sync':
+                    # The periodic sweep retries a queue overflow; never block
+                    # UI requests on the exporter. The guest uses one cursor.
+                    with contextlib.suppress(queue.Full):
+                        self.feeds.jobs.put_nowait((name,match[1],match[2]))
+                    continue
                 try:self.handle(name,match[1],match[2])
                 except (OSError,ValueError,RecursionError,sqlite3.Error):pass
             if enabled:self.catalog.idle.release(self.catalog.reader.db)
@@ -902,6 +1003,7 @@ class Inbox:
                     name=raw.decode('ascii')
                     if IPC_QUERY.fullmatch(name):pending.add(name)
     def close(self):
+        if self.feeds:self.feeds.close()
         os.close(self.fd)
         with os.scandir(self.dir) as names:
             for entry in names:

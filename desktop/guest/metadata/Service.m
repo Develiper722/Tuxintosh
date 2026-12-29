@@ -55,6 +55,7 @@ static void openSearch(xpc_connection_t client,xpc_object_t req,xpc_object_t rep
     if(panel)xpc_dictionary_set_int64(plan,"panelPID",xpc_connection_get_pid(client));
     void(^deliver)(xpc_object_t)=^(xpc_object_t incoming){@autoreleasepool{
         if(sent)return;
+        if(panel&&latestPanel!=task.unsignedLongLongValue)incoming=nil;
         sent=YES;
         if(!streams[task])return;
         xpc_object_t paths=incoming&&xpc_get_type(incoming)==XPC_TYPE_DICTIONARY?xpc_dictionary_get_value(incoming,"hits"):nil;
@@ -62,7 +63,7 @@ static void openSearch(xpc_connection_t client,xpc_object_t req,xpc_object_t rep
     }};
     // Let a burst of keystrokes settle before committing to a Core Spotlight
     // query. Complete superseded streams promptly, and skip late queued work.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(panel?60:0)*NSEC_PER_MSEC),mainQ,^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(panel?24:0)*NSEC_PER_MSEC),mainQ,^{
         if(!provider||!streams[task]||pending>=16||(panel&&latestPanel!=task.unsignedLongLongValue)){
             deliver(nil);return;
         }

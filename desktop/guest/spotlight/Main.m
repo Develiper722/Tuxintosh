@@ -114,7 +114,7 @@ static BOOL registerBundles(NSArray *paths,BOOL remove){
         else if(current && ![_generation isEqual:current]){
             if(!_due)_first=now;
             _generation=current;
-            _due=MIN(now+650*NSEC_PER_MSEC,_first+3*NSEC_PER_SEC);
+            _due=MIN(now+140*NSEC_PER_MSEC,_first+650*NSEC_PER_MSEC);
         }
         if(_due&&now>=_due){_due=0;_reconcile=YES;}
         BOOL wait=NO;
@@ -128,7 +128,7 @@ static BOOL registerBundles(NSArray *paths,BOOL remove){
                 }
             }
         }
-        int64_t ms=wait?6000:(self.throttled?1200:400);
+        int64_t ms=wait?3000:(self.throttled?1000:(_due?150:240));
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,ms*NSEC_PER_MSEC),self.macQueue,^{[self macTick];});
     }
 }
@@ -157,7 +157,7 @@ static BOOL registerBundles(NSArray *paths,BOOL remove){
     CSSearchableIndex.defaultSearchableIndex.indexDelegate=self;
     StartCatalogProvider();
     StartAccountEvents();
-    dispatch_async(self.macQueue,^{[self macTick];});
+    dispatch_async(self.macQueue,^{PrimeApplications();[self macTick];});
     dispatch_async(self.linuxQueue,^{[self linuxTick];});
 }
 - (BOOL)application:(NSApplication *)app continueUserActivity:(NSUserActivity *)activity

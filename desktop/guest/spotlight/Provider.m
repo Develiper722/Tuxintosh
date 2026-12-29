@@ -6,10 +6,15 @@
 #include <unistd.h>
 #include <time.h>
 #include <libproc.h>
-extern NSArray<NSString *> *CatalogMatches(NSString *,NSString *,NSArray<NSString *> *,BOOL,NSUInteger);
+extern NSArray<NSString *> *CatalogMatches(NSString *,NSString *,NSArray<NSString *> *,BOOL,NSUInteger,uint64_t);
 extern void ObserveSearchPanel(pid_t);
 static xpc_connection_t linkToStore;
-static dispatch_queue_t providerQ;
+#include <stdatomic.h>
+static dispatch_queue_t providerQ, panelQ, finderQ;
+static _Atomic(uint64_t) lastPanel;
+BOOL PanelCurrent(uint64_t generation){
+    return !generation || atomic_load(&lastPanel)==generation;
+}
 static void connectCatalog(void);
 
 static void handle(xpc_connection_t c,xpc_object_t event){
@@ -41,12 +46,22 @@ static void handle(xpc_connection_t c,xpc_object_t event){
         NSString *term=[NSString stringWithUTF8String:s],*field=[NSString stringWithUTF8String:f];
         if(term.length && term.length<=256 && scopes.count==xpc_array_get_count(roots) &&
            [@[@"name",@"text",@"any",@"exact",@"prefix",@"suffix"] containsObject:field]){
-            ObserveSearchPanel((pid_t)xpc_dictionary_get_int64(event,"panelPID"));
+            pid_t panel=(pid_t)xpc_dictionary_get_int64(event,"panelPID");
+            ObserveSearchPanel(panel);
+            uint64_t generation=panel?atomic_fetch_add(&lastPanel,1)+1:0;
             NSUInteger limit=MIN(256,xpc_dictionary_get_uint64(event,"limit"));
-            NSArray *paths=CatalogMatches(term,field,scopes,xpc_dictionary_get_bool(event,"flat"),limit);
-            xpc_object_t matches=xpc_array_create(NULL,0);
-            for(NSString *item in paths)xpc_array_set_string(matches,XPC_ARRAY_APPEND,item.UTF8String);
-            xpc_dictionary_set_value(reply,"hits",matches);
+            BOOL flat=xpc_dictionary_get_bool(event,"flat");
+            uint64_t deadline=xpc_dictionary_get_uint64(event,"startBy");
+            dispatch_async(panel?panelQ:finderQ,^{@autoreleasepool{
+                if(PanelCurrent(generation)&&clock_gettime_nsec_np(CLOCK_MONOTONIC)<deadline){
+                    NSArray *paths=CatalogMatches(term,field,scopes,flat,limit,generation);
+                    xpc_object_t matches=xpc_array_create(NULL,0);
+                    for(NSString *item in paths)xpc_array_set_string(matches,XPC_ARRAY_APPEND,item.UTF8String);
+                    xpc_dictionary_set_value(reply,"hits",matches);
+                }
+                xpc_connection_send_message(c,reply);
+            }});
+            return;
         }
     }
     xpc_connection_send_message(c,reply);
@@ -68,5 +83,8 @@ static void connectCatalog(void){
 void StartCatalogProvider(void){
     if(getuid()!=501 || getuid()!=geteuid() || access("/Library/TuxMetadata",X_OK))return;
     providerQ=dispatch_queue_create("org.tuxintosh.catalog.provider",DISPATCH_QUEUE_SERIAL);
+    panelQ=dispatch_queue_create("org.tuxintosh.catalog.foreground",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
+    finderQ=dispatch_queue_create("org.tuxintosh.catalog.clients",DISPATCH_QUEUE_SERIAL);
     dispatch_async(providerQ,^{connectCatalog();});
 }

@@ -12,6 +12,8 @@
 //   'IDBX' screen-width screen-height sequence, then four u32 values x, y, width, height
 //     and width * height * 4 tightly packed BGRX bytes, top row first. Ignore X. The first
 //     update and each new screen size cover the whole screen. 'IDFB' may still be in flight.
+//   'BGR2' and 'FRM2' are the same packets as 'IDBX' and 'IDFB', respectively,
+//     for a second independent display on the right. Power and timing are shared.
 //   'IDSR' sensor interval 0
 //   'IDRM' 1 features 0 (relative mouse version 1, feature bit 0 accepts host-tracked pixels)
 // Client to server, 20 bytes each:
@@ -25,6 +27,8 @@
 //     a second acceleration curve. Set it only if the server advertised support.
 //     Send only after the server replies. Buttons match 'IDPR'. A zero delta is valid.
 //   'IDBX' 1 0 0 0 (only after the server advertises 'IDBX', for this connection only)
+//   'IDBX' 1 'BGR2' 0 0 also accepts second-display updates. The shell uses
+//     IDPR on the primary and IDRM in guest pixels to cross between displays.
 //
 // Plain C, so the shell and the kernel both include it.
 #pragma once
@@ -34,6 +38,8 @@ enum {
   kPanelDefaultPort = 27042,
   kPanelFrame = 0x42464449,   // 'IDFB'
   kPanelBgrx = 0x58424449,    // 'IDBX'
+  kPanelBgrx2 = 0x32524742,   // 'BGR2'
+  kPanelFrame2 = 0x324D5246,  // 'FRM2'
   kPanelPower = 0x57504449,   // 'IDPW'
   kPanelSensor = 0x52534449,  // 'IDSR'
   kPanelTouch = 0x43544449,   // 'IDTC'

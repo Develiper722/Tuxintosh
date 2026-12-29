@@ -21,9 +21,17 @@
 #include "GpuPanel.h"
 #include <QResizeEvent>
 #include <cstring>
+#include <cerrno>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "panel_link.h"
 
 namespace {
+
+constexpr quint32 kControl = 0xe0, kUpArrow = 0x52;  // USB keyboard usages
 
 // Qt key to USB HID keyboard usage (usage page 7). 0: no usage.
 quint32 hidUsage(int key) {
@@ -104,20 +112,109 @@ quint32 capturedUsage(const QKeyEvent* e) {
   return hidUsage(e->key());
 }
 
+// Apple uses the number row, even when Shift has changed Qt's logical key
+// to a punctuation character. Do not interpret the keypad or a separate
+// national-layout punctuation key as a screenshot request.
+quint32 screenshotDigit(const QKeyEvent* e) {
+  if (e->modifiers().testFlag(Qt::KeypadModifier)) return 0;
+  const quint32 scan = e->nativeScanCode();
+  if (scan >= 8 && QGuiApplication::platformName() == QStringLiteral("xcb"))
+    return scan >= 12 && scan <= 14 ? 0x20 + scan - 12 : 0;
+  switch (e->key()) {
+    case Qt::Key_3: case Qt::Key_NumberSign: case Qt::Key_sterling: return 0x20;
+    case Qt::Key_4: case Qt::Key_Dollar: return 0x21;
+    case Qt::Key_5: case Qt::Key_Percent: return 0x22;
+    default: return 0;
+  }
+}
+
+Qt::KeyboardModifiers screenshotModifiers(const QKeyEvent* e, const QSet<quint32>& held) {
+  auto mods = e->modifiers();
+  if (held.contains(0xe3) || held.contains(0xe7)) mods |= Qt::MetaModifier;
+  if (held.contains(0xe1) || held.contains(0xe5)) mods |= Qt::ShiftModifier;
+  if (held.contains(0xe0) || held.contains(0xe4)) mods |= Qt::ControlModifier;
+  if (held.contains(0xe2) || held.contains(0xe6)) mods |= Qt::AltModifier;
+  constexpr auto required = Qt::MetaModifier | Qt::ShiftModifier;
+  constexpr auto mask = required | Qt::AltModifier | Qt::GroupSwitchModifier | Qt::KeypadModifier;
+  return (mods & mask) == required ? mods : Qt::NoModifier;
+}
+
+// A receiver can disappear even after open succeeds. Block SIGPIPE only on
+// this thread and consume only a new signal from our own failed write.
+bool writeCaptureRequest(int fd, const char (&request)[2]) {
+  sigset_t block, previous, pending;
+  sigemptyset(&block);
+  sigaddset(&block, SIGPIPE);
+  if (pthread_sigmask(SIG_BLOCK, &block, &previous) != 0) return false;
+  bool sent = false;
+  if (sigpending(&pending) == 0) {
+    ssize_t n;
+    do n = ::write(fd, request, sizeof request); while (n < 0 && errno == EINTR);
+    if (n < 0 && errno == EPIPE && !sigismember(&pending, SIGPIPE)) {
+      const timespec zero{};
+      while (sigtimedwait(&block, nullptr, &zero) < 0 && errno == EINTR) {}
+    }
+    sent = n == sizeof request;
+  }
+  pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+  return sent;
+}
+
+// Use the launcher-provided per-session FIFO only. No arbitrary commands,
+// paths or pixels pass over it. Fall back to physical HID when unavailable.
+bool requestScreenshot(quint32 usage, bool control) {
+  const QByteArray path = qgetenv("TUX_CAPTURE_PIPE");
+  if (!path.startsWith('/')) return false;
+  const int fd = ::open(path.constData(), O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+  if (fd < 0) return false;
+  struct stat st{};
+  const char request[2] = {char('3' + (usage - 0x20)), control ? '1' : '0'};
+  const bool sent = fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) &&
+                    st.st_uid == geteuid() && !(st.st_mode & 0077) &&
+                    writeCaptureRequest(fd, request);
+  ::close(fd);
+  return sent;
+}
+
 }  // namespace
 
-PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent)
-    : QWidget(parent), unpaced_(unpaced), link_(link) {
+PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent, PanelView* primary)
+    : QWidget(parent), peer_(primary), secondary_(primary != nullptr), unpaced_(unpaced), link_(link) {
+  if (primary) {
+    primary->peer_ = this;
+    relative_ = primary->relative_;
+  } else {
+    relative_ = std::make_shared<RelativeInput>(
+        [this] { return captureAllowed() || (peer_ && peer_->captureAllowed()); },
+        [this] {
+          if (peer_ && peer_->capture_.active()) peer_->releaseInput();
+          else releaseInput();
+        });
+  }
   setAcceptDrops(true);
-  spotlightTimer_.setSingleShot(true);
-  spotlightTimer_.setTimerType(Qt::PreciseTimer);
-  connect(&spotlightTimer_, &QTimer::timeout, this, &PanelView::advanceSpotlight);
+  captureTimer_.setSingleShot(true);
+  connect(&captureTimer_, &QTimer::timeout, this, &PanelView::acquireInput);
+  holdTimer_.setSingleShot(true);
+  holdTimer_.setTimerType(Qt::PreciseTimer);
+  connect(&holdTimer_, &QTimer::timeout, this, [this] {
+    if (!f6Down_ || !f6Held_.isValid() || !capture_.active() || !canCapture()) return;
+    const qint64 remaining = unlockMs - f6Held_.elapsed();
+    if (remaining > 0) holdTimer_.start(int(remaining));
+    // A key-up may be queued while a frame is in flight. Check the
+    // physical state before declaring a hold, then defer to key-up.
+    else if (capture_.keyStillDown(f6Scan_)) finishHold();
+  });
+  connect(link_, &PanelLink::relativeAvailable, this, &PanelView::startRelative);
+  missionTimer_.setSingleShot(true);
+  missionTimer_.setTimerType(Qt::PreciseTimer);
+  connect(&missionTimer_, &QTimer::timeout, this, &PanelView::advanceMissionControl);
   noticeTimer_.setSingleShot(true);
   connect(&noticeTimer_, &QTimer::timeout, this, [this] {
     if (notice_) notice_->hide();
   });
   connect(link_, &PanelLink::connectedChanged, this, [this](bool on) {
     if (!on) releaseInput();
+    else requestCapture();
   });
   setFocusPolicy(Qt::StrongFocus);
   setMouseTracking(true);
@@ -294,6 +391,7 @@ void PanelView::setPatch(QSize canvas, QRect area, QByteArrayView bytes) {
 void PanelView::repaintArea(QRect area, bool resized) {
   if (sampleTimer_.isActive()) ++delivered_;
   if (resized) {
+    requestCapture();
     updateGeometry();
     positionOverlay();
     refreshHostCursor();
@@ -320,6 +418,7 @@ void PanelView::resizeEvent(QResizeEvent* e) {
 }
 
 void PanelView::setPower(bool on) {
+  if (on && !on_) requestCapture();
   on_ = on;
   if (!on) releaseInput();
   refreshHostCursor();
@@ -354,8 +453,16 @@ void PanelView::setHostCursorHidden(bool hidden) {
   else unsetCursor();
 }
 
+bool PanelView::desktopActive() const {
+  return isActiveWindow() || (peer_ && peer_->isActiveWindow());
+}
+
+bool PanelView::captureAllowed() const {
+  return capture_.active() && on_ && isActiveWindow() && hasFocus();
+}
+
 void PanelView::refreshHostCursor() {
-  setHostCursorHidden(on_ && !image_.isNull() && isVisible() && isActiveWindow() &&
+  setHostCursorHidden(on_ && !image_.isNull() && isVisible() && desktopActive() &&
                       (capture_.active() || pictureRect().contains(mapFromGlobal(QCursor::pos()))));
 }
 
@@ -363,14 +470,19 @@ bool PanelView::event(QEvent* e) {
   switch (e->type()) {
     case QEvent::ShortcutOverride:
       if (capture_.active() || static_cast<QKeyEvent*>(e)->key() == Qt::Key_F5 ||
-          static_cast<QKeyEvent*>(e)->key() == Qt::Key_F6) {
+          static_cast<QKeyEvent*>(e)->key() == Qt::Key_F6 ||
+          (screenshotModifiers(static_cast<QKeyEvent*>(e), keysDown_) &&
+           screenshotDigit(static_cast<QKeyEvent*>(e)))) {
         e->accept();
         return true;
       }
       break;
-    case QEvent::Enter:
+    case QEvent::FocusIn:
     case QEvent::Show:
     case QEvent::WindowActivate:
+      requestCapture();
+      [[fallthrough]];
+    case QEvent::Enter:
       refreshHostCursor();
       break;
     case QEvent::WindowDeactivate:
@@ -415,33 +527,51 @@ void PanelView::pointer(QMouseEvent* e) {
   if (e->buttons() & Qt::RightButton) buttons |= kPointerRight;
   if (e->buttons() & Qt::MiddleButton) buttons |= kPointerMiddle;
   if (buttons || pointerButtons_) {
-    spotlightCandidate_ = 0;
-    endSpotlight(true);
+    superCandidate_ = 0;
+    endMissionControl(true);
   }
-  if (relative_.guestActive()) {
+  if (relative_->guestActive()) {
     // Use one XI2 stream for both buttons and motion. Qt may deliver its
     // compressed moves and button changes before or after an entire drag.
     return;
   }
-  if (relative_.locked()) {
-    if (buttons != pointerButtons_) link_->sendPointer(pointerX_,pointerY_,buttons);
+  if (relative_->locked()) {
+    if (buttons != pointerButtons_) {
+      if (peer_ && link_->supportsRelative()) link_->sendRelative(0, 0, buttons);
+      else link_->sendPointer(pointerX_, pointerY_, buttons);
+    }
     pointerButtons_=buttons;
     return;
   }
-  const QPointF pos = e->position();
-  const bool on = r.contains(pos);
-  setHostCursorHidden(on && on_ && isActiveWindow());
+  // Qt keeps sending a drag to its original window until button release.
+  // Resolve the global point against both viewports, including any bars.
+  QPointF pos = e->position();
+  QRectF viewport = r;
+  bool right = secondary_;
+  bool on = viewport.contains(pos);
+  if (!on && peer_ && peer_->isVisible()) {
+    const auto other = peer_->mapFromGlobal(e->globalPosition());
+    const auto otherRect = peer_->pictureRect();
+    if (otherRect.contains(other)) {
+      pos = other;
+      viewport = otherRect;
+      right = peer_->secondary_;
+      on = true;
+    }
+  }
+  setHostCursorHidden(on && on_ && desktopActive());
   if (!on && !(inside_ && (buttons || pointerButtons_))) {
     inside_ = false;
     return;
   }
   inside_ = true;
-  const float x = static_cast<float>(qBound(0.0, (pos.x() - r.x()) / r.width(), 1.0));
-  const float y = static_cast<float>(qBound(0.0, (pos.y() - r.y()) / r.height(), 1.0));
+  const float x = static_cast<float>(qBound(0.0, (pos.x() - viewport.x()) / viewport.width(), 1.0));
+  const float y = static_cast<float>(qBound(0.0, (pos.y() - viewport.y()) / viewport.height(), 1.0));
   pointerX_ = x;
   pointerY_ = y;
   pointerButtons_ = buttons;
-  link_->sendPointer(x, y, buttons);
+  if (peer_) link_->sendDesktopPointer(right, image_.size(), x, y, buttons);
+  else link_->sendPointer(x, y, buttons);
 }
 
 void PanelView::mousePressEvent(QMouseEvent* e) {
@@ -455,8 +585,8 @@ void PanelView::mouseReleaseEvent(QMouseEvent* e) { pointer(e); }
 
 void PanelView::wheel(float x, float y) {
   if (!on_ || image_.isNull() || (!x && !y)) return;
-  spotlightCandidate_ = 0;
-  endSpotlight(true);
+  superCandidate_ = 0;
+  endMissionControl(true);
   // A mechanical notch is one HID unit. The old Digital Crown conversion
   // multiplied it by ten before the Mac applied its own acceleration.
   link_->sendWheel(-y, -x);
@@ -478,6 +608,15 @@ bool PanelView::nativeEventFilter(const QByteArray& type, void* message, qintptr
   if (!capture_.active() || type != "xcb_generic_event_t" || !message) return false;
   const auto* event = static_cast<const xcb_generic_event_t*>(message);
   const auto kind = event->response_type & 0x7f;
+  if (kind == XCB_FOCUS_OUT) {
+    const auto* focus = static_cast<const xcb_focus_out_event_t*>(message);
+    // Qt may suppress focus transitions during a keyboard grab. Ignore
+    // the grab's own notifications, but yield promptly to a real window.
+    if (focus->event == window()->effectiveWinId() && focus->detail != XCB_NOTIFY_DETAIL_INFERIOR &&
+        (focus->mode == XCB_NOTIFY_MODE_NORMAL || focus->mode == XCB_NOTIFY_MODE_WHILE_GRABBED))
+      releaseInput();
+    return false;
+  }
   if (kind != XCB_BUTTON_PRESS && kind != XCB_BUTTON_RELEASE) return false;
   const auto* button = static_cast<const xcb_button_press_event_t*>(message);
   if (button->event != window()->effectiveWinId() || button->detail < 4 || button->detail > 7)
@@ -505,135 +644,263 @@ void PanelView::captureNotice(const QString& text) {
   noticeTimer_.start(1900);
 }
 
-// Opening the Spotlight app through LaunchServices can succeed without
-// displaying its search field. Send the same paced HID shortcut as a real
-// keyboard. The physical Command press has already reached the guest.
-void PanelView::advanceSpotlight() {
-  if (!spotlightCommand_) return;
+// Send the native Mission Control shortcut on an isolated Super tap.
+// Command is forwarded immediately, so real Command chords (including
+// Command-Space) keep their physical order. Give the guest time to see
+// Command lift before switching to Control and pressing the up arrow.
+void PanelView::advanceMissionControl() {
   if (!capture_.active() || !hasFocus() || !isActiveWindow() || !on_ || !link_->connected()) {
-    endSpotlight(false);
+    endMissionControl(false);
     return;
   }
-  if (spotlightStep_ == SpotlightStep::ReleaseCommand) {
-    endSpotlight(false);
-    return;
+  switch (missionStep_) {
+    case MissionStep::Idle: return;
+    case MissionStep::PressControl:
+      link_->sendKey(7, kControl, true);
+      missionStep_ = MissionStep::PressUp;
+      break;
+    case MissionStep::PressUp:
+      link_->sendKey(7, kUpArrow, true);
+      missionStep_ = MissionStep::ReleaseUp;
+      break;
+    case MissionStep::ReleaseUp:
+      link_->sendKey(7, kUpArrow, false);
+      missionStep_ = MissionStep::ReleaseControl;
+      break;
+    case MissionStep::ReleaseControl:
+      endMissionControl(false);
+      return;
   }
-  const bool press = spotlightStep_ == SpotlightStep::PressSpace;
-  link_->sendKey(7, 0x2c, press);
-  spotlightStep_ = press ? SpotlightStep::ReleaseSpace : SpotlightStep::ReleaseCommand;
-  spotlightTimer_.start(42);
+  missionTimer_.start(32);
 }
 
-void PanelView::endSpotlight(bool finishTap) {
-  if (!spotlightCommand_) return;
-  spotlightTimer_.stop();
-  // If the user starts typing immediately, drain the shortcut before that
-  // input. A cancelled handoff only releases keys that were actually sent.
-  if (finishTap && spotlightStep_ == SpotlightStep::PressSpace) {
-    link_->sendKey(7, 0x2c, true);
-    spotlightStep_ = SpotlightStep::ReleaseSpace;
+void PanelView::endMissionControl(bool finishTap) {
+  if (missionStep_ == MissionStep::Idle) return;
+  missionTimer_.stop();
+  // Flush the remaining chord before unrelated input. On blur, disconnect
+  // or handoff, only lift keys whose presses actually reached the Mac.
+  if (finishTap && missionStep_ == MissionStep::PressControl) {
+    link_->sendKey(7, kControl, true);
+    missionStep_ = MissionStep::PressUp;
   }
-  if (spotlightStep_ == SpotlightStep::ReleaseSpace) link_->sendKey(7, 0x2c, false);
-  link_->sendKey(7, spotlightCommand_, false);
-  spotlightCommand_ = 0;
+  if (finishTap && missionStep_ == MissionStep::PressUp) {
+    link_->sendKey(7, kUpArrow, true);
+    missionStep_ = MissionStep::ReleaseUp;
+  }
+  if (missionStep_ == MissionStep::ReleaseUp) link_->sendKey(7, kUpArrow, false);
+  if (missionStep_ != MissionStep::PressControl) link_->sendKey(7, kControl, false);
+  missionStep_ = MissionStep::Idle;
 }
 
 void PanelView::key(QKeyEvent* e, bool down) {
   const int key = e->key();
-  if (!e->isAutoRepeat()) endSpotlight(key != Qt::Key_F6);
+  if (!e->isAutoRepeat()) endMissionControl(key != Qt::Key_F6);
   if (key == Qt::Key_F5 || key == Qt::Key_F6) {
-    // Consume the press, synthetic repeats and release entirely on the host.
     e->accept();
     if (e->isAutoRepeat()) return;
-    spotlightCandidate_ = 0;
-    bool& held = key == Qt::Key_F5 ? f5Down_ : f6Down_;
-    const bool toggle = down && !held;
-    held = down;
-    if (!toggle) return;
-    if (key == Qt::Key_F5) {
-      setPerformanceOverlay(!sampleTimer_.isActive());
-    } else if (capture_.active()) {
-      releaseInput();
-      f6Down_ = true;
-      captureNotice(tr("Linux controls restored"));
-    } else if (isActiveWindow() && hasFocus() && on_ && !image_.isNull()) {
-      releaseInput();
-      f6Down_ = true;
-      if (capture_.begin(this)) {
-        QCoreApplication::instance()->installNativeEventFilter(this);
-        setHostCursorHidden(true);
-        if (link_->supportsRelative() && !qEnvironmentVariableIntValue("TUX_ABSOLUTE_MOUSE")) {
-          relative_.startGuest([this](double dx, double dy) {
-            if (link_->useHostMotion()) {
-              // Map a desktop pixel to the same distance in the guest
-              // image as ordinary absolute input, including letterboxing.
-              const QRectF r = pictureRect();
-              if (r.isEmpty()) return;
-              const double scale = image_.width() / (r.width() * devicePixelRatioF());
-              dx *= scale;
-              dy *= scale;
-            }
-            link_->sendRelative(float(dx), float(dy), pointerButtons_);
-          }, [this](uint32_t code, bool down) {
-            const quint32 bit = code == 1 ? kPointerLeft : code == 2 ? kPointerMiddle : kPointerRight;
-            const quint32 buttons = down ? pointerButtons_ | bit : pointerButtons_ & ~bit;
-            if (buttons == pointerButtons_) return;
-            spotlightCandidate_ = 0;
-            endSpotlight(true);
-            pointerButtons_ = buttons;
-            link_->sendRelative(0, 0, buttons);
-          }, link_->useHostMotion());
-        }
-        captureNotice(tr("macOS has control  ·  F6 to release"));
-      } else captureNotice(tr("Input capture unavailable  ·  Linux controls active"));
+    superCandidate_ = 0;
+    if (key == Qt::Key_F6) {
+      handleF6(e, down);
+      return;
     }
+    if (down && !f5Down_) {
+      const bool show = !sampleTimer_.isActive();
+      setPerformanceOverlay(show);
+      if (peer_) peer_->setPerformanceOverlay(show);
+    }
+    f5Down_ = down;
     return;
   }
   if (e->isAutoRepeat()) return;  // the guest makes its own repeats
-  const quint32 usage = capture_.active() ? capturedUsage(e) : hidUsage(key);
-  if (down && (!usage || !keysDown_.contains(usage))) spotlightCandidate_ = 0;
+  quint32 usage = capture_.active() ? capturedUsage(e) : hidUsage(key);
+  const auto mods = down ? screenshotModifiers(e, keysDown_) : Qt::NoModifier;
+  if (mods || screenshotKeys_ || (!down && !usage)) {
+    if (const quint32 digit = screenshotDigit(e)) {
+      const quint8 bit = quint8(1U << (digit - 0x20));
+      if (screenshotKeys_ & bit) {
+        if (!down) screenshotKeys_ &= ~bit;
+        return;
+      }
+      if (mods) {
+        superCandidate_ = 0;
+        if (keysDown_.contains(digit)) return;
+        if (on_ && hasFocus() && isActiveWindow() && link_->connected() &&
+            requestScreenshot(digit, mods.testFlag(Qt::ControlModifier))) {
+          screenshotKeys_ |= bit;  // consume matching release, even after modifiers lift
+          return;
+        }
+        usage = digit;
+      } else if (!down && keysDown_.contains(digit)) {
+        usage = digit;
+      }
+    }
+  }
+  if (down && (!usage || !keysDown_.contains(usage))) superCandidate_ = 0;
   if (!usage) return;
   if (down) {
     if (keysDown_.contains(usage)) return;
     if (capture_.active() && (usage == 0xe3 || usage == 0xe7) &&
-        keysDown_.isEmpty() && !pointerButtons_) {
-      spotlightCandidate_ = usage;
-      spotlightHeld_.start();
+        keysDown_.isEmpty() && !pointerButtons_ && !f5Down_ && !f6Down_) {
+      superCandidate_ = usage;
+      superHeld_.start();
     }
     keysDown_.insert(usage);
   } else {
     if (!keysDown_.remove(usage)) return;
-    const bool spotlight = spotlightCandidate_ == usage && capture_.active();
-    spotlightCandidate_ = 0;
-    if (spotlight) {
-      spotlightCommand_ = usage;
-      spotlightStep_ = SpotlightStep::PressSpace;
-      const auto delay = 80 - spotlightHeld_.elapsed();
-      if (delay > 0) spotlightTimer_.start(int(delay));
-      else advanceSpotlight();
+    const bool tap = superCandidate_ == usage && capture_.active() &&
+                     superHeld_.isValid() && superHeld_.elapsed() <= 700;
+    superCandidate_ = 0;
+    if (tap) {
+      link_->sendKey(7, usage, false);
+      missionStep_ = MissionStep::PressControl;
+      missionTimer_.start(24);
       return;
     }
   }
   link_->sendKey(7, usage, down);
 }
 
+void PanelView::setImmersive() {
+  immersive_ = true;
+  link_->setCaptureWanted(true);
+  requestCapture();
+}
+
+bool PanelView::canCapture() const {
+  return isVisible() && isEnabled() && isActiveWindow() && hasFocus() &&
+         on_ && !image_.isNull() && link_->connected();
+}
+
+void PanelView::requestCapture() {
+  if (!link_->captureWanted() || capture_.active() || captureTimer_.isActive()) return;
+  grabAttempts_ = 0;
+  captureTimer_.start(25); // let the focus transition and any previous grab finish
+}
+
+void PanelView::acquireInput() {
+  if (!link_->captureWanted() || capture_.active() || !canCapture()) return;
+  // Avoid changing key mappings during an existing keypress or drag.
+  if (f6Down_ || pointerButtons_ || !keysDown_.isEmpty()) {
+    captureTimer_.start(120);
+    return;
+  }
+  const bool relative = link_->supportsRelative() && !qEnvironmentVariableIntValue("TUX_ABSOLUTE_MOUSE");
+  if ((peer_ && peer_->capture_.active()) || !capture_.begin(this, !peer_ || relative)) {
+    if (++grabAttempts_ < 10) captureTimer_.start(120);
+    else captureNotice(tr("Input capture unavailable  ·  Tap F6 to retry"));
+    return;
+  }
+  startRelative();
+  if (peer_ && relative && !relative_->guestActive()) {
+    // The server accepts relative packets but XI2 failed. Allow seam crossing.
+    capture_.end();
+    if (!capture_.begin(this, false)) {
+      captureNotice(tr("Input capture unavailable  ·  Linux controls active"));
+      return;
+    }
+  }
+  QCoreApplication::instance()->installNativeEventFilter(this);
+  setHostCursorHidden(true);
+  if (showGrabHint_) {
+    showGrabHint_ = false;
+    captureNotice(tr("macOS has control  ·  Hold F6 for 10 seconds to release"));
+  }
+}
+
+void PanelView::startRelative() {
+  // Negotiation can arrive after the first frame and auto-grab.
+  if (!capture_.active() || relative_->guestActive() || !link_->supportsRelative() ||
+      qEnvironmentVariableIntValue("TUX_ABSOLUTE_MOUSE")) return;
+  relative_->startGuest([this](double dx, double dy) {
+    if (link_->useHostMotion()) {
+      // Map a desktop pixel to the same distance in the guest
+      // image as ordinary absolute input, including letterboxing.
+      const QRectF r = pictureRect();
+      if (r.isEmpty()) return;
+      const double scale = image_.width() / (r.width() * devicePixelRatioF());
+      dx *= scale;
+      dy *= scale;
+    }
+    link_->sendRelative(float(dx), float(dy), pointerButtons_);
+  }, [this](uint32_t code, bool down) {
+    const quint32 bit = code == 1 ? kPointerLeft : code == 2 ? kPointerMiddle : kPointerRight;
+    const quint32 buttons = down ? pointerButtons_ | bit : pointerButtons_ & ~bit;
+    if (buttons == pointerButtons_) return;
+    superCandidate_ = 0;
+    endMissionControl(true);
+    pointerButtons_ = buttons;
+    link_->sendRelative(0, 0, buttons);
+  }, link_->useHostMotion());
+}
+
+void PanelView::handleF6(QKeyEvent* event, bool down) {
+  if (f6Down_ == down) return;
+  if (down) {
+    f6Down_ = true;
+    f6Scan_ = event->nativeScanCode();
+    f6Time_ = quint32(event->timestamp());
+    f6Held_.start();
+    if (capture_.active()) holdTimer_.start(unlockMs);
+    return;
+  }
+  // X11 can split a repeat release/press across Qt event batches. In
+  // that case isAutoRepeat() is false even though F6 is still depressed.
+  if (canCapture() && capture_.keyStillDown(f6Scan_)) return;
+  f6Down_ = false;
+  holdTimer_.stop();
+  if (!f6Held_.isValid() || !canCapture()) return;
+  if (!capture_.active()) {
+    f6Held_.invalidate();
+    link_->setCaptureWanted(true);
+    showGrabHint_ = true;
+    requestCapture();
+    return;
+  }
+  // Use X event timestamps (unsigned subtraction handles wrap) if a
+  // busy UI dispatches both key events before the timer can run.
+  const auto elapsed = quint32(event->timestamp()) - f6Time_;
+  if (f6Time_ && event->timestamp() ? elapsed >= unlockMs : f6Held_.elapsed() >= unlockMs) {
+    finishHold();
+    return;
+  }
+  f6Held_.invalidate();
+  // Defer the HID pair until release so a host escape never reaches macOS.
+  link_->sendKey(7, 0x3f, true);
+  link_->sendKey(7, 0x3f, false);
+}
+
+void PanelView::finishHold() {
+  link_->setCaptureWanted(false);
+  const bool stillDown = f6Down_;
+  releaseInput();
+  // Keep swallowing repeats until the real release. The invalidated
+  // hold clock distinguishes that final key-up from a fresh re-grab.
+  f6Down_ = stillDown;
+  captureNotice(tr("Linux controls restored  ·  Tap F6 to return"));
+}
+
 void PanelView::releaseInput() {
-  endSpotlight(false);
+  captureTimer_.stop();
+  holdTimer_.stop();
+  f6Held_.invalidate();
+  endMissionControl(false);
   const bool captured = capture_.active();
   if (captured && QCoreApplication::instance()) QCoreApplication::instance()->removeNativeEventFilter(this);
-  const bool relative = relative_.guestActive();
-  relative_.cancel();
+  const bool relative = captured && relative_->guestActive();
+  if (captured) relative_->cancel();
   capture_.end();
   if (captured) refreshHostCursor();
   f5Down_ = f6Down_ = false;
-  spotlightCandidate_ = 0;
+  superCandidate_ = 0;
   if (notice_) notice_->hide();
   for (const quint32 usage : std::as_const(keysDown_)) link_->sendKey(7, usage, false);
   keysDown_.clear();
+  screenshotKeys_ = 0;
   if (pointerButtons_) {
-    if (relative) link_->sendRelative(0, 0, 0);
+    if (relative || (peer_ && link_->supportsRelative())) link_->sendRelative(0, 0, 0);
     else link_->sendPointer(pointerX_, pointerY_, 0);
   }
+  if (captured || !desktopActive() || !on_) link_->forgetDesktopPointer();
   pointerButtons_ = 0;
   inside_ = false;
 }

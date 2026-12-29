@@ -2,12 +2,23 @@
 // This fixture is attached only to the private test display. It has no access
 // to the real desktop or the host or guest system clipboard.
 static struct wl_data_device* clipboard;
-static struct wl_data_offer* offer;
+static struct wl_data_offer* offer,*test_offer;
+static const char* test_type(void){return getenv("TUX_TEST_CLIP_MIME");}
 static void source_target(void *unused,struct wl_data_source* src,const char* mime){
     (void)unused;(void)src;(void)mime;
 }
 static void source_send(void *unused,struct wl_data_source* src,const char* mime,int fd){
     (void)unused;(void)src;
+    if(test_type()){
+        assert(!strcmp(mime,test_type()));
+        FILE *payload=fopen("synthetic-copy","rb");assert(payload);
+        unsigned char block[16384];size_t n;
+        while((n=fread(block,1,sizeof block,payload))!=0){
+            size_t at=0;
+            while(at<n){ssize_t out=write(fd,block+at,n-at);assert(out>0);at+=(size_t)out;}
+        }
+        assert(feof(payload));fclose(payload);close(fd);return;
+    }
     assert(!strcmp(mime,"text/plain;charset=utf-8"));
     const char msg[]="fixture-copy";
     assert(write(fd,msg,sizeof(msg)-1)==sizeof(msg)-1);
@@ -34,7 +45,7 @@ static const struct xdg_activation_token_v1_listener activation_events={activati
 static void on_key(void* ptr,struct wl_keyboard* k,uint32_t serial,uint32_t time,uint32_t key,uint32_t state){
     (void)ptr;(void)k;(void)time;
     if(state==WL_KEYBOARD_KEY_STATE_RELEASED)return;
-    if(key==46){
+    if(key==46 || (test_type() && key==45)){
         struct xdg_activation_token_v1* token=xdg_activation_v1_get_activation_token(activation);
         xdg_activation_token_v1_add_listener(token,&activation_events,NULL);
         xdg_activation_token_v1_set_serial(token,serial,seat);
@@ -43,7 +54,26 @@ static void on_key(void* ptr,struct wl_keyboard* k,uint32_t serial,uint32_t time
         struct wl_data_source* src=wl_data_device_manager_create_data_source(device_manager);
         wl_data_source_add_listener(src,&src_events,NULL);
         wl_data_source_offer(src,"text/plain;charset=utf-8");
+        if(test_type())wl_data_source_offer(src,test_type());
         wl_data_device_set_selection(clipboard,src,serial);
+    }
+    if(test_type() && (key==47 || key==30)){
+        const int stale=key==30;
+        if(!stale)test_offer=offer;
+        assert(test_offer);
+        int fds[2];assert(pipe(fds)==0);
+        wl_data_offer_receive(test_offer,test_type(),fds[1]);
+        close(fds[1]);wl_display_flush(display);
+        FILE *expected=stale?NULL:fopen("synthetic-paste","rb");
+        unsigned char got[12011],want[12011];
+        ssize_t n;
+        while((n=read(fds[0],got,sizeof got))>0){
+            assert(!stale && expected && fread(want,1,n,expected)==(size_t)n && !memcmp(got,want,n));
+        }
+        close(fds[0]);assert(n==0);
+        if(expected){assert(fgetc(expected)==EOF);fclose(expected);}
+        xdg_toplevel_set_title(windows[stale].top,stale?"Revoked":"Received");
+        return;
     }
     if(key==47){
         assert(offer);
@@ -60,7 +90,8 @@ static void keymap(void* p,struct wl_keyboard* k,uint32_t fmt,int fd,uint32_t le
     (void)p;(void)k;(void)fmt;(void)len;close(fd);
 }
 static void enter(void* p,struct wl_keyboard* k,uint32_t s,struct wl_surface* w,struct wl_array* keys){
-    (void)p;(void)k;(void)s;(void)w;(void)keys;
+    (void)p;(void)k;(void)s;(void)keys;
+    if(confinement_test)printf("focus %d\n",w==windows[1].surface?2:1);
 }
 static void leave(void* p,struct wl_keyboard* k,uint32_t s,struct wl_surface* w){
     (void)p;(void)k;(void)s;(void)w;

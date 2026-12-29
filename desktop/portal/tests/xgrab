@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Xwayland, libX11, libXi and libXfixes are needed for the fixture.
+set -euo pipefail
+ulimit -c 0
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+out=${1:-"$here/../../../build/metal/bin/linux-portal"}
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+read -r -a flags <<<"$(pkg-config --cflags --libs x11 xi xfixes)"
+"${CC:-cc}" -O2 -Wall -Wextra -Werror "$here/xgrab.c" -o "$tmp/xgrab" "${flags[@]}"
+python3 -IB "$here/xgrab.py" "$out" "$tmp/xgrab"

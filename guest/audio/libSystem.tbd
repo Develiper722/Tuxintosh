@@ -6,7 +6,7 @@ targets: [ x86_64-macos ]
 install-name: '/usr/lib/libSystem.B.dylib'
 exports:
   - targets: [ x86_64-macos ]
-    symbols: [ _mach_absolute_time, _mach_timebase_info, _memcpy, _memset, _open, _close,
+    symbols: [ _mach_absolute_time, _mach_timebase_info, _memcpy, _memset, _open, _read, _close,
                _socket, _connect, _send, _recv, _fcntl, _setsockopt, _write, _log10f, _powf, _pthread_mutex_lock, _pthread_mutex_unlock,
                dyld_stub_binder, ___chkstk_darwin ]
 ...

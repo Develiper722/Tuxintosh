@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#if defined(__x86_64__) && defined(__linux__)
+#include "arch/x86_64/voice_cpu.h"
+#endif
+
 #include "memobj.h"
 
 #include <fcntl.h>
@@ -106,7 +110,9 @@ struct LocalMap {
 RegionNotes g_regions;
 
 constexpr int kLocalMaps = 512;
-LocalMap g_local[kLocalMaps];
+// Apfelkern: isolate this whole-page array from frequently reset metadata.
+// Small mapping sets then dirty only their own low-index pages.
+alignas(4096) LocalMap g_local[kLocalMaps];
 int g_local_used = 0;
 std::atomic_flag g_local_lock = ATOMIC_FLAG_INIT;
 std::atomic<uint32_t> g_local_count{0};
@@ -1299,6 +1305,10 @@ void note_region(uint64_t addr, uint64_t len) { g_regions.add(addr, addr + vm::r
 void forget_region(uint64_t addr, uint64_t len) { g_regions.forget(addr, addr + len); }
 
 void on_unmap(uint64_t addr, uint64_t len) {
+#if defined(__x86_64__) && defined(__linux__)
+  if (apfelkern::voice_cpu::active.load(std::memory_order_relaxed))
+    apfelkern::voice_cpu::invalidate(addr, len);
+#endif
   if (!len) return;
   g_regions.forget(addr, addr + len);
   uint64_t u0 = addr, u1 = addr + len;
@@ -1879,9 +1889,23 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
     const uint64_t n = (mi.hi < start + len ? mi.hi : start + len) - p;
     if (!mi.shared) {
       const bool anonymous = mi.path[0] == 0 || mi.path[0] == '[';
-      if (!anonymous || (mi.prot & PROT_EXEC) || !vm::make_shareable(p, n, mi.prot)) return false;
+      if (!anonymous || (mi.prot & PROT_EXEC)) return false;
+      // The writer and reader can be separate aliases before either one is
+      // exported (Launch Services does this for its application list). Use a
+      // normal memory-entry root from the first shared remap. A later export
+      // of either alias can then pin the same inode and bound a view of it,
+      // instead of replacing just that alias with an independent snapshot.
+      ensure_table();
+      int id = -1;
+      const int fd = new_backing(n, &id, false);
+      if (fd < 0) return false;
+      const bool ok = vm::make_shareable(p, n, mi.prot, fd) && vm::share_at(p, n, dst + (p - start));
+      snapshot::close_backing(fd);
+      port_gone(id);  // the installed VMAs now keep the backing alive
+      if (!ok) return false;
+    } else if (!vm::share_at(p, n, dst + (p - start))) {
+      return false;
     }
-    if (!vm::share_at(p, n, dst + (p - start))) return false;
     p += n;
   }
   return true;

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Tuxintosh
+Comment=Start the macOS desktop with automatic recovery
+Exec=/usr/local/bin/tuxintosh-session
+TryExec=/usr/local/bin/tuxintosh-session

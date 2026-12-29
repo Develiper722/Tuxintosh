@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "path.h"
+#include "socket_owner.h"
 #include "intel_applications.h"  // Apfelkern: local admin group on the Mac
 
 namespace idroid::darwin {
@@ -157,7 +158,7 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   return 0;
 }
 
-constexpr const char* kOwnerAttr = "user.idroid.owner";
+using socket_owner::kOwnerAttr;
 constexpr const char* kFlagsAttr = "user.idroid.flags";
 constexpr const char* kDocumentAttr = "user.idroid.docid";  // Apfelkern: legacy ID.
 
@@ -505,6 +506,14 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
     if (path::in_linux(host_path) || (fd >= 0 && fstat(fd, &st) == 0 && path::is_linux_dev(st.st_dev)))
       return is_new ? 0 : EPERM_;
   }
+  // Explicit chown must update the same record as bind, even on
+  // filesystems where removing a nonexistent owner xattr is a no-op.
+  if (!is_new) {
+    struct ::stat st{};
+    int sr = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
+    if (!sr && S_ISSOCK(st.st_mode))
+      return socket_owner::set(host_path, fd, follow, &st, uid, gid) ? 0 : ENOTSUP_;
+  }
   uint32_t v[2] = {uid, gid};
   // Apfelkern: an explicit chown to root:wheel must override root:admin.
   const bool apps = mac_applications_dir(host_path, fd);
@@ -560,7 +569,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
                               : lgetxattr(host_path, key, dest, size);
     ssize_t n = fgetxattr(fd, key, dest, size);
     if (n >= 0 || errno != EBADF || !g_macos_ssv ||
-        (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return n;
+        (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISSOCK(st.st_mode))) return n;
     char path[40];
     snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
     const int pin = open(path, O_PATH | O_CLOEXEC);
@@ -579,7 +588,9 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   if (need_owner) {
     uint32_t own[2];
     ssize_t on = read_metadata(kOwnerAttr, own, 8);
-    if (on == 8) {
+    if (on != 8 && S_ISSOCK(st.st_mode) && socket_owner::apply(st, host_path, fd, follow)) {
+      // Socket ownership was recorded in the guest arena instead of an xattr.
+    } else if (on == 8) {
       st.st_uid = own[0];
       st.st_gid = own[1];
     } else if (S_ISDIR(st.st_mode) && mac_applications_dir(host_path, fd)) {

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#if defined(__x86_64__) && defined(__linux__)
+#include "arch/x86_64/voice_cpu.h"
+#endif
+
 // BSD system calls.
 #include <dirent.h>
 #include <fcntl.h>
@@ -32,6 +36,8 @@
 #include "sysv_sem.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
+#include "pipe_signal.h"
+#include "spotlight_retry.h"
 #include "commpage.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -267,6 +273,14 @@ Sys do_open_file(int64_t dirfd, uint64_t p, int dflags, int mode, bool& ledger, 
   if (int e = at_path(dirfd, p, follow, host_path, nullptr, nullptr,
                       d::g_macos_ssv && (dflags & d::O_NOFOLLOW_ANY_))) return Sys::fail(e);
   int lflags = d::open_flags_to_linux(dflags, host_path);
+#if defined(__x86_64__) && defined(__linux__)
+  // Only the native search panel and the specific optional query model.
+  if (d::g_macos_ssv && !(lflags & (O_ACCMODE | O_CREAT | O_TRUNC | O_DIRECTORY)) &&
+      !strcmp(g_exe_path, "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight") &&
+      !strncmp(host_path, path::root(), path::root_len()) &&
+      tuxintosh::spotlight::defer_reload(host_path + path::root_len()))
+    return Sys::fail(d::ENOENT_);
+#endif
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
   if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
@@ -561,6 +575,12 @@ Sys do_mmap(const uint64_t* a) {
     mprotect(r, len, prot);
 #ifdef __x86_64__
     loader::note_code_mapping(addr, len, static_cast<uint64_t>(off));  // Apfelkern: fast system calls
+#if defined(__x86_64__) && defined(__linux__)
+    if (apfelkern::voice_cpu::active.load(std::memory_order_relaxed)) {
+      char guest[path::kMax];
+      if (fd_guest_path(fd, guest)) apfelkern::voice_cpu::mapped(addr, len, guest);
+    }
+#endif
 #endif
   }
   vm::mark(addr, len, true);
@@ -599,6 +619,7 @@ Sys duplicated(int from, int to, bool clofork = false) {
       return Sys::fail(err);
     }
     apfelkern::cloexec::note(to, fcntl(to, F_GETFD) & FD_CLOEXEC);  // Apfelkern
+    apfelkern::pipe_signal::duplicated(from, to);
     kevent::socket_duplicated(from, to);
     necp_duplicated(from, to, clofork);
   }
@@ -637,6 +658,9 @@ Sys do_fcntl(const uint64_t* a) {
       }
       return host(fcntl(fd, F_SETFL, next));
     }
+    case 73:   // F_SETNOSIGPIPE
+    case 74:   // F_GETNOSIGPIPE
+      return host(apfelkern::pipe_signal::configure(fd, cmd == 73, static_cast<int>(arg) != 0));
     case 50:    // F_GETPATH
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
@@ -659,6 +683,34 @@ Sys do_fcntl(const uint64_t* a) {
       guest[len] = 0;
       if (!copy_out(arg, guest, len + 1)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
+    }
+    case 42: {  // Darwin F_PREALLOCATE, fstore_t (64-bit).
+      // Core ML reserves its compiled graph before writing it. Extending the
+      // logical file here would invalidate the cache. Keep both size and
+      // seek position intact, including on an out-of-space error.
+      struct Store {
+        uint32_t flags;
+        int32_t position;
+        int64_t offset, length, allocated;
+      } req{};
+      static_assert(sizeof(Store) == 32);
+      if (!copy_in(&req, arg, sizeof req)) return Sys::fail(d::EFAULT_);
+      const int flags = fcntl(fd, F_GETFL);
+      if (flags < 0) return Sys::fail(d::err(errno));
+      if ((flags & O_ACCMODE) == O_RDONLY || (flags & O_PATH)) return Sys::fail(d::EBADF_);
+      struct stat st{};
+      if (fstat(fd, &st) < 0) return Sys::fail(d::err(errno));
+      if (!S_ISREG(st.st_mode) || req.length <= 0 || (req.flags & ~14u))
+        return Sys::fail(d::EINVAL_);
+      // Physical volume placement and a guarantee of contiguity are not
+      // available via fallocate. Let clients retry with F_ALLOCATEALL.
+      if (req.position == 4 || (req.flags & 2u)) return Sys::fail(d::ENOTSUP_);
+      if (req.position != 3 || req.offset || st.st_size > INT64_MAX - req.length)
+        return Sys::fail(d::EINVAL_);
+      if (fallocate(fd, FALLOC_FL_KEEP_SIZE, st.st_size, req.length) != 0)
+        return Sys::fail(d::err(errno));
+      req.allocated = req.length;
+      return copy_out(arg, &req, sizeof req) ? Sys::ok() : Sys::fail(d::EFAULT_);
     }
     case 48:   // F_NOCACHE
     case 44:   // F_RDADVISE
@@ -1568,7 +1620,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         iovec iov{buf, len};
         return net_dgram_write(fd, &iov, 1);
       }
-      long r = write(fd, buf, len);
+      long r = apfelkern::pipe_signal::perform(fd, [&] { return write(fd, buf, len); });
       if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
         logf("[pid %d fd %d] %.*s", proc::self_pid(), fd,
@@ -1639,7 +1691,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (dgram) return net_dgram_write(fd, v, count);
-      return transfer(fd, true, host(writev(fd, v, count)));
+      return transfer(fd, true, host(apfelkern::pipe_signal::perform(fd, [&] { return writev(fd, v, count); })));
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
@@ -1651,6 +1703,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
       apfelkern::cloexec::note(fd, false);  // Apfelkern
+      apfelkern::pipe_signal::forget(fd);
       Sys r = host(close(fd));
       net_lo_closed(lo);
       return r;
@@ -2143,7 +2196,24 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // private anonymous memory only, which is the only kind this is safe for.
       if ((a[2] == 5 || a[2] == 7) && a[1] && vm::range_in_guest(a[0], a[1])) {
         uint64_t plo = (a[0] + 4095) & ~4095ull, phi = (a[0] + a[1]) & ~4095ull;
-        if (plo < phi) madvise(reinterpret_cast<void*>(plo), phi - plo, 8 /*MADV_FREE*/);
+        if (plo < phi) {
+          void* pages = reinterpret_cast<void*>(plo);
+          const uint64_t bytes = phi - plo;
+          const int saved = errno;
+          const int advised = madvise(pages, bytes, 8 /*MADV_FREE*/);
+#if defined(__x86_64__) && defined(__linux__) && defined(MADV_PAGEOUT)
+          // macOS allocator blocks often stay resident long after malloc releases them.
+          // Reclaim only bounded, already-discardable blocks. PAGEOUT preserves
+          // a concurrent rewrite or replacement mapping, unlike DONTNEED.
+          // Failure leaves the ordinary lazy-free policy in place.
+          if (advised == 0 && identity::mac() && bytes <= 1024 * 1024 &&
+              (vm::in_nano(plo, bytes) || (plo >= vm::kGuestLo && phi <= vm::kGuestHi)))
+            (void)madvise(pages, bytes, MADV_PAGEOUT);
+#else
+          (void)advised;
+#endif
+          errno = saved;
+        }
       }
       return Sys::ok();
     }

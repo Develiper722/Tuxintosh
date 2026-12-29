@@ -29,6 +29,7 @@
 
 #include "darwin.h"
 #include "filesec.h"
+#include "archive_xattr.h"
 #include "identity.h"  // Apfelkern: kIntelMacMounts
 #include "loader.h"
 #include "log.h"
@@ -326,6 +327,8 @@ uint32_t cmn_size(int bit) {
   }
 }
 
+static int copy_mac_attributes(const char* src, const char* dst);
+
 // clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
 // with the guest's modes, extended attributes and (unless the caller is to own the copy)
 // owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
@@ -417,7 +420,14 @@ int clone_tree(const char* src, const char* dst, bool own, bool copy_acl, int de
     if (copy_acl && S_ISREG(st.st_mode)) {
       if (int e = filesec::copy(src, dst)) { unlink(dst); return e; }
     }
-    copy_clone_attributes(src, dst);
+    if (d::g_macos_ssv && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
+      if (int e = copy_mac_attributes(src, dst)) {
+        if (S_ISREG(st.st_mode)) unlink(dst);
+        return e;
+      }
+    } else {
+      copy_clone_attributes(src, dst);
+    }
     uint32_t gperms = guest.st_mode & 07777;
     uint32_t hperms = (st.st_mode & 07777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
     if (gperms != hperms) d::set_guest_mode(dst, -1, gperms, false);
@@ -694,6 +704,28 @@ bool document_volume_fd(int fd) {
   file[n] = 0;
   return document_volume(file);
 }
+// Clone each large value independently. Never copy an internal reference
+// across volumes or let replacing an attribute affect a different inode.
+static int copy_mac_attributes(const char* src, const char* dst) {
+  filesec::Pin from(open(src, O_PATH | O_NOFOLLOW | O_CLOEXEC));
+  if (from.fd < 0) return d::err(errno);
+  filesec::Pin to(open(dst, O_PATH | O_NOFOLLOW | O_CLOEXEC));
+  if (to.fd < 0) return d::err(errno);
+  struct stat a{}, b{};
+  if (fstat(from.fd, &a) || fstat(to.fd, &b)) return d::err(errno);
+  if (S_ISLNK(a.st_mode) || S_ISLNK(b.st_mode)) return d::ELOOP_;
+  if (!document_volume_fd(from.fd)) {
+    copy_clone_attributes(src, dst);
+    return 0;
+  }
+  char source[40], target[40];
+  snprintf(source, sizeof source, "/proc/self/fd/%d", from.fd);
+  snprintf(target, sizeof target, "/proc/self/fd/%d", to.fd);
+  const bool local = document_volume_fd(to.fd);
+  AttrHold lock(a, &b);
+  return archive_xattr::clone(source, target, local);
+}
+
 int32_t tracking_mount(const char* file) {
   char guest[path::kMax];
   if (!path::to_guest(file, guest)) return 0;
@@ -1838,9 +1870,53 @@ void init_document_tracking() {
 #endif
 }
 
+// Path and descriptor forms share the same attribute namespace. Other
+// volumes and file types keep their original syscall handling below.
+static bool mac_xattr(int n, const uint64_t* a, Sys* out, char* hp) {
+  int e;
+  const bool byfd = n == B_fgetxattr || n == B_fsetxattr || n == B_fremovexattr || n == B_flistxattr;
+  const bool list = n == B_listxattr || n == B_flistxattr;
+  const bool remove = n == B_removexattr || n == B_fremovexattr;
+  const bool set = n == B_setxattr || n == B_fsetxattr;
+  const unsigned opts = a[list ? 3 : (remove ? 2 : 5)];
+  char key[256], file[40];
+  if (!list && (e = xattr_name(gstr(a[1]), key, sizeof key))) {
+    *out = Sys::fail(e);
+    return true;
+  }
+  if (byfd) {
+    snprintf(file, sizeof file, "/proc/self/fd/%d", static_cast<int>(a[0]));
+  } else if ((e = path::resolve(gstr(a[0]), !(opts & 1), hp))) {
+    *out = Sys::fail(e);
+    return true;
+  }
+  // An O_PATH pin survives a rename and cannot release POSIX locks.
+  filesec::Pin held(open(byfd ? file : hp, O_PATH | O_CLOEXEC | (byfd ? 0 : O_NOFOLLOW)));
+  struct stat st {};
+  if (held.fd >= 0 && !fstat(held.fd, &st) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
+      !path::is_linux_dev(st.st_dev) && document_volume_fd(held.fd)) {
+    if ((set || remove) && d::is_macos_sealed_fd(held.fd)) {
+      *out = Sys::fail(d::EROFS_);
+      return true;
+    }
+    snprintf(file, sizeof file, "/proc/self/fd/%d", held.fd);
+    AttrHold lock(st);
+    using archive_xattr::Op;
+    *out = list ? archive_xattr::list(file, a[1], a[2])
+                : archive_xattr::access(set      ? Op::Set
+                                        : remove ? Op::Delete
+                                                 : Op::Get,
+                                        file, key, a[2], a[3], opts);
+    return true;
+  }
+  return false;
+}
+
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   char hp[path::kMax], hp2[path::kMax], gpath[path::kMax];
   int e;
+  if (n >= B_getxattr && n <= B_flistxattr && d::g_macos_ssv && mac_xattr(n, a, out, hp))
+    return true;
   switch (n) {
     case B_statfs64: case B_fstatfs64: {
       if (n == B_statfs64) {
@@ -1888,9 +1964,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     // Darwin syscalls.master lists (path, uid, gid, mode, xsecurity).
     // Never advertise an ACL or explicit ownership we cannot preserve.
     case B_mkdir_extended: case B_mkfifo_extended: {
-      if ((a[4] && n == B_mkfifo_extended) || static_cast<uint32_t>(a[1]) != proc::kAuthIdNone ||
-          static_cast<uint32_t>(a[2]) != proc::kAuthIdNone) {
+      // ArchiveService supplies the caller's UID and KAUTH_GID_NONE.
+      // Accept an explicit creator without granting arbitrary chown.
+      const auto cred = proc::cred();
+      const auto uid = static_cast<uint32_t>(a[1]), gid = static_cast<uint32_t>(a[2]);
+      if (n == B_mkfifo_extended && (a[4] || uid != proc::kAuthIdNone || gid != proc::kAuthIdNone)) {
         *out = Sys::fail(d::ENOTSUP_); return true;
+      }
+      if ((uid != proc::kAuthIdNone && uid != cred.euid) ||
+          (gid != proc::kAuthIdNone && gid != cred.egid)) {
+        *out = Sys::fail(d::EPERM_); return true;
       }
       char name[kDarwinPathMax];
       if ((e = copy_in_path(a[0], name)) || (e = path::resolve(name, false, hp))) {

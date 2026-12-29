@@ -14,15 +14,23 @@
 <p align="center"><strong>macOS Tahoe on Linux</strong></p>
 <p align="center">
   <a href="#build-and-install">Build and install</a> ·
+  <a href="docs/session.md">Login session and monitors</a> ·
   <a href="docs/desktop-readiness.md">Desktop roadmap</a> ·
   <a href="desktop/README.md">Linux integration</a>
 </p>
 
-Tuxintosh runs macOS userspace through a compatibility kernel on Linux and translates Metal graphics to Vulkan. It builds on iKernel, iDroid and [Apfelkern](https://github.com/m1ga/apfelkern).
+Tuxintosh is an experimental project to run the full x86-64 macOS Tahoe desktop natively on Linux and turn it into a Linux desktop environment. It runs macOS userspace through a compatibility kernel and translates Metal graphics to Vulkan. It builds on iKernel, iDroid and [Apfelkern](https://github.com/m1ga/apfelkern).
 
-The goal is a full Linux desktop environment alongside GNOME and KDE. Today, Tuxintosh opens fullscreen inside your existing Linux session. You can use Mac and Linux applications side by side without switching desktops. Standalone login is planned for a later phase.
+You can open Tuxintosh fullscreen from your application menu or choose **Tuxintosh** at the Linux login screen. Both modes use the same Mac installation. The optional [login session](docs/session.md) adds monitor detection, two-display support and recovery if the Mac desktop exits.
 
 **Experimental · NVIDIA only for acceleration.** The development system uses x86-64 Linux, an RTX 2070 and Qt's XCB backend. AMD and Intel GPU support is planned. The [readiness score](docs/desktop-readiness.md) counts demonstrated desktop workflows. It does not predict app compatibility or time to completion.
+
+## What's new
+
+- **A separate login.** The session checks the display layout before each boot. It can use two equal-sized displays side by side. Safe mode starts with one display and software graphics. Use **Ctrl + Alt + Delete → Log out** to leave the session.
+- **Desktop continuity.** The Mac guest keeps background services running under memory pressure and can register more audit sessions as apps come and go. Linux can still run out of memory. [Memory settings](desktop/README.md#memory-under-load) explain the new per-app limit.
+- **Linux apps on the Mac desktop.** The bridge handles more window controls, tray menus, clipboard formats and audio routing. Tap Super for Mission Control or press Super + Space for Spotlight.
+- **Community fixes.** [Laptop panels and DRM detection](https://github.com/snooped-xl/Tuxintosh/pull/1), [clean graphics builds](https://github.com/snooped-xl/Tuxintosh/pull/2), [Btrfs file mappings](https://github.com/snooped-xl/Tuxintosh/pull/3), [display sizing and wallpaper compatibility](https://github.com/snooped-xl/Tuxintosh/pull/4) and [Finder menu bar recovery](https://github.com/snooped-xl/Tuxintosh/pull/5) are included.
 
 ## What's working
 
@@ -31,11 +39,11 @@ The goal is a full Linux desktop environment alongside GNOME and KDE. Today, Tux
 | [Linux windows](desktop/portal/) | Wayland and X11 apps appear in individual Mac windows. The bridge supports GPU buffer sharing, resizing, focus, relative mouse input and scrolling on both axes, even with the pointer still. |
 | [Spotlight](desktop/guest/) | Apple's search panel can launch Linux apps and find Mac and Linux files. A switch controls Linux file indexing. |
 | [Finder](desktop/volume/) | Browse your Linux home, copy and rename files, duplicate items and use Trash and Undo. Finder Services include opening a directory in Kitty. |
-| [Graphics](graphics/) | Metal-to-Vulkan translation, GPU compositing and a 72 Hz desktop target. Recent changes cover texture sampling, tessellation, resource lifetime and GPU memory reclamation. |
-| [Mouse capture](shell/RelativeInput.cpp) | F6 follows Linux pointer speed and lets native Mac apps lock and recenter the cursor. The input queue retries missed notifications and combines motion during bursts. |
+| [Graphics](graphics/) | Metal-to-Vulkan translation and GPU compositing. The launcher detects the active display size and refresh rate within the virtual display's clock limits. |
+| [Mouse capture](shell/RelativeInput.cpp) | Automatic capture follows Linux pointer speed and lets native Mac apps lock and recenter the cursor. The input queue retries missed notifications and combines motion during bursts. |
 | [ZIP extraction](tests/intel_zip.sh) | The Mac extractor can restore file and folder timestamps without failing on unused bytes in Darwin's timestamp fields. The fix preserves existing permission checks. |
 | [Steam for macOS](tests/intel_tcp_owner.c) | The native Mac client updated and reached the sign-in screen on a fresh install and a relaunch. Signing in and running games through the Mac client remain untested. |
-| [Apple Account](desktop/guest/README.md#apple-account-support) | The sign-in pane opens and three additional Apple services register on demand. Sign-in and sync still need testing. |
+| [Apple Account](desktop/guest/README.md#apple-account-support) | The signed-out App Store loaded its live catalog. Local file notifications work for both Drive folders. Sign-in, remote sync and downloads still need testing. |
 
 A Linux launch from Spotlight was verified with Sober alongside the native Mac Roblox client. This check covered the application windows and navigation. Gameplay, complete glass effects, iCloud sign-in and reliable calls or streaming remain unverified.
 
@@ -56,6 +64,8 @@ export ANDROID_NDK=/absolute/path/to/android-ndk
 ```
 
 Open **Tuxintosh** from the application menu. The assistant downloads the Intel macOS installer from Apple or accepts a local `InstallAssistant.pkg`. Use the default system location. Mobile or Apple Silicon builds are outside this workflow. Keep the checkout because the launcher runs from it.
+
+The app opens on the monitor under the pointer where possible. If it cannot read the active mode, it requests 1920×1080 at 72 Hz. Override the guest mode for a single launch with `./scripts/tuxintosh-launch --size 1920x1080 --rate 60`. These options leave physical display timings alone.
 
 ### 2. Enable accelerated graphics and audio
 
@@ -85,7 +95,11 @@ export MACSDK=/absolute/path/to/MacOSX.sdk
     --driver "$PWD/build/metal/driver"
 ```
 
-Reopen **Tuxintosh**. Try **Command–Space** to search or **Command–Shift–G** in Finder to visit `/Volumes/Linux/home`. Drag Linux from `/Volumes` to Finder Favorites to pin it. **F5** toggles the performance overlay. **F6** hands keyboard and mouse control to the guest and releases it again.
+Reopen **Tuxintosh**. Try **Command–Space** to search or **Command–Shift–G** in Finder to visit `/Volumes/Linux/home`. Drag Linux from `/Volumes` to Finder Favorites to pin it. **F5** toggles the performance overlay. The focused desktop captures the keyboard and mouse automatically. Tap **F6** for the Mac key. Hold **F6 for ten seconds** to give Linux control. Tap **F6** in the window to capture again.
+
+With the desktop components installed, use **Command–Shift–3** for a screenshot, **Command–Shift–4** to select an area or window and **Command–Shift–5** to open Apple's toolbar for screenshots and recording. Add **Control** to 3 or 4 to copy the image. Command is the Super key. If you released capture, tap **F6** to re-enable it first. The toolbar still asks you to choose what to record.
+
+The clipboard setting shares text, HTML, RTF, images and local file selections between Linux and macOS while the desktop is running. See [clipboard support and limits](desktop/README.md#clipboard).
 
 **File edits are live.** Guest applications can change files that the Linux projection exposes under your account. Start with `TUX_LINUX_FILES=0 ./scripts/tuxintosh-launch` to use Linux apps without mounting the Linux filesystem. Use `TUX_DESKTOP=0` to skip the host application bridge as well.
 
@@ -97,9 +111,25 @@ After installing the desktop helpers, close the guest and run the following comm
 build/host/fwprep intel-cloud-jobs -root "$HOME/.local/share/Apfelkern/root" -apply
 ```
 
-Keep the adjacent `root.icloud-backup` directory. To undo this step, close the guest and repeat the command with `-rollback` in place of `-apply`. The [desktop helper](desktop/guest/README.md#apple-account-support) handles three other services on demand, so they can stay idle until an account-related app opens or macOS reports an iCloud identity.
+Keep the adjacent `root.icloud-backup` directory. To undo this step, close the guest and repeat the command with `-rollback` in place of `-apply`. The [desktop helper](desktop/guest/README.md#apple-account-support) registers five other services on demand, including two catalog services on the reviewed Intel Tahoe build. The launcher temporarily restores seven event subscriptions for matching firmware and reverses the changes after shutdown.
 
 The kernel preserves file access lists on private Mac storage for iCloud Drive setup, building on [iDroid's file metadata work](https://github.com/tiann/iDroid/pull/5079). Full macOS access-list enforcement remains incomplete. Tests covered a signed-out account, local file coordination and temporary Keychain items. **Apple Account sign-in and iCloud sync remain unverified.**
+
+### 5. Optional login session with monitor detection
+
+First finish steps 1 and 2, verify that the Mac starts as an app and close it. Follow step 3 if you want Linux apps and files. Apple Account services are optional. Read the [session requirements and recovery instructions](docs/session.md) before registering the login. The session requires a Lua-capable Hyprland and a display manager that reads Wayland session entries.
+
+```sh
+# Add the second display to an existing build. Skip for one monitor.
+./scripts/build-dual.sh
+# Install for your account, then register the login option once.
+./scripts/install-session.py
+sudo /usr/bin/python3 -IB scripts/install-session.py --register
+```
+
+Sign out when ready and select **Tuxintosh** at the login screen. The controller checks the monitors on every Mac boot. Two compatible displays use the same guest resolution with the primary on the left. For other layouts the guest uses one display. See [monitor selection](docs/session.md#monitor-selection) to choose the order or force one screen.
+
+**Upgrading an existing login** requires rebuilding the checkout, repeating the guest update steps above and rerunning the per-user installer with your preferred monitor options. Leave the Tuxintosh session before upgrading. Keep the previous checkout if you want a recovery build.
 
 ## Source guide
 
@@ -110,6 +140,7 @@ The kernel preserves file access lists on private Mac storage for iCloud Drive s
 | [shell](shell/) and [link](link/) | Qt window, setup assistant, input and display protocol |
 | [guest](guest/) and [audio](audio/) | Mac session, disk image helpers and Linux audio services |
 | [desktop](desktop/) | Linux app discovery, windows, file actions and search |
+| [session](session/) | Wayland login, display selection, supervision and recovery menu |
 | [scripts](scripts/) and [fwprep](tools/fwprep/) | Build, desktop entry, launcher and system preparation |
 
 The [upstream license](LICENSE) and component-specific licenses apply. The repository excludes macOS, SDKs, personal files, local development tools and generated builds.

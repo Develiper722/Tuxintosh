@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
+if (( $# > 1 )) || [[ $# == 1 && $1 != --dual ]]; then
+    echo "Usage: $0 [--dual]" >&2
+    exit 2
+fi
 cd "$(dirname "$0")/.."
 if [[ -z ${LD64:-} && -n ${ANDROID_NDK:-} ]]; then
     export LD64="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/ld64.lld"
@@ -24,4 +28,7 @@ install -m755 graphics/bin/reims-vgpu-compile build/metal/bin/reims-vgpu-compile
 install -m755 graphics/lib/libreims_vgpu.so build/metal/lib/libreims_vgpu.so
 install -m755 build/host/fwprep audio/microphone.py build/metal/bin/
 install -m755 scripts/{pc-inventory.py,host-connectivity.py,disk-images.py} build/metal/bin/
+if [[ ${1:-} == --dual ]]; then
+    scripts/build-dual.sh
+fi
 echo "Built. Run scripts/install-desktop.py to add the launcher."

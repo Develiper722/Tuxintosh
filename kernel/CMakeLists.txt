@@ -25,16 +25,24 @@ target_link_options(p0probe PRIVATE ${APFELKERN_LINK})
 # ikernel for x86_64: the sources of iDroid's kernel/ with the processor code of
 # arch/x86_64. Not built: trap.cpp, commpage.cpp (replaced by the files of the same name in
 # arch/x86_64, and kept as the reference for merges) and isa_compat.cpp (arm64 only).
-add_executable(ikernel
-  main.cpp log.cpp darwin.cpp vm.cpp loader.cpp path.cpp identity.cpp signals.cpp
+add_library(ikernel-common OBJECT
+  log.cpp darwin.cpp vm.cpp loader.cpp path.cpp identity.cpp signals.cpp
   bsd.cpp bsd_lock.cpp bsd_fd.cpp bsd_sysctl.cpp bsd_proc.cpp guest_tcp.cpp bsd_fs.cpp bsd_net.cpp
   bsd_if.cpp bsd_misc.cpp bsd_aio.cpp codesign.cpp mach.cpp mig.cpp ipc.cpp iosurface.cpp gpu.cpp
   shm.cpp sysv_sem.cpp proc.cpp memobj.cpp iokit.cpp battery.cpp torch.cpp hostlink.cpp threads.cpp
   kevent.cpp
   arch/x86_64/trap.cpp arch/x86_64/commpage.cpp arch/x86_64/entry.S arch/x86_64/hostnet.cpp
   arch/x86_64/fsevents.cpp arch/x86_64/hosttime.cpp arch/x86_64/rootless.cpp arch/x86_64/script.cpp arch/x86_64/mappedpath.cpp arch/x86_64/sidt.cpp arch/x86_64/cloexec.cpp
-  $<TARGET_OBJECTS:start>
 )
-target_include_directories(ikernel PRIVATE . arch/x86_64)
-target_compile_options(ikernel PRIVATE -fno-exceptions -fno-rtti)
-target_link_options(ikernel PRIVATE ${APFELKERN_LINK})
+target_include_directories(ikernel-common PUBLIC . arch/x86_64)
+target_compile_options(ikernel-common PUBLIC -fno-exceptions -fno-rtti)
+
+# Only the dedicated login's entry point accepts TUX_DUAL_DISPLAY. Reuse
+# the kernel objects so an optional dual build only recompiles main.cpp.
+add_executable(ikernel main.cpp $<TARGET_OBJECTS:start>)
+add_executable(ikernel-dual EXCLUDE_FROM_ALL main.cpp $<TARGET_OBJECTS:start>)
+target_compile_definitions(ikernel-dual PRIVATE TUX_DUAL_LOGIN=1)
+foreach(target ikernel ikernel-dual)
+  target_link_libraries(${target} PRIVATE ikernel-common)
+  target_link_options(${target} PRIVATE ${APFELKERN_LINK})
+endforeach()

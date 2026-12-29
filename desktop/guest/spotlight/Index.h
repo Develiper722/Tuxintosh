@@ -28,4 +28,7 @@ typedef NS_ENUM(NSInteger, SyncResult) {
 - (void)invalidate;
 @end
 
+void PrimeApplications(void);
+NSArray *LocalNames(NSString *term,BOOL aliases,NSUInteger limit);
+NSArray *LinuxNames(NSString *term);
 int selectedMatches(void);

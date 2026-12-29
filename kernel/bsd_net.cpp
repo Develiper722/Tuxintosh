@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <linux/tcp.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -30,11 +32,13 @@
 #include <string_view>
 #include <vector>
 
+#include "arch/x86_64/host_pid.h"
 #include "commpage.h"
 #include "necp_dns.h"  // Apfelkern: real Linux DNS state for NECP clients.
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "guest_tcp.h"
+#include "socket_owner.h"
 #include "identity.h"
 #include "kevent.h"
 #include "log.h"
@@ -1164,6 +1168,7 @@ Sys open_socket(int domain, int type, int protocol) {
       return Sys::fail(d::err(EPROTOTYPE));
     if (protocol) return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(AF_UNIX, type, 0);
+    if (fd >= 0) socket_owner::endpoint(fd, proc::cred().euid, proc::cred().egid);
     if (fd >= 0) set_inert_ctl(fd, false);
     if (fd >= 0 && type != SOCK_DGRAM) kevent::socket_waiting(fd);
     return host(fd);
@@ -1231,6 +1236,8 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
     close(conn);
     return Sys::fail(d::err(ECONNABORTED));
   }
+  if (peer.storage.ss_family == AF_UNIX)
+    socket_owner::endpoint(conn, proc::cred().euid, proc::cred().egid);
   set_inert_ctl(conn, false);
   // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
   int flags = fcntl(fd, F_GETFL);
@@ -1456,11 +1463,62 @@ Sys multicast_option(int fd, const uint64_t* a, bool get, int level, int lopt) {
   return host(setsockopt(fd, level, lopt, value, static_cast<socklen_t>(n)));
 }
 
+// Pin a connected local stream and its original peer across the queries:
+// a numeric Linux pid alone could have been reused since the connection.
+// Return a Linux errno. Release both descriptors before touching guest memory.
+struct LocalPeer {
+  pid_t host;
+  uint64_t device, inode;
+};
+int local_peer(int fd, LocalPeer* result) {
+  apfelkern::host_pid::Guard guard;  // no transient descriptor crosses a fork
+  struct Pins {
+    int socket, peer = -1;
+    ~Pins() {
+      if (peer >= 0) close(peer);
+      if (socket >= 0) close(socket);
+    }
+  } pins{fcntl(fd, F_DUPFD_CLOEXEC, 0)};
+  if (pins.socket < 0) return errno;
+  int type = 0;
+  socklen_t size = sizeof type;
+  if (getsockopt(pins.socket, SOL_SOCKET, SO_TYPE, &type, &size)) return errno;
+  // Private loopback ports are translated to datagrams, never streams.
+  if (size != sizeof type || type != SOCK_STREAM) return ENOPROTOOPT;
+  sockaddr_storage address{};
+  size = sizeof address;
+  if (getpeername(pins.socket, reinterpret_cast<sockaddr*>(&address), &size)) return errno;
+  if (size < sizeof address.ss_family || address.ss_family != AF_UNIX) return ENOTCONN;
+  ucred peer{};
+  size = sizeof peer;
+  if (getsockopt(pins.socket, SOL_SOCKET, SO_PEERCRED, &peer, &size)) return errno;
+  if (size != sizeof peer || peer.pid <= 0 || peer.uid != geteuid()) return ESRCH;
+#ifdef SO_PEERPIDFD
+  constexpr int kPeerPidFd = SO_PEERPIDFD;
+#else
+  constexpr int kPeerPidFd = 77;  // Linux x86-64 UAPI, older build headers
+#endif
+  size = sizeof pins.peer;
+  if (getsockopt(pins.socket, SOL_SOCKET, kPeerPidFd, &pins.peer, &size)) return errno;
+  if (size != sizeof pins.peer || pins.peer < 0) return ESRCH;
+  struct stat st{};
+  if (fstat(pins.peer, &st)) return errno;
+  pollfd alive{pins.peer, POLLIN, 0};
+  const int ready = poll(&alive, 1, 0);
+  if (ready < 0) return errno;
+  if (ready || alive.revents) return ESRCH;
+  *result = {peer.pid, st.st_dev, st.st_ino};
+  return 0;
+}
+
 Sys socket_option(int fd, const uint64_t* a, bool get) {
   int level = a[1], opt = a[2];
+  constexpr int kSolLocal = 0, kLocalPeerCred = 1, kLocalPeerPid = 2;
+  const bool peer_query = level == kSolLocal && (opt == kLocalPeerPid || opt == kLocalPeerCred);
   int domain;
   socklen_t domain_len = sizeof domain;
   if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &domain_len) < 0) {
+    if (peer_query) return Sys::fail(d::err(errno));
     if (errno == EBADF) return Sys::fail(d::EBADF_);
     // Non-socket descriptors (e.g. eventfd for PF_SYSTEM): advisory options.
     if (get && a[3] && a[4]) {
@@ -1470,6 +1528,33 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       if (n) memset(gp<void>(a[3]), 0, n);
     }
     return Sys::ok();
+  }
+  // SOL_LOCAL shares its number with IPPROTO_IP. Never answer a peer
+  // identity query using the advisory zero-fill for local sockets below.
+  if (domain == AF_UNIX && peer_query) {
+    if (!get || is_inert_ctl(fd)) return Sys::fail(d::ENOPROTOOPT_);
+    LocalPeer peer{};
+    if (int error = local_peer(fd, &peer)) return Sys::fail(d::err(error));
+    // Consult the table only after releasing the fork guard. Compare the
+    // kernel's pidfs identity, never just a potentially recycled numeric pid.
+    proc::Cred cred{};
+    const int32_t pid = proc::local_peer_pid(peer.host, peer.device, peer.inode,
+                                              opt == kLocalPeerCred ? &cred : nullptr);
+    if (pid <= 0) return Sys::fail(d::ESRCH_);
+    if (opt == kLocalPeerPid) return option_result(a, pid);
+
+    // Darwin sys/ucred.h, XUCRED_VERSION 0. The guest implements one group
+    // (see getgroups). Explicitly zero the reserved bytes and unused entries.
+    // Host SO_PEERCRED IDs identify the Linux user, not the guest account.
+    struct DarwinXucred {
+      uint32_t version, uid;
+      int16_t ngroups;
+      uint16_t reserved;
+      uint32_t groups[16];
+    };
+    static_assert(offsetof(DarwinXucred, groups) == 12 && sizeof(DarwinXucred) == 76);
+    const DarwinXucred result{0, cred.euid, 1, 0, {cred.egid}};
+    return option_result(a, result);
   }
   // Apfelkern: real local sockets have a type. Preserve the advisory
   // behavior of synthetic PF_SYSTEM descriptors, but never answer a type
@@ -2526,6 +2611,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       int domain = a[0] == 1 ? AF_UNIX : int(a[0]);
       *out = host(socketpair(domain, a[1], a[2], pair));
       if (!out->err) {
+        if (domain == AF_UNIX)
+          for (int s : pair) socket_owner::endpoint(s, proc::cred().euid, proc::cred().egid);
         set_inert_ctl(pair[0], false);
         set_inert_ctl(pair[1], false);
         memcpy(gp<void>(a[3]), pair, sizeof pair);
@@ -2591,7 +2678,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
         else if (done) *out = Sys::ok();
-        else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : lo_connected(fd, addr, connect_socket(fd, addr));
+        else if (n == B_bind) {
+          *out = host(bind(fd, addr.ptr(), addr.len));
+          if (!out->err && addr.storage.ss_family == AF_UNIX) {
+            const auto& un = reinterpret_cast<const sockaddr_un&>(addr.storage);
+            if (addr.len > offsetof(sockaddr_un, sun_path) && un.sun_path[0])
+              socket_owner::set(un.sun_path, -1, false, nullptr, proc::cred().euid, proc::cred().egid);
+          }
+        } else *out = lo_connected(fd, addr, connect_socket(fd, addr));
       }
       return true;
     }

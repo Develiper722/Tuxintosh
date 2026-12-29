@@ -42,12 +42,27 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
   link_ = new PanelLink(this);
   clipboard_ = new ClipboardShare(this);
   connect(clipboard_, &ClipboardShare::shared, this, [this](bool toGuest, qsizetype bytes) {
-    log(toGuest ? tr("shell: clipboard: %1 bytes of text to the system").arg(bytes)
-                : tr("shell: clipboard: %1 bytes of text from the system").arg(bytes));
+    log(toGuest ? tr("shell: clipboard: %1 bytes to the system").arg(bytes)
+                : tr("shell: clipboard: %1 bytes from the system").arg(bytes));
   });
   view_ = new PanelView(link_, options_.unpaced, this);
   connect(view_, &PanelView::filesDropped, this, &MainWindow::dropFiles);
   setCentralWidget(view_);
+  if (options_.dual) {
+    link_->enableSecondDisplay();
+    rightWindow_ = std::make_unique<QMainWindow>();
+    rightWindow_->setWindowTitle(QStringLiteral("Apfelkern — Display 2"));
+    rightWindow_->setAttribute(Qt::WA_QuitOnClose, false);
+    rightWindow_->setContextMenuPolicy(Qt::NoContextMenu);
+    rightWindow_->setContentsMargins(0, 0, 0, 0);
+    rightWindow_->installEventFilter(this);
+    rightView_ = new PanelView(link_, options_.unpaced, rightWindow_.get(), view_);
+    rightWindow_->setCentralWidget(rightView_);
+    rightView_->setImmersive();
+    if (options_.performanceOverlay) rightView_->enablePerformanceOverlay();
+    connect(rightView_, &PanelView::filesDropped, this, &MainWindow::dropFiles);
+    rightView_->setFocus();
+  }
 
   log_ = new QPlainTextEdit(this);
   log_->setReadOnly(true);
@@ -143,6 +158,7 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
     link_->stop();
     clipboard_->stop();
     view_->clear();
+    if (rightView_) rightView_->clear();
     poll_->stop();
     killGuests();
     updateProcesses();
@@ -174,17 +190,21 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
     }
     updateState();
   };
-  connect(link_, &PanelLink::frame, this, [this, received](const QImage& image, quint32) {
-    view_->setFrame(image);
-    received();
+  connect(link_, &PanelLink::frame, this, [this, received](const QImage& image, quint32, bool secondary) {
+    (secondary ? rightView_ : view_)->setFrame(image);
+    if (!secondary) received();
   });
-  connect(link_, &PanelLink::patch, this, [this, received](QSize canvas, QRect rect, QByteArrayView bytes) {
-    view_->setPatch(canvas, rect, bytes);
-    received();
+  connect(link_, &PanelLink::patch, this, [this, received](QSize canvas, QRect rect, QByteArrayView bytes, bool secondary) {
+    (secondary ? rightView_ : view_)->setPatch(canvas, rect, bytes);
+    if (!secondary) received();
   }, Qt::DirectConnection);
   connect(link_, &PanelLink::power, this, [this](bool on, quint32 hz) {
     view_->setTargetHz(hz);
     view_->setPower(on);
+    if (rightView_) {
+      rightView_->setTargetHz(hz);
+      rightView_->setPower(on);
+    }
     if (panelHz_ != hz) {
       panelHz_ = hz;
       if (hz) qInfo() << "Apfelkern guest display refresh" << hz << "Hz";
@@ -195,6 +215,7 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
     if (!connected) {
       panelHz_ = 0;
       view_->setTargetHz(0);
+      if (rightView_) rightView_->setTargetHz(0);
     }
     updateState();
   });
@@ -472,10 +493,22 @@ bool MainWindow::setup(const QString& testFolder, const QString& testPackage) {
   return true;
 }
 
+bool MainWindow::eventFilter(QObject* object, QEvent* event) {
+  if (object == rightWindow_.get() && event->type() == QEvent::Close) {
+    // Both fullscreen surfaces are one desktop. Only the primary is allowed
+    // to drive launchd's halt protocol, even if the WM closes display two.
+    event->ignore();
+    if (!closing_) QTimer::singleShot(0, this, &QWidget::close);
+    return true;
+  }
+  return QMainWindow::eventFilter(object, event);
+}
+
 void MainWindow::closeEvent(QCloseEvent* event) {
   if (!options_.shutdownOnClose || options_.program != QStringLiteral("/sbin/launchd") ||
       process_.state() == QProcess::NotRunning) {
     closing_ = true;
+    if (rightWindow_) rightWindow_->hide();
     QMainWindow::closeEvent(event);
     return;
   }
@@ -485,6 +518,11 @@ void MainWindow::closeEvent(QCloseEvent* event) {
   closing_ = true;
   view_->releaseInput();
   view_->setEnabled(false);
+  if (rightView_) {
+    rightView_->releaseInput();
+    rightView_->setEnabled(false);
+    rightView_->setAcceptDrops(false);
+  }
   setAcceptDrops(false);
   auto* status = new QLabel(tr("Shutting down macOS…"), this);
   status->setStyleSheet(QStringLiteral("QLabel { color: white; background: rgba(22,22,25,225); "

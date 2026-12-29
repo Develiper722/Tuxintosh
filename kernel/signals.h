@@ -66,6 +66,9 @@ struct ThreadHost {
   // Stable IPC key of this thread's kThread port (restores send rights without leaking ports).
   uint64_t thread_port_key;
   uint8_t retiring_image;  // Set on the other guest threads before exec replaces their address space.
+#ifdef __x86_64__
+  uint8_t trim_exec_stack;  // Discard old host exec scratch on the next fresh fast entry.
+#endif
 };
 #ifdef __x86_64__  // Apfelkern: the offsets arch/x86_64/entry.S uses
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 80);

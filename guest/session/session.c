@@ -48,6 +48,9 @@
 // com.apple.private.SkyLight.loginwindow in its signature (scripts/sign-entitlements.py).
 
 #include "network.h"
+#ifdef TUX_DUAL_LOGIN
+#include "display_layout.h"
+#endif
 
 typedef unsigned int u32;
 typedef unsigned long long u64;
@@ -443,13 +446,14 @@ static int monitor_shutdown(void) {
 
 // Keep the guest-root monitors and the unprivileged AppKit menu separate.
 // None of these processes takes commands from an interactive client.
-static void start_session_child(const char* self, const char* mode) {
+static int start_session_child(const char* self, const char* mode) {
   int pid = fork();
   if (pid < 0) dprintf(2, "apfelkern-session: could not start %s\n", mode);
-  if (pid != 0) return;
+  if (pid != 0) return pid;
   char* const args[] = {(char*)self, (char*)mode, (char*)0};
   execv(self, args);
   _exit(127);
+  return -1;
 }
 
 // Apfelkern: configd tracks the signed-in console user independently of
@@ -464,12 +468,31 @@ static void publish_console_user(const char* user, u32 uid, u32 gid) {
 }
 
 int main(int argc, char** argv) {
+#ifdef TUX_DUAL_LOGIN
+  if (argc == 2 && same(argv[1], "--arrange-displays")) return arrange_displays();
+#endif
   if (argc == 2 && same(argv[1], "--shutdown-monitor")) return monitor_shutdown();
   if (argc == 2 && same(argv[1], "--connections")) return network_print();
   if (argc == 2 && same(argv[1], "--network-monitor")) return network_monitor(0);
   if (argc == 2 && same(argv[1], "--boot-dns")) return network_monitor(1);
   if (argc == 2 && same(argv[1], "--network-menu")) return network_menu();
-  if (argc > 2 && same(argv[1], "--clipboard")) return clipboard_run(argv[2]);
+  if (argc > 2 && same(argv[1], "--clipboard")) {
+    // Only the desktop launcher creates this session marker. Recovery
+    // boots and builds without the optional UI retain the text bridge.
+    extern int open(const char *, int, ...);
+    extern int close(int);
+    char marker[1200];
+    int len = snprintf(marker, sizeof marker, "%s/Library/Caches/Apfelkern/TuxBridge/active", argv[2]);
+    if (len > 0 && (unsigned)len < sizeof marker) {
+      int fd = open(marker, 0);
+      if (fd >= 0) {
+        close(fd);
+        char* const args[] = {"/Library/Application Support/Apfelkern/TuxBridge", argv[2], (char*)0};
+        execv(args[0], args);
+      }
+    }
+    return clipboard_run(argv[2]);
+  }
   // launchd gives loginwindow the argument "console". The user is the second one.
   const char* user = argc > 2 ? argv[2] : "darwin";
   struct passwd* pw = getpwnam(user);
@@ -537,6 +560,10 @@ int main(int argc, char** argv) {
   if (setreuid(uid, 0) != 0 || seteuid(uid) != 0) return fail("setreuid");
   SLSPersistenceWillLaunchASNsWithCompletionHandler(SLSMainConnectionID(), 0, ^{}, 10.0);
   login_keychain(user);
+#ifdef TUX_DUAL_LOGIN
+  // Run the session-only layout change as the login user, off the startup path.
+  int layout_child = start_session_child(argv[0], "--arrange-displays");
+#endif
   static const char* const kDesktop[] = {"com.apple.Dock.agent", "com.apple.Finder", "com.apple.wallpaper.agent"};
   for (unsigned i = 0; i < sizeof kDesktop / sizeof kDesktop[0]; ++i) kickstart(uid, kDesktop[i]);
   start_clipboard(argv[0], pw->pw_dir);
@@ -546,6 +573,8 @@ int main(int argc, char** argv) {
   // Apfelkern: let the ordinary Spotlight agent register after Finder.
   // A subsequent open event can then bring its search panel forward.
   kickstart(uid, "com.apple.Spotlight");
+  // The Apple capture service is hidden until SystemUIServer checks in.
+  kickstart(uid, "com.apple.SystemUIServer.agent");
   // Apfelkern: make the Linux application bundles visible to LaunchServices and Spotlight.
   start_linux_apps();
   // Apfelkern: the Intel setup removes launch triggers. Bring up the two
@@ -559,6 +588,12 @@ int main(int argc, char** argv) {
   int reported = 0;
   for (;;) {
     usleep(500000);
+#ifdef TUX_DUAL_LOGIN
+    if (layout_child > 0) {
+      int status;
+      if (waitpid(layout_child, &status, 1 /* WNOHANG */) == layout_child) layout_child = -1;
+    }
+#endif
     if (reported < 2) {
       elapsed_ms += 500;
       if (reported == 0 && elapsed_ms >= 30000) {

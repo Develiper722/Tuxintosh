@@ -26,7 +26,7 @@ namespace path { const char* shm_dir() { return shm_path; } }
 using namespace idroid;
 static ipc::Ipc space;
 static ipc::Entry names[ipc::kMaxNames];
-static uint32_t reverse[ipc::kMaxPorts];
+static ipc::NameIndex reverse[ipc::kMaxPorts];
 static memobj::Table table;
 constexpr uint64_t kBytes = 65536;
 

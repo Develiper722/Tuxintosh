@@ -32,10 +32,11 @@ static struct Window {
     struct wl_surface* surface;
     struct xdg_surface* xdg;
     struct xdg_toplevel* top;
+    struct zxdg_toplevel_decoration_v1* frame;
     struct xdg_popup* popup;
     int mapped;
 } windows[4];
-static int locked,done;
+static int locked,done,confinement_test;
 static void bind_global(void* ptr,struct wl_registry* r,uint32_t n,const char* iface,uint32_t v){
     (void)ptr;(void)v;
 #define BIND(target,protocol) if(!strcmp(iface,#protocol))target=wl_registry_bind(r,n,&protocol##_interface,1)
@@ -61,13 +62,19 @@ static void on_configure(void* ptr,struct xdg_surface* x,uint32_t serial){
     if(w->mapped)return;
     int fd=memfd_create("fixture",MFD_CLOEXEC);assert(fd>=0);
     int width=w==windows+2?60:180,height=w==windows+2?40:110;
-    int size=width*height*4;
+    // Exercise tight and padded rows for both premultiplied and opaque
+    // surfaces. The border after each padded row must never reach AppKit.
+    int index=(int)(w-windows),stride=width*4+(index>=2?16:0);
+    int size=stride*height;
     assert(!ftruncate(fd,size));
-    int* data=mmap(NULL,size,PROT_WRITE,MAP_SHARED,fd,0);assert(data!=MAP_FAILED);
-    for(int i=0;i<size/4;i++)data[i]=0xff001122+(w-windows)*0x200000;
+    uint32_t* data=mmap(NULL,size,PROT_WRITE,MAP_SHARED,fd,0);assert(data!=MAP_FAILED);
+    memset(data,0xa5,size);
+    for(int y=0;y<height;y++)for(int col=0;col<width;col++)
+        data[y*(stride/4)+col]=0x80001122u+index*0x200000u;
     munmap(data,size);
     struct wl_shm_pool* pool=wl_shm_create_pool(shm,fd,size);close(fd);
-    struct wl_buffer* buf=wl_shm_pool_create_buffer(pool,0,width,height,width*4,WL_SHM_FORMAT_ARGB8888);
+    uint32_t format=(index&1)?WL_SHM_FORMAT_XRGB8888:WL_SHM_FORMAT_ARGB8888;
+    struct wl_buffer* buf=wl_shm_pool_create_buffer(pool,0,width,height,stride,format);
     wl_shm_pool_destroy(pool);
     wl_surface_attach(w->surface,buf,0,0);wl_surface_damage(w->surface,0,0,width,height);
     wl_surface_commit(w->surface);w->mapped=1;
@@ -95,6 +102,7 @@ static void new_window(int i){
         w->top=xdg_surface_get_toplevel(w->xdg);
         xdg_toplevel_add_listener(w->top,&top_events,w);
         struct zxdg_toplevel_decoration_v1* frame=zxdg_decoration_manager_v1_get_toplevel_decoration(decorations,w->top);
+        w->frame=frame;
         zxdg_toplevel_decoration_v1_add_listener(frame,&chrome_events,NULL);
         zxdg_toplevel_decoration_v1_set_mode(frame,ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
         xdg_toplevel_set_title(w->top,i?"Fixture B":"Fixture A");
@@ -113,6 +121,9 @@ static void new_window(int i){
 static void on_lock(void* data,struct zwp_locked_pointer_v1* p){(void)data;(void)p;puts("locked");locked=1;}
 static void on_unlock(void* data,struct zwp_locked_pointer_v1* p){(void)data;(void)p;puts("unlocked");locked=0;}
 static const struct zwp_locked_pointer_v1_listener lock_events={on_lock,on_unlock};
+static void on_confine(void* data,struct zwp_confined_pointer_v1* p){(void)data;(void)p;puts("confined");locked=1;}
+static void on_unconfine(void* data,struct zwp_confined_pointer_v1* p){(void)data;(void)p;puts("unconfined");locked=0;}
+static const struct zwp_confined_pointer_v1_listener confine_events={on_confine,on_unconfine};
 static void delta(void* data,struct zwp_relative_pointer_v1* p,uint32_t hi,uint32_t lo,wl_fixed_t x,wl_fixed_t y,wl_fixed_t ux,wl_fixed_t uy){
     (void)data;(void)p;(void)hi;(void)lo;
     assert(locked && x==ux && y==uy);
@@ -128,10 +139,12 @@ static void leave_pointer(void *ctx, struct wl_pointer *p, uint32_t seq, struct 
  (void)ctx;(void)p;(void)seq;(void)s;
 }
 static void moved_pointer(void *ctx, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
- (void)ctx;(void)p;(void)t;(void)x;(void)y;
+ (void)ctx;(void)p;(void)t;
+ if(confinement_test)printf("move %.2f %.2f\n",wl_fixed_to_double(x),wl_fixed_to_double(y));
 }
 static void button_pointer(void *ctx, struct wl_pointer *p, uint32_t seq, uint32_t t, uint32_t b, uint32_t d) {
- (void)ctx;(void)p;(void)seq;(void)t;(void)b;(void)d;
+ (void)ctx;(void)p;(void)seq;(void)t;
+ if(confinement_test)printf("button %u %u\n",b,d);
 }
 static void wheel_axis(void *ctx, struct wl_pointer *p, uint32_t t, uint32_t axis,wl_fixed_t delta) {
  (void)ctx;(void)p;(void)t;
@@ -140,7 +153,8 @@ static void wheel_axis(void *ctx, struct wl_pointer *p, uint32_t t, uint32_t axi
  if (locked && ++locked_axes == 5) xdg_toplevel_set_title(windows->top,"Scrolled");
 }
 static const struct wl_pointer_listener events_pointer={enter_pointer,leave_pointer,moved_pointer,button_pointer,wheel_axis};
-int main(void){
+int main(int argc,char **argv){
+    confinement_test=argc==2 && !strcmp(argv[1],"confine");
     setvbuf(stdout,NULL,_IONBF,0);
     display=wl_display_connect("apfelkern-0");assert(display);
     struct wl_registry* registry=wl_display_get_registry(display);
@@ -155,14 +169,47 @@ int main(void){
     wl_keyboard_add_listener(wl_seat_get_keyboard(seat),&keyboard_events,NULL);
     relative=zwp_relative_pointer_manager_v1_get_relative_pointer(manager,pointer);
     zwp_relative_pointer_v1_add_listener(relative,&motion,NULL);
-    new_window(0);new_window(1);new_window(2);
+    if(argc==2 && !strcmp(argv[1],"actions")){
+        new_window(0);new_window(1);
+        struct xdg_toplevel* top=windows->top;
+        for(;;){
+            assert(wl_display_roundtrip(display)>=0);
+            if(done)break;
+            int cmd=getchar();
+            if(cmd==EOF)break;
+            if(cmd=='m')xdg_toplevel_set_minimized(top);
+            if(cmd=='f')xdg_toplevel_set_fullscreen(top,NULL);
+            if(cmd=='n')xdg_toplevel_unset_fullscreen(top);
+            if(cmd=='z')xdg_toplevel_set_maximized(top);
+            if(cmd=='r')xdg_toplevel_unset_maximized(top);
+            if(cmd=='c'){
+                zxdg_toplevel_decoration_v1_destroy(windows[1].frame);
+                xdg_toplevel_destroy(windows[1].top);
+                xdg_surface_destroy(windows[1].xdg);
+                wl_surface_destroy(windows[1].surface);
+            }
+            if(cmd=='q')break;
+        }
+        wl_display_disconnect(display);
+        return 0;
+    }
+    new_window(0);new_window(1);if(!confinement_test)new_window(2);
     windows[3].surface=wl_compositor_create_surface(comp);
     struct wl_subsurface* sub=wl_subcompositor_get_subsurface(subcomp,windows[3].surface,windows[1].surface);
     wl_subsurface_set_position(sub,13,17);
     on_configure(&windows[3],NULL,0);
     wl_surface_commit(windows[1].surface);
-    grab=zwp_pointer_constraints_v1_lock_pointer(constraints,windows->surface,pointer,NULL,ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
-    zwp_locked_pointer_v1_add_listener(grab,&lock_events,NULL);
+    if(confinement_test){
+        struct wl_region* region=wl_compositor_create_region(comp);
+        wl_region_add(region,10,20,40,30);
+        struct zwp_confined_pointer_v1* confinement=zwp_pointer_constraints_v1_confine_pointer(
+            constraints,windows[1].surface,pointer,region,ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        zwp_confined_pointer_v1_add_listener(confinement,&confine_events,NULL);
+        wl_region_destroy(region);
+    }else{
+        grab=zwp_pointer_constraints_v1_lock_pointer(constraints,windows->surface,pointer,NULL,ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+        zwp_locked_pointer_v1_add_listener(grab,&lock_events,NULL);
+    }
     while(!done)assert(wl_display_dispatch(display)>=0);
     wl_display_disconnect(display);return 0;
 }

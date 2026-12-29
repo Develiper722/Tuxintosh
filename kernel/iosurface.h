@@ -47,6 +47,12 @@ void task_gone(int task, int32_t pid);
 void after_wait(int32_t pid);
 void task_owner(int task, int32_t pid);
 
+// Read/replace a mapped client's non-bulk value dictionary. A stale
+// revision requests a new read/merge, never a lost cross-process update.
+constexpr int32_t kValuesRetry = -1;
+int32_t read_values(uint32_t id, uint32_t* generation, std::vector<uint8_t>& bytes);
+int32_t write_values(uint32_t id, uint32_t* generation, const std::vector<uint8_t>& bytes);
+
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,

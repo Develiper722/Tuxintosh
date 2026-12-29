@@ -152,7 +152,9 @@ class Actions:
                       _argv=['/usr/bin/kitty','-o','linux_display_server=wayland','-o','hide_window_decorations=yes','-d',str(path)])
         elif action=='package':
             require(kind=='file' and path.suffix.casefold()=='.deb','Select a Debian package.')
-            release()
+            # The package viewer already runs in its own Mac window.
+            # Release only for the subsequent trusted host approval.
+            if not getattr(self.m,'session_portals',None):release()
             meta=dict(name='COSMIC Store',desktop_id='com.system76.CosmicStore',exec='/usr/bin/cosmic-store',terminal=False,
                       icon='com.system76.CosmicStore',_argv=['/usr/bin/cosmic-store',path.as_uri()])
         elif action=='handler':

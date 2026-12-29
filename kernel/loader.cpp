@@ -23,7 +23,10 @@
 #include "log.h"
 #include "macho.h"
 #include "path.h"
+#include "realtime_video.h"
 #ifdef __x86_64__
+#include "hostlink.h"
+#include "login_display.h"
 #include "arch/x86_64/session_accounting.h"  // Apfelkern
 #endif
 #include "signals.h"
@@ -1078,7 +1081,11 @@ static int image_header(int fd, uint32_t filetype, bool scripts, struct stat& st
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   char host[path::kMax];
   if (int e = path::resolve(guest_path, true, host)) return e;
+#ifdef __x86_64__
+  int fd = open_session_image(guest_path, host, filetype == 2 && hostlink::g_dual_panel);
+#else
   int fd = open(host, O_RDONLY | O_CLOEXEC);
+#endif
   if (fd < 0) return darwin::err(errno);
   struct stat st;
   uint64_t base, limit;
@@ -1293,6 +1300,17 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   snprintf(apple[napple++], 160, "malloc_entropy=0x%llx,0x%llx", (unsigned long long)rnd[2],
            (unsigned long long)rnd[3]);
 
+#ifdef __x86_64__
+  // Keep this selection local to one Intel app's launch. Leave dyld policy,
+  // explicit loader settings, and all other guest programs alone.
+  std::vector<const char*> compatible;
+  if (exe.platform == 1 && video::useRealtimeVideo(guest_path, envp)) {
+    for (auto p = envp; p && *p; ++p) compatible.push_back(*p);
+    compatible.push_back(video::kBinding);
+    compatible.push_back(nullptr);
+    envp = compatible.data();
+  }
+#endif
   int nenv = 0;
   while (envp && envp[nenv]) ++nenv;
 

@@ -74,7 +74,7 @@ read -r -a gpulibs <<<"$(pkg-config --libs vulkan)"
 "$ld" -arch x86_64 -platform_version macos 12.0 "$sdk_version" -syslibroot "$sdk" \
     -adhoc_codesign -no_fixup_chains -o "$stage/SurfaceHost" "$obj/SurfaceHost.o" \
     -lSystem -lobjc -framework AppKit -framework Foundation -framework QuartzCore \
-    -framework CoreGraphics -framework Metal
+    -framework CoreGraphics -framework Metal -framework CoreFoundation -framework ImageIO
 
 # Stable archive digest and Cargo.lock keep the X11 helper in sync with our patch.
 version=0.8.2
@@ -102,3 +102,14 @@ install -m755 "$stage"/{apfelkern-wayland,linux-portal-broker,libportal_layer.so
     "$cache/target/release/xwayland-satellite" "$out/"
 install -m644 "$src/layer/VK_LAYER_APFELKERN_portal.json" "$out/"
 install -m644 "$satellite/LICENSE" "$out/xwayland-satellite.LICENSE"
+
+# Optional and loaded only by bridged Serein. Never install into GStreamer's
+# global plugin directory or change the user's normal desktop environment.
+if pkg-config --exists gstreamer-1.0; then
+    read -r -a gst_flags <<<"$(pkg-config --cflags --libs gstreamer-1.0)"
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -fPIC -shared -Wl,-z,defs,-z,now,-z,relro \
+        "$src/media/portalpool.c" -o "$stage/libgsttuxportalpool.so" "${gst_flags[@]}"
+    install -Dm755 "$stage/libgsttuxportalpool.so" "$out/media/libgsttuxportalpool.so"
+else
+    echo 'Skipping optional Serein capture compatibility plugin (gstreamer-1.0 development files missing).' >&2
+fi

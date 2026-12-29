@@ -5,6 +5,11 @@
 # build/kernel. Set ANDROID_NDK to the NDK's folder if it is not found.
 set -e
 cd "$(dirname "$0")/.."
+case "$#:${1:-}" in
+  0:) ;;
+  1:--dual) set -- --target ikernel-dual ;;
+  *) echo "usage: scripts/build-kernel.sh [--dual]" >&2; exit 2 ;;
+esac
 if [ -z "$ANDROID_NDK" ]; then
   for sdk in "$ANDROID_HOME" "$HOME/tools/android-sdk" "$HOME/Android/Sdk" "$HOME/dev/env/android-sdk"; do
     [ -d "$sdk/ndk" ] || continue
@@ -19,4 +24,4 @@ fi
 cmake -S kernel -B build/kernel -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-33 >/dev/null
-cmake --build build/kernel
+cmake --build build/kernel "$@"

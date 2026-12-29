@@ -38,6 +38,47 @@ GUEST_LINUX = GUEST_SUPPORT + "/LinuxApps"
 GUEST_LOG_DIR = "/Users/darwin/Library/Logs/Apfelkern/LinuxApps"
 GUEST_SETUP = GUEST_SUPPORT + "/linux-apps-setup.sh"
 SURFACE_BINARY = "SurfaceHost"
+DIALOG_ID = "2147483646"
+DIALOG_NAME = "Tuxintosh Dialogs.app"
+
+def session_enabled():
+    return (os.environ.get("TUX_PRIVATE_BUS") == "1"
+            and os.environ.get("XDG_SESSION_DESKTOP") == "Tuxintosh"
+            and "Hyprland" in os.environ.get("XDG_CURRENT_DESKTOP","").split(":")
+            and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
+            and bool(os.environ.get("WAYLAND_DISPLAY"))
+            and os.environ.get("DBUS_SESSION_BUS_ADDRESS","").startswith("unix:path=/tmp/dbus-"))
+
+def provision_dialogs(root, surface):
+    # This accessory never appears as a launchable Linux desktop entry.
+    parent = root / GUEST_SUPPORT.lstrip("/")
+    app = parent / DIALOG_NAME
+    if parent.resolve() != parent.absolute() or app.is_symlink():
+        raise ValueError("unsafe session accessory location")
+    marker = app / ".managed-session"
+    if app.exists():
+        if not app.is_dir() or marker.is_symlink() or not marker.is_file() or marker.read_bytes() != b"Tuxintosh\n":
+            raise ValueError("unmanaged session accessory")
+    else:
+        app.mkdir(mode=0o755)
+        app.chmod(0o755)
+        atomic_write(marker, b"Tuxintosh\n")
+    for directory in (app / "Contents", app / "Contents/MacOS"):
+        if directory.is_symlink(): raise ValueError("unsafe session accessory")
+        directory.mkdir(mode=0o755, exist_ok=True)
+        directory.chmod(0o755)
+    info=dict(CFBundleIdentifier="org.tuxintosh.SessionDialogs", CFBundleExecutable=SURFACE_BINARY,
+              CFBundleVersion="1", CFBundlePackageType="APPL", CFBundleName="Linux Dialogs",
+              LSUIElement=True, NSHighResolutionCapable=True, NSPrincipalClass="NSApplication",
+              ApfelkernAppID="session-dialogs", ApfelkernClientIndex=int(DIALOG_ID), TuxintoshSessionWindows=True,
+              ApfelkernRequestDirectory=GUEST_LINUX, ApfelkernSurfaceDirectory=GUEST_LINUX+"/"+DIALOG_ID)
+    for path, data, mode in ((app/"Contents/Info.plist",plistlib.dumps(info),0o644),
+                             (app/"Contents/MacOS"/SURFACE_BINARY,surface,0o755)):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("unsafe session accessory contents")
+        if not path.exists() or stat.S_IMODE(path.stat().st_mode)!=mode or path.read_bytes()!=data:
+            atomic_write(path,data,mode)
+
 GUEST_UID = 501
 GUEST_GID = 20
 ICNS_TYPES = ((1024, ("ic10",)), (512, ("ic09", "ic14")), (256, ("ic08", "ic13")),
@@ -97,6 +138,57 @@ WAYLAND_ENV = {
     "ELECTRON_OZONE_PLATFORM_HINT": "auto",
     "GSK_RENDERER": "gl",
 }
+
+
+def flatpak_launcher(argv):
+    """Recognize the Flatpak executable, including env-wrapped desktop files."""
+    if not argv:
+        return False
+    if Path(argv[0]).name != "env":
+        return Path(argv[0]).name == "flatpak"
+    for arg in argv[1:]:
+        if arg == "--" or re.match(r"^[a-zA-Z_][a-zA-Z_0-9]*=", arg):
+            continue
+        return Path(arg).name == "flatpak"
+    return False
+
+
+def configure_media_runtime(env, real_rt):
+    """Keep the private Wayland display. libpulse rejects a symlinked runtime."""
+    uid = os.getuid()
+    def owned(path, kind):
+        try:
+            info = path.lstat()
+        except OSError:
+            return False
+        return info.st_uid == uid and kind(info.st_mode)
+    try:
+        root = real_rt.lstat()
+    except OSError:
+        return
+    if (not real_rt.is_absolute() or not stat.S_ISDIR(root.st_mode)
+            or root.st_uid != uid or root.st_mode & 0o077):
+        return
+    pulse = real_rt / "pulse"
+    if owned(pulse, stat.S_ISDIR) and owned(pulse / "native", stat.S_ISSOCK):
+        if "PULSE_RUNTIME_PATH" not in env and "PULSE_SERVER" not in env:
+            env.update(PULSE_RUNTIME_PATH=str(pulse), PULSE_SERVER="unix:" + str(pulse / "native"))
+    if owned(real_rt / "pipewire-0", stat.S_ISSOCK):
+        env.setdefault("PIPEWIRE_RUNTIME_DIR", str(real_rt))
+
+
+def configure_screen_share(env, desktop_id):
+    """Limit the PipeWire buffer lifetime workaround to Serein's child process."""
+    if desktop_id != "cz.viceverse.serein" or env.get("TUX_SEREIN_PORTAL") == "0":
+        return
+    plugin_dir = PORTAL / "media"
+    if not (plugin_dir / "libgsttuxportalpool.so").is_file():
+        return
+    plugins = env.get("GST_PLUGIN_PATH_1_0", env.get("GST_PLUGIN_PATH", ""))
+    env["GST_PLUGIN_PATH_1_0"] = str(plugin_dir) + (os.pathsep + plugins if plugins else "")
+    tracers = env.get("GST_TRACERS", "")
+    if "tuxportalpool" not in tracers.split(";"):
+        env["GST_TRACERS"] = (tracers + ";" if tracers else "") + "tuxportalpool"
 
 
 def sha(data):
@@ -199,6 +291,78 @@ def read_regular(path, limit):
         if len(data) != st.st_size:
             raise OSError("File changed during read")
         return data
+
+
+# The bridge owns the display and PID of a launched app. Preserve both by
+# placing only the new app in a scope before its first exec. The manager,
+# compositor, audio bridge and macOS stay outside, even for a Steam child.
+_SCOPE_GATE = """import os,select,sys
+fd=int(sys.argv[1])
+select.select([fd],[],[],1.5)
+os.close(fd)
+os.execvp(sys.argv[2],sys.argv[2:])
+"""
+
+
+def app_memory_high():
+    """Soft reclaim above two thirds of RAM. No hard limit or swap cap."""
+    try:
+        if os.environ.get("TUX_APP_MEMORY_HIGH") == "0" or os.getuid() == 0:
+            return 0
+        if not Path("/usr/bin/busctl").is_file() or not Path(f"/run/user/{os.getuid()}/bus").is_socket():
+            return 0
+        if "memory" not in Path("/sys/fs/cgroup/cgroup.controllers").read_text().split():
+            return 0
+        with open("/proc/meminfo", encoding="ascii") as f:
+            kb = next(int(s.split()[1]) for s in f if s.startswith("MemTotal:"))
+        return ((kb * 2 // 3) // 1024) << 20 if kb >= 4 * 1024**2 else 0
+    except (OSError, ValueError, IndexError, StopIteration):
+        return 0
+
+
+def place_app(client, high):
+    """Send only a process ID and resource policy to the user manager."""
+    unit = f"tuxintosh-client-{client.pid}-{secrets.token_hex(5)}.scope"
+    fields = ["PIDs", "au", "1", str(client.pid), "MemoryHigh", "t", str(high),
+              "MemoryAccounting", "b", "true", "CollectMode", "s", "inactive-or-failed"]
+    try:
+        manager = ["/usr/bin/busctl", f"--address=unix:path=/run/user/{os.getuid()}/bus",
+                   "--timeout=750ms", "call", "org.freedesktop.systemd1",
+                   "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                   "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "4", *fields, "0"]
+        if subprocess.run(manager, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, close_fds=True, env={"PATH": "/usr/bin:/bin"},
+                          timeout=0.9).returncode:
+            return False
+        # StartTransientUnit returns once the job is queued.
+        until = time.monotonic() + 0.25
+        while time.monotonic() < until:
+            lines = Path(f"/proc/{client.pid}/cgroup").read_text().splitlines()
+            if any(x.startswith("0::") and x.endswith("/" + unit) for x in lines):
+                return True
+            time.sleep(0.005)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return False
+
+
+def spawn_client(cmd, high, **options):
+    # File-descriptor launches keep their original executable and descriptor
+    # contract. Flatpak manages its own scopes. Never launch a client twice.
+    if not high or "pass_fds" in options or "executable" in options:
+        return subprocess.Popen(cmd, **options), False
+    try:
+        read_fd, write_fd = os.pipe()
+    except OSError:
+        return subprocess.Popen(cmd, **options), False
+    try:
+        gate = ["/usr/bin/python3", "-IBS", "-c", _SCOPE_GATE, str(read_fd)]
+        client = subprocess.Popen([*gate, *cmd], pass_fds=(read_fd,), **options)
+        return client, place_app(client, high)
+    finally:
+        # EOF releases the gate on success, timeout, manager exit or refusal.
+        os.close(read_fd)
+        os.close(write_fd)
 
 
 def steam_openvr_environment(desktop_id, env):
@@ -1108,6 +1272,19 @@ fi
 """
     support = root / GUEST_SUPPORT.lstrip("/")
     support.mkdir(parents=True, exist_ok=True)
+    if session_enabled():
+        # Only launch after the host has created this boot's dedicated display.
+        # Never run a guest-supplied path or block the normal login script.
+        helper = b"""(
+    for poll in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        if [ -e '/Library/Application Support/Apfelkern/LinuxApps/2147483646/session-ready' ]; then
+            exec '/Library/Application Support/Apfelkern/Tuxintosh Dialogs.app/Contents/MacOS/SurfaceHost'
+        fi
+        sleep 1
+    done
+) </dev/null >/dev/null 2>&1 &
+"""
+        script=script.replace(b"LSREG=",helper+b"LSREG=",1)
     target = root / GUEST_SETUP.lstrip("/")
     if not target.is_file() or target.read_bytes() != script:
         atomic_write(target, script, 0o755)
@@ -1197,11 +1374,41 @@ def ensure_spotlight(root):
     return markers, restored, merged
 
 
+def sync_realtime_video(root, package):
+    """Install only our packaged codec helper. No change to application bundles."""
+    name = "TuxRealtimeVideo.dylib"
+    src = package / "metal" / "driver" / name
+    if not src.exists():
+        return  # a minimal build with no desktop drivers
+    if src.resolve(strict=True) != src or not src.is_file() or not 4096 <= src.stat().st_size <= 262144:
+        raise ValueError("Invalid realtime video driver")
+    support = root / GUEST_SUPPORT.lstrip("/")
+    if support.resolve() != support:
+        raise ValueError("Refusing a redirected guest driver directory")
+    support.mkdir(parents=True, exist_ok=True)
+    dst = support / name
+    if dst.is_symlink() or (dst.exists() and (not dst.is_file() or dst.stat().st_nlink != 1)):
+        raise ValueError("Invalid realtime video destination")
+    data = src.read_bytes()
+    if not dst.exists() or dst.stat().st_size != len(data) or dst.read_bytes() != data:
+        atomic_write(dst, data, 0o755)
+    if stat.S_IMODE(dst.stat().st_mode) != 0o755:
+        dst.chmod(0o755)
+    ownership = struct.pack("<II", 0, 0)
+    try:
+        if os.getxattr(dst, "user.idroid.owner") == ownership:
+            return
+    except OSError:
+        pass
+    os.setxattr(dst, "user.idroid.owner", ownership, follow_symlinks=False)
+
+
 def sync_root(root, package):
     root = Path(root)
     package = Path(package).resolve(strict=True)
     if not root.is_dir():
         raise ValueError(f"Mac root is missing: {root}")
+    sync_realtime_video(root.resolve(strict=True), package)
     apps_dir = root / GUEST_APPS.lstrip("/")
     apps_dir.mkdir(parents=True, exist_ok=True)
     support = root / GUEST_LINUX.lstrip("/")
@@ -1216,6 +1423,8 @@ def sync_root(root, package):
     if not surface.is_file():
         raise ValueError(f"SurfaceHost is missing from {PORTAL}")
     surface_bytes = surface.read_bytes()
+    if session_enabled():
+        provision_dialogs(root,surface_bytes)
     manifest_path = support / "manifest.json"
     old_manifest = {}
     if manifest_path.is_file():
@@ -1314,7 +1523,7 @@ def choose_clients(entries, previous, reserved=()):
     # Preserve previous assignments across changes, including a real hash
     # collision. Only accept identifiers consistent with the host allocator.
     assigned = {}
-    used = set(reserved)
+    used = set(reserved) | {int(DIALOG_ID)}
     for key in sorted(entries):
         row = previous.get(key)
         if not isinstance(row,dict):
@@ -1532,6 +1741,7 @@ class Instance:
         self.logs = {}
         self.started = time.monotonic()
         self.had_window = False
+        self.host_pid = None
         self.failed = False
         self.error_hold_until = 0.0
         self.cleanup_at = 0.0
@@ -1573,6 +1783,11 @@ class Manager:
             if not (PORTAL / name).is_file():
                 raise ValueError(f"{name} is missing from {PORTAL}")
         self.instances = {}
+        self.session_portals = None
+        self.services = runpy.run_path(str(HERE/"app-services.py"))["Services"](
+            self.root, self._log, atomic_write)
+        self.dialog_retries = 0
+        self.dialog_due = 0.0
         self.runtime_root = Path(tempfile.mkdtemp(prefix=f"apf-{os.getuid()}-", dir="/tmp"))
         self.runtime_root.chmod(0o700)
         self.stopping = False
@@ -1679,6 +1894,9 @@ class Manager:
     def _raise(self, inst):
         if inst.failed:
             return
+        if self.services.resident(inst) and not self._has_window(inst.portal):
+            self.services.show(inst)
+            return
         try:
             atomic_write(inst.portal / "raise", f"{time.time_ns()}-{secrets.token_hex(4)}\n".encode("ascii"), 0o644)
             self._log(f"raise requested for {inst.meta.get('name')}")
@@ -1694,6 +1912,10 @@ class Manager:
                 pass
 
     def _terminate_children(self, inst):
+        self.services.remove(inst)
+        if inst.meta.get("_session") and self.session_portals is not None:
+            self.session_portals.close()
+            self.session_portals = None
         stop_process(inst.client, grace=2.0)
         if inst.satellite:inst.satellite.close(stop_process)
         stop_process(inst.compositor, grace=1.5)
@@ -1736,6 +1958,19 @@ class Manager:
         message = f"{detail}\n\nSee /Users/darwin/Library/Logs/Apfelkern/LinuxApps/{log_name}"
         self._fail(inst, message)
 
+    def _session_display(self, now):
+        if DIALOG_ID in self.instances or self.dialog_retries>=3 or now<self.dialog_due:
+            return
+        self.dialog_retries+=1
+        self.dialog_due=now+1.5
+        try:
+            self._launch(DIALOG_ID,dict(_session=True,name="Linux Dialogs",desktop_id="session-dialogs"))
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
+            self._log("Service display unavailable: "+type(exc).__name__)
+        inst=self.instances.get(DIALOG_ID)
+        if inst and (inst.failed or not self.session_portals):
+            self._finish(inst)
+
     def _launch(self, app_id, meta):
         name = meta.get("name", "Linux application")
         portal = self.support / str(app_id)
@@ -1773,6 +2008,8 @@ class Manager:
         target_h = min(panel_h, 600)
         base_env = self._base_env()
         comp_env = dict(base_env)
+        comp_env["TUX_MAC_ROOT"]=str(self.root)
+        comp_env["TUX_LINUX_MOUNT"]=os.getenv("TUX_LINUX_MOUNT","")
         comp_env.update(NVIDIA_ENV)
         comp_env["APFELKERN_PORTAL_DIRECT"]=os.getenv("TUX_DIRECT","1")
         if os.environ.get("TUX_SESSION_DIR"):comp_env["TUX_SESSION_DIR"]=os.environ["TUX_SESSION_DIR"]
@@ -1859,7 +2096,11 @@ class Manager:
                     if entry.name.startswith(("tux-","apf-",".")) or entry.name.startswith("wayland") or entry.name.startswith("apfelkern-"):
                         continue
                     try:
-                        os.symlink(str(entry), str(app_rt / entry.name))
+                        link = entry
+                        if entry.name=="bus" and self.session_portals:
+                            # Some clients reopen the bus via the standard runtime socket.
+                            link=Path(self.session_portals.nested["DBUS_SESSION_BUS_ADDRESS"].split(",",1)[0][10:])
+                        os.symlink(str(link), str(app_rt / entry.name))
                     except OSError:
                         pass
         except OSError as exc:
@@ -1869,6 +2110,8 @@ class Manager:
         app_env.update(NVIDIA_ENV)
         app_env.update(WAYLAND_ENV)
         app_env["XDG_RUNTIME_DIR"] = str(app_rt)
+        configure_media_runtime(app_env, real_rt)
+        configure_screen_share(app_env, key)
         if steam_openvr_environment(key, app_env):
             self._log("Steam portal: no OpenXR runtime selected, skipping xrizer for this launch")
         if os.getenv("TUX_XWAYLAND","1")!="0":
@@ -1876,6 +2119,21 @@ class Manager:
             if inst.satellite.listener:
                 app_env.update(DISPLAY=inst.satellite.display,GDK_BACKEND="wayland,x11",QT_QPA_PLATFORM="wayland;xcb",
                     SDL_VIDEODRIVER="wayland,x11",_JAVA_AWT_WM_NONREPARENTING="1")
+        if meta.get("_session"):
+            backend=runpy.run_path(str(HERE/"session-portals.py"))["SessionPortals"]
+            run=self.runtime_root/"dialogs"
+            run.mkdir(mode=0o700,exist_ok=True)
+            nested=dict(app_env,XDG_RUNTIME_DIR=str(real_rt),WAYLAND_DISPLAY=str(comp_rt/"apfelkern-0"))
+            service=backend(os.environ.copy(),nested,run)
+            self.session_portals=service
+            if not service.start():
+                self._log("Could not bind session services: "+service.reason)
+                self._finish(inst)
+                return
+            atomic_write(portal/"session-ready",b"1")
+            self._log("Started private Linux service display" +
+                      (" on the login bus" if service.shared_login else " on the isolated bus"))
+            return
         try:
             if "_argv" in meta:argv=meta["_argv"]
             else:
@@ -1886,6 +2144,36 @@ class Manager:
         except ValueError as exc:
             self._fail(inst, f"The desktop entry cannot be launched: {exc}")
             return
+        is_flatpak = flatpak_launcher(argv)
+        if is_flatpak:
+            # Flatpak stores instance IDs, PIDs and the spawn environment in
+            # $XDG_RUNTIME_DIR/.flatpak. Its D-Bus portal looks them up under
+            # the login runtime when Electron asks for a sandboxed renderer.
+            # Keep that directory consistent without changing portal grants.
+            try:
+                info = real_rt.lstat()
+                if (not real_rt.is_absolute() or not stat.S_ISDIR(info.st_mode)
+                        or info.st_uid != os.getuid() or info.st_mode & 0o077):
+                    raise ValueError("invalid runtime directory")
+            except (OSError, ValueError):
+                self._fail(inst, "Flatpak needs a private Linux login runtime directory.")
+                return
+            app_env["XDG_RUNTIME_DIR"] = str(real_rt)
+        if is_flatpak or self.session_portals:
+            # Flatpak remaps this exact socket inside the sandbox. Never leave
+            # it searching the login runtime for the outer desktop display.
+            app_env["WAYLAND_DISPLAY"] = str(comp_rt / "apfelkern-0")
+        if self.session_portals:
+            # Match the app's service address to its runtime socket and picker.
+            # Never proxy credentials or override XDG config/data/profile paths.
+            app_env["DBUS_SESSION_BUS_ADDRESS"] = self.session_portals.nested["DBUS_SESSION_BUS_ADDRESS"]
+            if getattr(self.session_portals,"shared_login",False):
+                app_env["XDG_RUNTIME_DIR"] = str(real_rt)
+                for old in ("DBUS_STARTER_ADDRESS","DBUS_STARTER_BUS_TYPE",
+                            "DBUS_SESSION_BUS_PID","DBUS_SESSION_BUS_WINDOWID"):
+                    app_env.pop(old,None)
+            app_env.pop("XDG_ACTIVATION_TOKEN",None)
+            app_env.pop("DESKTOP_STARTUP_ID",None)
         cwd = Path(meta.get("path") or str(Path.home()))
         if not cwd.is_dir():
             cwd = Path.home()
@@ -1915,9 +2203,13 @@ class Manager:
                 if meta.get("_run"):
                     run_fd=actions["confirmedFD"](info)
                     exec_options.update(executable="/proc/self/fd/"+str(run_fd),pass_fds=(run_fd,))
-            client = subprocess.Popen(
-                cmd, **exec_options, stdin=subprocess.DEVNULL, stdout=app_log, stderr=subprocess.STDOUT,
+            self.services.prepare(inst, app_env, native=not is_flatpak)
+            high = 0 if is_flatpak or exec_options else app_memory_high()
+            client, scoped = spawn_client(
+                cmd, high, **exec_options, stdin=subprocess.DEVNULL, stdout=app_log, stderr=subprocess.STDOUT,
                 env=app_env, cwd=str(cwd), start_new_session=True, close_fds=True)
+            if high:
+                self._log(f"client pressure policy scoped={int(scoped)} soft_mib={high >> 20}")
         except (OSError,ValueError,subprocess.TimeoutExpired) as exc:
             app_log.close()
             self._fail_short(inst, f"Could not start {name}: {exc}", f"{app_id}-app.log")
@@ -1925,6 +2217,7 @@ class Manager:
         finally:
             if run_fd is not None:os.close(run_fd)
         inst.client = client
+        self.services.add(inst)
         app_log.close()
         self._log(f"launched {name} id={app_id} pid={client.pid}")
 
@@ -1934,6 +2227,23 @@ class Manager:
             return data.decode("utf-8", errors="replace").strip()
         except OSError:
             return ""
+
+    @staticmethod
+    def _request_pid(path):
+        # A PID here is a correlation tag only. Never signal a guest PID.
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096:
+                raise OSError("invalid request")
+            data = os.read(fd, 16)
+            current = os.lstat(path)
+            if not os.path.samestat(info, current):
+                raise OSError("request replaced")
+            os.unlink(path)
+            return int(data) if re.fullmatch(rb"[1-9][0-9]{0,9}\n?", data) else None
+        finally:
+            os.close(fd)
 
     def _handle_requests(self):
         starts = []
@@ -1954,13 +2264,11 @@ class Manager:
             return
         for ident, path in sorted(starts):
             try:
-                st = os.lstat(path)
-                if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
-                    continue
-                os.unlink(path)
+                owner = self._request_pid(path)
             except OSError:
                 continue
             key = str(ident)
+            if key==DIALOG_ID: continue
             meta = self.by_id.get(key)
             if meta is None and self.actions:
                 try:meta=self.actions.get(key)
@@ -1968,21 +2276,27 @@ class Manager:
             if meta is None:
                 self._log(f"ignored start request for unknown app {key}")
                 continue
-            if key in self.instances:
-                self._raise(self.instances[key])
+            previous = self.instances.get(key)
+            if previous and previous.cleanup_at and not self.services.resident(previous):
+                self._finish(previous)
+                previous = None
+            if previous:
+                self._raise(previous)
             else:
                 self._launch(key, meta)
+            if owner and key in self.instances:
+                self.instances[key].host_pid = owner
         for ident, path in sorted(stops):
             try:
-                st = os.lstat(path)
-                if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
-                    continue
-                os.unlink(path)
+                owner = self._request_pid(path)
             except OSError:
                 continue
             key = str(ident)
+            if key==DIALOG_ID: continue
             inst = self.instances.get(key)
             if inst is not None:
+                if inst.host_pid and inst.host_pid != owner:
+                    continue  # A previous Mac window host quit after a relaunch.
                 self._log(f"stop requested for {inst.meta.get('name')} id={key}")
                 self._finish(inst)
 
@@ -1996,6 +2310,14 @@ class Manager:
         if inst.satellite:
             try:inst.satellite.poll()
             except OSError:self._log("XWayland unavailable")
+        if inst.meta.get("_session"):
+            if inst.compositor.poll() is not None or inst.broker.poll() is not None:
+                self._log("Service display lost")
+                self._finish(inst)
+                return
+            if self.session_portals:
+                self.session_portals.tick()
+            return
         if not inst.had_window and self._has_window(inst.portal):
             inst.had_window = True
             inst.cleanup_at = 0.0
@@ -2006,7 +2328,14 @@ class Manager:
         if client is None:
             return
         code = client.poll()
-        if code is not None:
+        # A registered status item remains a valid UI even if a wrapper
+        # exited or its last desktop window was dismissed. Keep the broker
+        # and app display alive. Explicit Quit still takes the normal path.
+        resident = self.services.resident(inst)
+        if resident and not inst.had_window:
+            inst.had_window = True
+            inst.cleanup_at = 0.0
+        if code is not None and not resident:
             # A desktop wrapper can exec a child and exit before the child maps.
             # Never adopt or terminate an already-running app on the Linux desktop.
             if code==0 and (self._has_window(inst.portal) or (not inst.had_window and now-inst.started<6)):return
@@ -2019,6 +2348,11 @@ class Manager:
                     f"{app_id}-app.log")
                 return
             if not inst.cleanup_at:
+                if inst.host_pid and not self._has_window(inst.portal):
+                    try:
+                        atomic_write(inst.portal / "exited", f"{inst.host_pid}\n".encode("ascii"))
+                    except OSError:
+                        pass  # The Mac host also detects disappearing windows.
                 inst.cleanup_at = now + EXIT_GRACE
                 self._log(f"{name} exited status={code}; closing portal")
         if inst.cleanup_at and now >= inst.cleanup_at:
@@ -2044,6 +2378,9 @@ class Manager:
                              f"{name} did not open a window within {int(WINDOW_TIMEOUT)} seconds.",
                              f"{app_id}-app.log")
             return
+        if resident:
+            inst.window_gone_at = 0.0
+            return
         if inst.had_window and not self._has_window(inst.portal):
             if not inst.window_gone_at:
                 inst.window_gone_at = now
@@ -2059,13 +2396,17 @@ class Manager:
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, request_stop)
         try:
+            use_session=session_enabled() and DIALOG_ID not in self.by_id
             while not self.stopping:
                 if not self._alive(self.watch_pid):
                     self._log("watched launcher exited")
                     break
+                if use_session:
+                    self._session_display(time.monotonic())
                 if self.actions:
                     try:self.actions.pump()
                     except (OSError,ValueError,RuntimeError) as exc:self._log("File request failed: "+type(exc).__name__)
+                self.services.tick(time.monotonic())
                 self._handle_requests()
                 now = time.monotonic()
                 for inst in list(self.instances.values()):
@@ -2074,6 +2415,10 @@ class Manager:
                 time.sleep(0.08)
         finally:
             self._log("manager stopping")
+            self.services.close()
+            # Keep service UI available through normal application teardown.
+            if DIALOG_ID in self.instances:
+                self.instances[DIALOG_ID]=self.instances.pop(DIALOG_ID)
             self.live.close()
             if self.actions:self.actions.close()
             for inst in list(self.instances.values()):

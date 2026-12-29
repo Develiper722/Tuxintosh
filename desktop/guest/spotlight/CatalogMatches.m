@@ -4,6 +4,7 @@
 #import "Index.h"
 #include <sys/stat.h>
 #include <time.h>
+extern BOOL PanelCurrent(uint64_t generation);
 
 enum { maxInspected=12288, maxCandidates=2048, maxResults=512 };
 static const NSStringCompareOptions folded=NSCaseInsensitiveSearch|NSDiacriticInsensitiveSearch;
@@ -57,7 +58,7 @@ static NSUInteger rankPath(NSString *path,NSString *term,BOOL nameOnly,BOOL exac
 }
 
 NSArray<NSString *> *CatalogMatches(NSString *term,NSString *field,NSArray<NSString *> *scopes,
-                                    BOOL flat,NSUInteger limit) {
+                                    BOOL flat,NSUInteger limit,uint64_t generation) {
     if(!limit || ![term isKindOfClass:NSString.class] || !term.length || term.length>256 ||
        [term rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location!=NSNotFound ||
        ![@[@"name",@"text",@"any",@"exact",@"prefix",@"suffix"] containsObject:field] ||
@@ -73,10 +74,22 @@ NSArray<NSString *> *CatalogMatches(NSString *term,NSString *field,NSArray<NSStr
     uint64_t start=clock_gettime_nsec_np(CLOCK_MONOTONIC);
     uint64_t cutoff=start+1500*NSEC_PER_MSEC,deadline=start+2*NSEC_PER_SEC;
     BOOL linuxOn=LinuxEnabled();
+    BOOL instant=generation && !roots.count && !flat && !exact && !prefix && !suffix;
+    dispatch_group_t lookup=dispatch_group_create();
+    __block NSArray *nativeNames=nil,*projected=nil;
+    if(instant){
+        dispatch_queue_t queue=dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0);
+        if(![field isEqual:@"text"])dispatch_group_async(lookup,queue,^{@autoreleasepool{
+            nativeNames=LocalNames(term,!nameOnly,limit);
+        }});
+        if(linuxOn && term.length>=2 && ![field isEqual:@"text"])dispatch_group_async(lookup,queue,^{@autoreleasepool{
+            projected=LinuxNames(term);
+        }});
+    }
     CSSearchQueryContext *context=[CSSearchQueryContext new];
     context.fetchAttributes=@[@"contentURL"];
     CSSearchQuery *query=[[CSSearchQuery alloc] initWithQueryString:predicate(term,field) queryContext:context];
-    if(!query)return @[];
+    if(!query&&!instant)return @[];
     dispatch_semaphore_t ready=dispatch_semaphore_create(0);
     // Keep paths only, sorted into relevance buckets. Neither search text
     // nor fetched document contents are returned or stored by the provider.
@@ -120,11 +133,43 @@ NSArray<NSString *> *CatalogMatches(NSString *term,NSString *field,NSArray<NSStr
         }
     };
     [query start];
-    dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,1500*NSEC_PER_MSEC));
+    // Only the Apple panel uses the low-latency path. Finder and mdfind
+    // keep their full query budget. An obsolete keystroke never gets to
+    // occupy the serial panel queue for the previous 1.5 second wait.
+    NSArray *fast=nil,*local=nil;
+    if(!generation)dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,1500*NSEC_PER_MSEC));
+    else {
+        uint64_t until=cutoff;
+        BOOL checked=!instant;
+        while(PanelCurrent(generation) && clock_gettime_nsec_np(CLOCK_MONOTONIC)<until){
+            if(!checked&&!dispatch_group_wait(lookup,DISPATCH_TIME_NOW)){
+                local=nativeNames;fast=projected;checked=YES;
+                if(local.count||fast.count)until=start+95*NSEC_PER_MSEC;
+            }
+            if(!dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_MSEC)))break;
+        }
+        if(!checked && PanelCurrent(generation) &&
+           !dispatch_group_wait(lookup,dispatch_time(DISPATCH_TIME_NOW,125*NSEC_PER_MSEC))){
+            local=nativeNames;fast=projected;
+        }
+    }
     // Claim the snapshot before cancelling. A late callback from Core
     // Spotlight must never modify a collection being read by this thread.
     @synchronized(seen){stopped=YES;}
     if(!finished)[query cancel];
+    if(generation && !PanelCurrent(generation))return @[];
+    if(instant && (local.count||fast.count)){
+        if(!ranks.count)for(int i=0;i<6;i++)[ranks addObject:[NSMutableArray array]];
+        for(NSArray *group in @[local?:@[],fast?:@[]]){
+            for(NSString *p in group){
+                if([seen containsObject:p])continue;
+                if(group==fast && [field isEqual:@"text"])continue;
+                NSUInteger rank=rankPath(p,term,nameOnly,NO);
+                if(rank==NSNotFound)continue;
+                [seen addObject:p];[ranks[rank] addObject:p];
+            }
+        }
+    }
     NSMutableArray<NSString *> *results=[NSMutableArray array];
     BOOL usedLinux=NO;
     for(NSMutableArray<NSString *> *bucket in ranks){

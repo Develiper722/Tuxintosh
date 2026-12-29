@@ -13,7 +13,7 @@ struct Configuration {
   int refresh = 0;     // the refresh rate of the guest's screen in Hz; 0: the default of ikernel
   QStringList log;     // the log categories of ikernel (--log)
   QString only;        // the guest programs that the trace covers (--only); empty: all
-  bool clipboard = true;  // share the text of the clipboard with the guest
+  bool clipboard = true;  // share clipboard items with the logged-in guest
   QString share;       // a folder of the host that the guest has on its Desktop; empty: none
 
   static Configuration load();

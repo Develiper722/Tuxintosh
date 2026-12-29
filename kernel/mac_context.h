@@ -20,10 +20,12 @@ struct Entry {
   uint32_t uid;
   int32_t creator;
   uint64_t expiry;
+  uint32_t number; // A diagnostic sequence only, never a handle.
   bool exported;
 };
 struct Table {
   shm::Lock mutex;
+  uint32_t sequence;
   Entry entries[1024];
 };
 constexpr uint64_t lifetime = 600000000000ull;
@@ -41,7 +43,27 @@ inline int32_t method(Table& table, uint32_t uid, int32_t pid, uint64_t now, uin
     out[0] = uint8_t(in[8]); // ACMPing, a one-byte echo before opening the first context.
     return 0;
   }
-  if (cmd == 0x19) return missing; // No preboot or SmartCard state.
+  if (cmd == 0x19) {  // ACMGetEnvironmentVariable
+    if (in.size() != 12) return bad;
+    uint32_t variable;
+    memcpy(&variable, in.data() + 8, sizeof variable);
+    // LocalAuthenticationCore asks for the shared pool inventory before
+    // exporting a context. Missing inventory makes it evict the active UI.
+    // Keep preboot/SmartCard and other unavailable data absent.
+    if (variable != 69) return missing;
+    uint16_t pools[13] = {};
+    if (out.size() < sizeof pools) return small;
+    // Only disposable entries are implemented. This is capacity, never
+    // a policy result. Retain the independent per-process allocation cap.
+    pools[0] = sizeof table.entries / sizeof table.entries[0];
+    {
+      shm::Hold guard(table.mutex);
+      for (const auto& entry : table.entries) if (entry.expiry > now) ++pools[3];
+    }
+    out.resize(sizeof pools);
+    memcpy(out.data(), pools, sizeof pools);
+    return 0;
+  }
   if (cmd == 0x24 || cmd == 0x34) {
     if (out.size() < 21) return small;
     Entry fresh{};
@@ -58,9 +80,12 @@ inline int32_t method(Table& table, uint32_t uid, int32_t pid, uint64_t now, uin
       if (e.creator == pid) ++owned;
     }
     if (!slot || owned >= 128) return full;
+    fresh.number = ++table.sequence;
+    if (!fresh.number) fresh.number = ++table.sequence;
     *slot = fresh;
     out.assign(21, 0);
     memcpy(out.data(), fresh.id, sizeof fresh.id);
+    memcpy(out.data() + 17, &fresh.number, sizeof fresh.number);
     return 0;
   }
   if (in.size() < 24) return bad;
@@ -84,9 +109,14 @@ inline int32_t method(Table& table, uint32_t uid, int32_t pid, uint64_t now, uin
         if (out.size() < bytes) return small;
         out.assign(bytes, 0);
         out[0] = 1; // The handle exists. This is not a policy verdict.
-        if (bytes == 9) out[5] = 1;
+        if (bytes == 9) memcpy(out.data() + 5, &e.number, sizeof e.number);
         return 0;
       }
+      case 0x04: // ACMContextContainsCredentialTypeEx: our slots hold no credentials.
+        if (in.size() != 32) return bad;
+        if (out.size() < 4) return small;
+        out.assign(4, 0);  // Caller reports no credential for this type.
+        return 0;
       case 0x06: case 0x09: // Remove from an already empty set.
         out.clear();
         return 0;

@@ -1,0 +1,272 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Private XDPH 1.5.0 GTK chooser for the Tuxintosh auxiliary Wayland seat."""
+import os
+import stat
+import sys
+
+
+def picker_env(source):
+    env = source.copy()
+    path = env.pop('TUX_PICKER_WAYLAND', '')
+    x11 = env.pop('TUX_PICKER_DISPLAY', '')
+    if (env.get('TUX_PRIVATE_BUS')!='1' or env.get('XDG_SESSION_DESKTOP')!='Tuxintosh'
+            or not os.path.isabs(path) or os.path.realpath(path)!=path):
+        raise ValueError('inactive picker route')
+    st = os.lstat(path)
+    if not stat.S_ISSOCK(st.st_mode) or st.st_uid!=os.getuid():
+        raise ValueError('invalid display')
+    for key in ('WAYLAND_SOCKET','DISPLAY','XAUTHORITY','XDG_ACTIVATION_TOKEN','DESKTOP_STARTUP_ID'):
+        env.pop(key,None)
+    env.update(WAYLAND_DISPLAY=path,GDK_BACKEND='wayland',QT_QPA_PLATFORM='wayland')
+    if x11:env['DISPLAY']=x11
+    return env
+
+# The portal supplies the source list. No window discovery, capture or image
+# preview is performed here. Byte counts and selection format follow XDPH
+# v1.5.0 src/shared/ScreencopyShared.cpp, not an assumed title delimiter.
+import re
+import unicodedata
+from typing import NamedTuple
+
+class Source(NamedTuple):
+    code:str
+    label:str
+    width:int=0
+    height:int=0
+
+def label(s):
+    plain=''.join(' ' if unicodedata.category(c).startswith('C') else c for c in s)
+    return ' '.join(plain.split())[:240]
+
+def number(b,maximum=2**32-1,low=0):
+    if len(b)>21 or not re.fullmatch(b'-?[0-9]+',b) or not low<=int(b)<=maximum:raise ValueError()
+    return int(b)
+
+class Reader:
+    def __init__(self,data):
+        self.data=data.encode('utf-8')
+        self.pos=0
+        if len(self.data)>512*1024:raise ValueError()
+    def __bool__(self):return self.pos<len(self.data)
+    def take(self,sep):
+        end=self.data.index(sep,self.pos)
+        value=self.data[self.pos:end]
+        self.pos=end+len(sep)
+        return value
+    def name(self):
+        n=number(self.take(b':'),65535)
+        start=self.pos
+        self.pos+=n
+        if self.pos>len(self.data):raise ValueError()
+        return self.data[start:self.pos].decode('utf-8')
+    def expect(self,sep):
+        if not self.data.startswith(sep,self.pos):raise ValueError()
+        self.pos+=len(sep)
+
+def sources(env):
+    monitors=[]; windows=[]; spaces=[]
+    r=Reader(env.get('XDPH_OUTPUT_SHARING_LIST',''))
+    while r:
+        name=r.name()
+        if not name or len(name)>255 or any(c in name for c in '@\0\r\n') or label(name)!=name:raise ValueError()
+        r.expect(b':')
+        x,y=(number(r.take(b':'),2**31-1,-2**31) for _ in range(2))
+        w,h=number(r.take(b':'),131072,1),number(r.take(b';'),131072,1)
+        monitors.append(Source('screen:'+name,f'{name}   ·   {w} × {h}   ·   ({x}, {y})',w,h))
+    r=Reader(env.get('XDPH_WINDOW_SHARING_LIST',''))
+    while r:
+        ident=number(r.take(b'[HC>]'))
+        app=label(r.take(b'[HT>]').decode('utf-8','replace')) or 'Application'
+        title=label(r.take(b'[HE>]').decode('utf-8','replace')) or 'Untitled window'
+        number(r.take(b'[HA>]'),2**64-1)
+        windows.append(Source('window:'+str(ident),app+'   ·   '+title))
+    v3='XDPH_WORKSPACE_SHARING_LIST_V3' in env
+    r=Reader(env.get('XDPH_WORKSPACE_SHARING_LIST_V3' if v3 else 'XDPH_WORKSPACE_SHARING_LIST_V2',''))
+    while r:
+        if v3:
+            ident=number(r.take(b'[HN>]'),2**64-1,1)
+            name=label(r.name());r.expect(b'[HM>]')
+            outputs=[label(r.name()) for _ in range(number(r.take(b':'),256))]
+            r.expect(b'[HE>]')
+        else:
+            name=label(r.name());r.expect(b':')
+            ident=number(r.take(b';'),2**64-1,1)
+            outputs=[]
+        text='Workspace '+(name or str(ident))
+        if outputs:text+='   ·   '+', '.join(outputs)
+        spaces.append(Source('workspace-id:'+str(ident),text))
+    for group in (monitors,windows,spaces):
+        if len(group)>1024 or len(group)!=len(set(s.code for s in group)):raise ValueError()
+    return monitors,windows,spaces
+
+def selection(source,remember,region=None):
+    value=source.code
+    if region is not None:
+        x,y,w,h=region
+        if (not value.startswith('screen:') or min(x,y)<0 or min(w,h)<1 or x+w>source.width
+                or y+h>source.height or not all(type(i)==int for i in region)):raise ValueError()
+        value='region:'+value[7:]+f'@{x},{y},{w},{h}'
+    return '[SELECTION]'+('r/' if remember else '/')+value
+
+class Chooser:
+    def __init__(self,groups):
+        import gi
+        gi.require_version('Gtk','3.0')
+        from gi.repository import Gtk,Gdk,Pango
+        self.groups=(*groups,groups[0])
+        self.dialog=Gtk.Dialog(title='Share your screen')
+        self.dialog.set_default_size(565,400)
+        self.dialog.add_button('Cancel',Gtk.ResponseType.CANCEL)
+        self.dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        self.share=self.dialog.add_button('Share',Gtk.ResponseType.ACCEPT)
+        self.share.set_sensitive(False)
+        self.share.get_style_context().add_class('suggested-action')
+        body=self.dialog.get_content_area()
+        body.set_border_width(16);body.set_spacing(12)
+        def add(widget,expand=False):
+            body.pack_start(widget,expand,expand,0)
+        title=Gtk.Label(xalign=0)
+        title.set_markup('<span size="large"><b>Choose what to share</b></span>')
+        add(title)
+        add(Gtk.Label(label='Everything visible in the selected area can be seen by others.',xalign=0))
+        self.tabs=Gtk.ComboBoxText()
+        for text in ('Display','Window','Workspace','Region of a display'):self.tabs.append_text(text)
+        add(self.tabs)
+        self.choices=Gtk.ComboBoxText()
+        cell=self.choices.get_cells()[0]
+        cell.set_property('ellipsize',Pango.EllipsizeMode.END)
+        cell.set_property('max-width-chars',58)
+        add(self.choices)
+        self.notice=Gtk.Label(xalign=0)
+        self.notice.set_ellipsize(Pango.EllipsizeMode.END)
+        add(self.notice)
+        self.bounds=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8)
+        add(self.bounds)
+        self.draw=Gtk.DrawingArea()
+        self.draw.set_size_request(240,146)
+        self.draw.add_events(Gdk.EventMask.BUTTON_PRESS_MASK|Gdk.EventMask.BUTTON1_MOTION_MASK|Gdk.EventMask.BUTTON_RELEASE_MASK)
+        self.draw.connect('draw',self.paint)
+        self.draw.connect('button-press-event',self.drag)
+        self.draw.connect('motion-notify-event',self.drag)
+        self.draw.connect('button-release-event',self.drag)
+        self.bounds.add(self.draw)
+        fields=Gtk.Box(spacing=12)
+        self.boxes=[]
+        for text in ('Left','Top','Width','Height'):
+            column=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2)
+            column.add(Gtk.Label(label=text,xalign=0))
+            widget=Gtk.SpinButton.new_with_range(0,131072,1)
+            widget.set_numeric(True);widget.set_width_chars(6)
+            widget.connect('value-changed',self.changed)
+            column.add(widget);fields.pack_start(column,True,True,0);self.boxes.append(widget)
+        self.bounds.add(fields)
+        self.remember=Gtk.CheckButton(label='Allow this app to reuse this choice')
+        self.remember.set_active(False)
+        add(self.remember)
+        self.start=None
+        self.current=None
+        self.tabs.connect('changed',self.tab)
+        self.choices.connect('changed',self.choose)
+        self.dialog.show_all()
+        self.tabs.set_active(0)
+        self.choices.grab_focus()
+
+    def tab(self,*args):
+        self.current=None
+        self.start=None
+        idx=self.tabs.get_active()
+        self.choices.remove_all()
+        for s in self.groups[idx]:self.choices.append_text(s.label)
+        self.choices.set_active(-1)
+        self.choose()
+
+    def choose(self,*args):
+        k=self.tabs.get_active()
+        i=self.choices.get_active()
+        entries=self.groups[k]
+        s=self.current=entries[i] if 0<=i<len(entries) else None
+        self.bounds.set_visible(k==3 and s is not None)
+        self.start=None
+        self.remember.set_active(False)
+        if s is None:
+            self.share.set_sensitive(False)
+            self.notice.set_text('Choose a source above.' if entries else 'No sources available in this category.')
+            return
+        if k==3:
+            for box,lo,hi,val in zip(self.boxes,(0,0,1,1),(s.width-1,s.height-1,s.width,s.height),
+                                     (s.width//4,s.height//4,max(1,s.width//2),max(1,s.height//2))):
+                box.set_range(lo,hi);box.set_value(val)
+        self.changed()
+
+    def coords(self):
+        return tuple(b.get_value_as_int() for b in self.boxes) if self.tabs.get_active()==3 else None
+
+    def changed(self,*args):
+        s=self.current
+        if not s:return
+        try:selection(s,False,self.coords())
+        except ValueError:
+            self.share.set_sensitive(False)
+            self.notice.set_text('Keep the entire region inside the selected display.')
+        else:
+            self.share.set_sensitive(True)
+            self.notice.set_text('Drag on the diagram or enter the region below.' if self.coords() else s.label)
+        self.draw.queue_draw()
+
+    def scale(self,w):
+        s=self.current
+        width,height=w.get_allocated_width(),w.get_allocated_height()
+        z=min(width/s.width,height/s.height)
+        return z,(width-z*s.width)/2,(height-z*s.height)/2
+
+    def paint(self,w,cr):
+        if not self.current or not self.coords():return False
+        z,left,top=self.scale(w)
+        cr.translate(left,top);cr.scale(z,z)
+        cr.set_source_rgb(.12,.14,.18)
+        cr.rectangle(0,0,self.current.width,self.current.height);cr.fill_preserve();cr.clip()
+        cr.set_source_rgba(.16,.52,.96,.7)
+        cr.rectangle(*self.coords());cr.fill_preserve()
+        cr.set_line_width(2/z);cr.set_source_rgb(.67,.86,1);cr.stroke()
+        return False
+
+    def drag(self,w,event):
+        from gi.repository import Gdk
+        if not self.current:return False
+        if event.type!=Gdk.EventType.MOTION_NOTIFY and event.button!=1:return False
+        z,left,top=self.scale(w)
+        x=max(0,min(self.current.width-1,int((event.x-left)/z)))
+        y=max(0,min(self.current.height-1,int((event.y-top)/z)))
+        if event.type==Gdk.EventType.BUTTON_PRESS:self.start=x,y
+        if self.start:
+            a,b=self.start
+            for box,v in zip(self.boxes,(min(a,x),min(b,y),abs(a-x)+1,abs(b-y)+1)):box.set_value(v)
+            if event.type==Gdk.EventType.BUTTON_RELEASE:self.start=None
+        return True
+
+    def run(self):
+        from gi.repository import Gtk
+        try:
+            if self.dialog.run()!=Gtk.ResponseType.ACCEPT or not self.current or not self.share.get_sensitive():return None
+            return selection(self.current,self.remember.get_active(),self.coords())
+        finally:self.dialog.destroy()
+
+def main():
+    try:
+        env=picker_env(os.environ)
+        groups=sources(env)
+        for key in list(os.environ):
+            if key not in env or key.startswith('XDPH_'):os.environ.pop(key,None)
+        for k,v in env.items():
+            if not k.startswith('XDPH_'):os.environ[k]=v
+        os.environ.update(GTK_USE_PORTAL='0',GSETTINGS_BACKEND='memory')
+        result=Chooser(groups).run()
+        if result:print(result,flush=True)
+        return 0
+    except Exception:
+        # Never echo untrusted labels, runtimes, tokens or exceptions back to the portal.
+        print('[XDPH_PICKER_ERROR] The source chooser could not open.',file=sys.stderr,flush=True)
+        return 1
+
+if __name__=='__main__':sys.exit(main())

@@ -1,9 +1,12 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Apfelkern: on-demand 48 kHz mono microphone for the Mac HAL service."""
+"""On-demand mono audio inputs. One HAL socket per selected PipeWire source."""
 import argparse
 import contextlib
 import json
+import hashlib
+import tempfile
+import threading
 import os
 from pathlib import Path
 import select
@@ -34,20 +37,51 @@ def driver_process(pid, root, kernel):
     return not required
 
 
-def source_serial():
-    # No default-source fallback, even when the selected source is unplugged.
-    data = subprocess.check_output(["/usr/bin/pw-dump"], timeout=1)
+MULTI = "@DEFAULT_SOURCE@"
+RECORD = struct.Struct("32s128s")
+def devices():
+    data = subprocess.check_output(["/usr/bin/pw-dump"], timeout=1.5)
+    result = {}
     for node in json.loads(data):
-        p = (node.get("info") or {}).get("props", {})
-        if SOURCE and p.get("node.name") == SOURCE and p.get("media.class") == "Audio/Source":
-            serial = p.get("object.serial")
-            if isinstance(serial, int) and serial > 0:
-                return str(serial)
-    return None
+        props=(node.get("info") or {}).get("props",{})
+        key=props.get("node.name","")
+        serial=props.get("object.serial")
+        if (not key or props.get("media.class") != "Audio/Source" or key.endswith(".monitor")
+                or type(serial) is not int or serial<=0):
+            continue
+        name=props.get("node.description") or props.get("node.nick") or key
+        name=" ".join("".join(c if c.isprintable() else " " for c in name).split()) or "Microphone"
+        result[key]=(name,str(serial))
+    return result
 
+def catalog(folder):
+    # The device UID survives reordering. No hardware addresses in the guest.
+    data = bytearray()
+    named = {}
+    if SOURCE==MULTI:
+        with contextlib.suppress(OSError,ValueError,subprocess.SubprocessError):
+            for node,(label,_) in sorted(devices().items())[:16]:
+                uid=("M"+hashlib.sha256(node.encode()).hexdigest()[:30]).encode()+b"\0"
+                name=label.encode()[:116].decode(errors="ignore").encode()+b" (Linux)"
+                data.extend(RECORD.pack(uid,name))
+                named[uid]=node
+    path=folder/"mic-list.bin"
+    with tempfile.NamedTemporaryFile(dir=folder,delete=False) as tmp:
+        tmp.write(data)
+        os.fchmod(tmp.fileno(),0o644)
+    try:os.replace(tmp.name,path)
+    finally:Path(tmp.name).unlink(missing_ok=True)
+    return named
 
-def capture():
-    serial = source_serial()
+def source_serial(source=None):
+    key=source or SOURCE
+    if key==MULTI:
+        key=subprocess.check_output(["/usr/bin/pactl","get-default-source"],timeout=1,text=True).strip()
+    if not key:return None
+    return devices().get(key,(None,None))[1]
+
+def capture(source=None):
+    serial = source_serial(source)
     if serial is None:
         return None
     # Avoid stdio grouping multiple PipeWire periods into 8192-byte bursts.
@@ -72,7 +106,8 @@ def stop(proc):
             proc.wait()
 
 
-def forward(conn, owner, peer):
+def forward(conn, owner, peer, named=None):
+    key = None
     # Neither connecting nor playing audio starts capture. Only a ReadInput
     # heartbeat from the HAL does. Stop on shutdown, EOF or stalled IO.
     # Linux accounts per-packet overhead too. Allow a complete 2048-frame
@@ -94,14 +129,17 @@ def forward(conn, owner, peer):
             if owner in ready or peer in ready:
                 return
             if conn in ready:
-                if conn.recv(8) != b"R":
-                    return
+                request=conn.recv(33)
+                if key is None:
+                    if request!=b"R" and request not in (named or {}):return
+                    key=request
+                elif request!=key:return
                 now = time.monotonic()
                 until = now + 0.65
                 if not proc and now >= retry:
                     retry = now + 1
                     with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-                        proc = capture()
+                        proc = capture() if key==b"R" else capture(named[key])
             if proc and proc.stdout in ready:
                 chunk = os.read(proc.stdout.fileno(), 1920 - len(tail))
                 if not chunk:
@@ -123,6 +161,16 @@ def run(root, kernel, owner):
     folder = root / "Library/Application Support/Apfelkern"
     if folder.resolve(strict=True) != folder or folder.stat().st_uid != os.getuid():
         raise ValueError("Unsafe microphone directory")
+    named=catalog(folder)
+    slots=threading.BoundedSemaphore(20)
+    workers={}
+    def client(conn,peer):
+        try:
+            with conn,contextlib.suppress(OSError):
+                forward(conn,owner,peer,named)
+        finally:
+            os.close(peer)
+            slots.release()
     path = folder / "mic.sock"
     with contextlib.suppress(FileNotFoundError):
         info = path.lstat()
@@ -134,23 +182,36 @@ def run(root, kernel, owner):
         inode = path.lstat().st_ino
         try:
             path.chmod(0o600)
-            listener.listen(4)
-            while owner not in select.select([owner, listener], [], [])[0]:
-                conn, _ = listener.accept()
-                with conn, contextlib.suppress(OSError):
-                    pid, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-                    if uid != os.getuid() or pid <= 0:
-                        continue
-                    peer = os.pidfd_open(pid)
+            listener.listen(20)
+            while owner not in select.select([owner,listener],[],[])[0]:
+                conn,_=listener.accept()
+                try:
+                    pid,uid,_=struct.unpack("3i",conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                    if uid!=os.getuid() or pid<=0:continue
+                    peer=os.pidfd_open(pid)
                     try:
-                        if driver_process(pid, root, kernel):
-                            forward(conn, owner, peer)
+                        if not driver_process(pid,root,kernel) or not slots.acquire(blocking=False):continue
+                        workers={w:c for w,c in workers.items() if w.is_alive()}
+                        thread=threading.Thread(target=client,args=(conn,peer))
+                        try:thread.start()
+                        except RuntimeError:
+                            slots.release()
+                            continue
+                        workers[thread]=conn
+                        conn=peer=None
                     finally:
-                        os.close(peer)
+                        if peer is not None:os.close(peer)
+                except OSError:pass
+                finally:
+                    if conn is not None:conn.close()
         finally:
+            for c in workers.values():
+                with contextlib.suppress(OSError):c.shutdown(socket.SHUT_RDWR)
+            for w in workers:w.join(2)
             with contextlib.suppress(FileNotFoundError):
                 if path.lstat().st_ino == inode:
                     path.unlink()
+                    (folder/"mic-list.bin").unlink(missing_ok=True)
 
 
 def terminate(*args):
@@ -161,11 +222,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--watch-pid", required=True, type=int)
+    parser.add_argument("--kernel-name", choices=("ikernel", "ikernel-dual"), default="ikernel")
     args = parser.parse_args()
     os.umask(0o077)
     signal.signal(signal.SIGTERM, terminate)
     owner = os.pidfd_open(args.watch_pid)
     try:
-        run(args.root.resolve(), Path(__file__).resolve().parents[1] / "kernel/ikernel", owner)
+        run(args.root.resolve(), Path(__file__).resolve().parents[1] / "kernel" / args.kernel_name, owner)
     finally:
         os.close(owner)

@@ -1,0 +1,557 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tuxintosh login controller. The compositor outlives every Mac boot."""
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+HOME = Path.home()
+PY = '/usr/bin/python3'
+STATE = HOME / '.local/state/tuxintosh-session'
+READY_KEYS = ('WAYLAND_DISPLAY', 'DISPLAY', 'XAUTHORITY', 'HYPRLAND_INSTANCE_SIGNATURE', 'XDG_CURRENT_DESKTOP', 'HYPRLAND_CMD')
+EVENTS = ('session', 'emergency', 'ready', 'outputs')
+STABLE = 120
+
+
+def record(text):
+    # No login details, terminal text, window titles or guest logs.
+    with contextlib.suppress(OSError):
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = STATE / 'session.log'
+        if path.exists() and path.stat().st_size > 65536:
+            path.replace(STATE / 'previous.log')
+        with path.open('a') as f:
+            print(time.strftime('%Y-%m-%d %H:%M:%S'), text, file=f)
+
+
+def version(path):
+    """Return a verified launcher in a built Tuxintosh checkout."""
+    if not path or not isinstance(path, (str, Path)) or not Path(path).is_absolute():
+        return None
+    try:
+        root = Path(path).resolve(strict=True)
+        files = ('scripts/tuxintosh-launch', 'build/runtime/bin/apfelkern',
+                 'build/runtime/kernel/ikernel', 'build/metal/kernel/ikernel')
+        if all((root / f).is_file() and os.access(root / f, os.X_OK) for f in files):
+            return root / files[0]
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def configuration():
+    try:
+        data = json.loads((HERE / 'login.json').read_text())
+        if isinstance(data, dict) and data.get('format') == 'tuxintosh-login-1':
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def packages():
+    config = configuration()
+    current = version(config.get('checkout'))
+    previous = version(config.get('previous'))
+    return current, previous if previous != current else None
+
+
+def notify(kind):
+    path = os.environ.get('TUX_CONTROL', '')
+    if not path:
+        return 1
+    args = {k: os.environ[k] for k in READY_KEYS if k in os.environ} if kind == 'ready' else {}
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        s.settimeout(1)
+        try:
+            s.sendto(json.dumps([kind, args]).encode(), path)
+        except OSError:
+            return 1
+    return 0
+
+
+def read_event(chan):
+    try:
+        data = chan.recv(4096)
+        kind, info = json.loads(data)
+        if kind not in EVENTS or not isinstance(info, dict):
+            return None, {}
+        if not all(k in READY_KEYS and isinstance(v, str) and '\0' not in v for k, v in info.items()):
+            return None, {}
+        return kind, info
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None, {}
+
+
+def stop(p):
+    if p and p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(4)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(3)
+
+# Keep one idle connection across Mac reboots. Hyprland owns XWayland, and
+# disconnecting the last client can invalidate the next launch's DISPLAY.
+# Run Xlib in a small child so a dead server cannot terminate the controller
+# via Xlib's fatal I/O handler. Never select events, inspect windows or grab input.
+
+
+def hold_display():
+    import ctypes as c
+    if os.getenv('TUX_PRIVATE_BUS') != '1' or os.getenv('XDG_SESSION_DESKTOP') != 'Tuxintosh':
+        return 77
+    if not re.fullmatch(r':[0-9]{1,6}(?:\.[0-9]+)?', os.getenv('DISPLAY', '')):
+        return 78
+    x = c.CDLL('libX11.so.6')
+    x.XOpenDisplay.argtypes = [c.c_char_p]
+    x.XOpenDisplay.restype = c.c_void_p
+    x.XSync.argtypes = [c.c_void_p, c.c_int]
+    x.XCloseDisplay.argtypes = [c.c_void_p]
+    d = x.XOpenDisplay(None)
+    if not d:
+        return 1
+    while os.read(0, 1) == b'?':
+        x.XSync(d, 1)
+        os.write(1, b'+')
+    x.XCloseDisplay(d)
+    return 0
+
+
+class DisplayLease:
+
+    def __init__(self):
+        self.proc = None
+
+    def close(self):
+        p, self.proc = self.proc, None
+        if p is None:
+            return
+        p.stdin.close()
+        p.stdout.close()
+        try:
+            p.wait(.2)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+    def check(self, env):
+        import select
+        if not env.get('DISPLAY'):
+            return False
+        for attempt in range(2):
+            try:
+                if self.proc is None:
+                    self.proc = subprocess.Popen([PY, '-IB', HERE / 'session.py', 'hold-display'],
+                        env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, bufsize=0)
+                p = self.proc
+                p.stdin.write(b'?')
+                if select.select([p.stdout], [], [], 1.6)[0] and p.stdout.read(1) == b'+':
+                    return True
+            except OSError:
+                pass
+            self.close()
+            if attempt == 0:
+                time.sleep(.2)
+        return False
+
+
+class Restarts:
+
+    def __init__(self):
+        self.failures = 0
+
+    def reset(self):
+        self.failures = 0
+
+    def closed(self, uptime):
+        if uptime >= STABLE:
+            self.reset()
+        self.failures += 1
+        return (2, 4, None)[min(self.failures, 3) - 1]
+
+
+class Controller:
+
+    def __init__(self, env, layout=None):
+        self.layout = layout
+        self.env = env
+        self.ui_env = dict(env, GDK_BACKEND='wayland', TUX_RECOVERY_LAYER='1',
+                         GTK_USE_PORTAL='0', GIO_USE_VFS='local', GSETTINGS_BACKEND='memory', NO_AT_BRIDGE='1')
+        self.normal, self.previous = packages()
+        self.boot = self.pipe = self.dialog = self.splash = None
+        self.reason = None
+        self.next = time.monotonic()
+        self.plan = 'restart'
+        self.history = Restarts()
+        self.exiting = self.done = self.closing = False
+        self.lost_ui = 0
+        self.reason_exit = None
+        self.mode = 'restart'
+        self.display = DisplayLease()
+        self.retry_wayland = self.wayland_boot = False
+
+    def boot_target(self):
+        self.normal, self.previous = packages()
+        env = self.env.copy()
+        env.pop('TUX_DUAL_DISPLAY', None)
+        launch = self.previous if self.mode == 'previous' else self.normal
+        args = []
+        if self.layout and launch:
+            kernel = launch.parents[1] / 'build/metal/kernel'
+            dual = self.mode == 'restart' and all(
+                p.is_file() and os.access(p, os.X_OK)
+                for p in (kernel / 'ikernel-dual', kernel / 'loginwindow-dual')
+            )
+            # Older checkout launchers may predate explicit output options.
+            layout_args = self.layout.launch_args(dual)
+            if self.mode != 'previous':
+                args = layout_args
+        return launch, env, args
+
+    def boot_mac(self):
+        self.mode = self.plan
+        self.plan = None
+        launcher, boot_env, args = self.boot_target()
+        record('Requesting two Mac displays' if '--secondary' in args else 'Requesting one Mac display')
+        self.next = None
+        if not launcher:
+            self.show('launcher')
+            return
+        boot_env.pop('TUX_RECOVER_WAYLAND', None)
+        if boot_env.get('WAYLAND_DISPLAY') and boot_env.get('TUX_PRIVATE_BUS') == '1':
+            # Use only this login's original display. No guessing other
+            # sessions' DISPLAYs or modifying their environment.
+            if self.retry_wayland or not self.display.check(boot_env):
+                boot_env['TUX_RECOVER_WAYLAND'] = '1'
+                record('Using native Wayland for display recovery')
+            else:
+                record('XWayland connection verified')
+        self.wayland_boot = boot_env.get('TUX_RECOVER_WAYLAND') == '1'
+        self.retry_wayland = False
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            self.boot = subprocess.Popen([PY, '-IB', HERE / 'guard.py', str(b.fileno()), launcher, self.mode, *args],
+                     pass_fds=(b.fileno(),), env=boot_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            a.close()
+            self.show('launcher')
+            return
+        finally:
+            b.close()
+        a.setblocking(False)
+        self.pipe = a
+        self.reason_exit = None
+        self.closing = False
+        self.running_since = None
+        record('Started dedicated Mac guard in ' + self.mode + ' mode')
+        self.status('start')
+
+    def status(self, stage=None):
+        stop(self.splash)
+        self.splash = None
+        if stage and not self.dialog and not self.exiting:
+            with contextlib.suppress(OSError):
+                self.splash = subprocess.Popen([PY, '-IB', HERE / 'status.py', stage], env=self.ui_env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def send(self, cmd):
+        if self.pipe:
+            with contextlib.suppress(OSError):
+                self.pipe.send(cmd.encode())
+
+    def show(self, reason):
+        if self.exiting or self.done:
+            return
+        if self.dialog:
+            if reason != 'stuck':
+                return
+            stop(self.dialog)
+        self.status()
+        self.next = None
+        self.reason = reason
+        args = [PY, '-IB', HERE / 'recovery.py', '--reason', reason, '--count', str(self.history.failures)]
+        if self.boot and not self.closing:
+            args.append('--alive')
+        if not self.previous:
+            args.append('--no-previous')
+        if not self.normal:
+            args.append('--no-safe')
+        record('Recovery menu ' + reason)
+        try:
+            self.dialog = subprocess.Popen(args, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, env=self.ui_env)
+        except OSError:
+            self.leave()
+
+    def leave(self):
+        self.exiting = True
+        self.next = None
+        self.plan = 'logout'
+        stop(self.dialog)
+        self.dialog = None
+        self.status()
+        if self.boot:
+            self.closing = True
+            self.send('halt')
+        else:
+            self.done = True
+
+    def on_command(self, key):
+        if key not in ('emergency', 'session') or self.exiting or self.done:
+            return
+        if self.closing:
+            return
+        self.show(key)
+
+    def on_action(self, action):
+        if self.reason == 'stuck':
+            self.send('force' if action == 'force' else 'wait')
+            self.status('stop')
+            return
+        if action == 'resume':
+            if self.boot:
+                self.send('resume')
+                return
+            if self.reason_exit in ('blocked', 'error'):
+                self.show('blocked' if self.reason_exit == 'blocked' else 'startup')
+            elif self.history.failures >= 3:
+                self.show('crash-loop')
+            else:
+                self.plan = 'restart'
+                self.next = time.monotonic() + 1
+            return
+        if action not in ('restart', 'safe', 'previous', 'logout'):
+            # A failed menu must not abandon a running Mac or loop forever.
+            self.lost_ui += 1
+            if self.lost_ui == 1:
+                self.ui_env['TUX_RECOVERY_LAYER'] = '0'
+                self.show(self.reason)
+            elif not self.boot:
+                self.leave()
+            else:
+                record('Menu unavailable, Mac left running')
+            return
+        self.history.reset()
+        self.plan = action
+        if self.boot:
+            self.closing = True
+            self.send('halt')
+            self.status('stop')
+        elif action == 'logout':
+            self.leave()
+        else:
+            self.next = time.monotonic() + .2
+
+    def drain(self):
+        if self.pipe is None:
+            return
+        while True:
+            try:
+                data = self.pipe.recv(128)
+            except (BlockingIOError, ConnectionResetError):
+                return
+            if not data:
+                return
+            event = data.decode('ascii', 'ignore')
+            if event == 'running':
+                self.running_since = time.monotonic()
+                self.status()
+            elif event == 'closing':
+                self.closing = True
+                if not self.dialog:
+                    self.status('stop')
+            elif event == 'freeze' and not self.closing:
+                self.show('freeze')
+            elif event == 'stuck':
+                self.show('stuck')
+            elif event.startswith('boot-exit ') and not self.wayland_boot:
+                # Allow one native Wayland retry if the display died in
+                # between the round trip and Qt startup. Do not change the
+                # backend after a successful boot or a guest crash.
+                if ('step=scratch' not in event and
+                        ('status=250 ' in event or re.search(r'hint=(?:x-auth|xcb|qpa|qt-plugin|driver)$', event))):
+                    self.retry_wayland = True
+            elif event in ('lost', 'graphics', 'blocked', 'startup', 'error'):
+                self.reason_exit = event
+            record('Guard ' + event)
+
+    def ended(self, rc):
+        self.drain()
+        self.pipe.close()
+        self.boot = self.pipe = None
+        self.closing = False
+        self.status()
+        if self.reason == 'stuck' and self.dialog:
+            stop(self.dialog)
+            self.dialog = None
+        if self.exiting or self.plan == 'logout':
+            self.done = True
+            return
+        if self.plan in ('restart', 'safe', 'previous'):
+            self.next = time.monotonic() + .4
+            return
+        if self.reason_exit == 'blocked':
+            self.show('blocked')
+            return
+        if self.reason_exit == 'error' or rc != 0:
+            self.show('cleanup')
+            return
+        age = time.monotonic() - self.running_since if self.running_since is not None else 0
+        delay = self.history.closed(age)
+        if self.dialog:
+            return
+        if delay is None:
+            self.show('crash-loop')
+        else:
+            # An early display failure is still the requested one-shot boot.
+            self.plan = self.mode if self.retry_wayland else 'restart'
+            self.next = time.monotonic() + delay
+            self.status('restart')
+            record('Automatic restart in ' + str(delay) + ' seconds')
+
+    def tick(self):
+        if self.boot:
+            self.drain()
+            rc = self.boot.poll()
+            if rc is not None:
+                self.ended(rc)
+        if self.dialog and self.dialog.poll() is not None:
+            child = self.dialog
+            self.dialog = None
+            out = child.stdout.read(128).decode('ascii', 'ignore').strip()
+            child.stdout.close()
+            self.on_action(out if child.returncode == 0 else '')
+        if self.splash and self.splash.poll() is not None:
+            self.splash = None
+        if self.next is not None and not self.boot and not self.dialog and not self.exiting and time.monotonic() >= self.next:
+            self.boot_mac()
+
+
+def main():
+    os.umask(0o077)
+    if os.getuid() == 0 or os.getuid() != os.geteuid():
+        return 77
+    if len(sys.argv) != 2:
+        return 64
+    if sys.argv[1] == 'hold-display':
+        return hold_display()
+    if sys.argv[1] in EVENTS:
+        return notify(sys.argv[1])
+    if sys.argv[1] not in ('login', 'private-login'):
+        return 64
+    # This is only a display-manager entry. Never nest a compositor on an
+    # active desktop, or turn a terminal in GNOME into a session switcher.
+    if any(os.getenv(k) for k in ('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'HYPRLAND_INSTANCE_SIGNATURE')):
+        return 77
+    runtime = Path(os.getenv('XDG_RUNTIME_DIR', ''))
+    if (not runtime.is_absolute() or not runtime.is_dir() or runtime.is_symlink() or
+            runtime.stat().st_uid != os.getuid() or runtime.stat().st_mode & 0o077):
+        return 77
+    # Own an activation bus for this login only. Never import the nested
+    # display into systemd --user or the user's normal desktop bus.
+    if not configuration():
+        return 78
+    if sys.argv[1] == 'login':
+        env = dict(os.environ, TUX_PRIVATE_BUS='1', XDG_SESSION_DESKTOP='Tuxintosh',
+                 XDG_CURRENT_DESKTOP='Hyprland', XDG_SESSION_TYPE='wayland')
+        for key in ('DBUS_SESSION_BUS_ADDRESS', 'DBUS_STARTER_ADDRESS', 'DBUS_STARTER_BUS_TYPE',
+                    'DBUS_SESSION_BUS_PID', 'DBUS_SESSION_BUS_WINDOWID', 'WAYLAND_SOCKET'):
+            env.pop(key, None)
+        wrapper = '/usr/bin/dbus-run-session'
+        os.execve(wrapper, [wrapper, '--', PY, '-IB', str(HERE / 'session.py'), 'private-login'], env)
+    if os.getenv('TUX_PRIVATE_BUS') != '1' or not os.getenv('DBUS_SESSION_BUS_ADDRESS'):
+        return 77
+    lock = (runtime / 'tuxintosh-login.lock').open('a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 75
+    stop_requested = False
+
+    def stopping(*args):
+        nonlocal stop_requested
+        stop_requested = True
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, stopping)
+    with tempfile.TemporaryDirectory(prefix='tux-session-', dir=runtime) as run:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as chan:
+            control = run + '/control'
+            chan.bind(control)
+            chan.settimeout(.35)
+            env = dict(os.environ, TUX_CONTROL=control, TUX_CONTROLLER=str(HERE / 'session.py'),
+                       HYPRLAND_NO_SD_VARS='1', HYPRLAND_NO_SD_TARGET='1', HYPRLAND_NO_SD_NOTIFY='1',
+                       XDG_SESSION_TYPE='wayland', XDG_SESSION_DESKTOP='Tuxintosh',
+                       XDG_CURRENT_DESKTOP='Hyprland', XDG_CONFIG_HOME=run + '/config',
+                       XDG_STATE_HOME=run + '/state')
+            for k in ('XDG_CONFIG_HOME', 'XDG_STATE_HOME'):
+                Path(env[k]).mkdir(mode=0o700)
+            # No imports into a pre-existing user systemd or D-Bus environment.
+            # The package inherits the ordinary Linux configuration via Controller.
+            layout = runpy.run_path(str(HERE / 'displays.py'))['Layout'](run, record, configuration())
+            proc = subprocess.Popen(['/usr/bin/start-hyprland', '--', '--config', layout.path], env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            mgr = None
+            deadline = time.monotonic() + 45
+            record('Starting isolated compositor')
+            try:
+                while proc.poll() is None and not stop_requested:
+                    k, info = read_event(chan)
+                    if k == 'ready' and info.get('WAYLAND_DISPLAY') and info.get('HYPRLAND_INSTANCE_SIGNATURE'):
+                        # A config reload may replay a ready notification. A
+                        # fresh instance, in contrast, has lost the guest windows.
+                        if mgr and info['HYPRLAND_INSTANCE_SIGNATURE'] == mgr.env.get('HYPRLAND_INSTANCE_SIGNATURE'):
+                            continue
+                        if mgr:  # compositor watchdog restarted
+                            mgr.leave()
+                            break
+                        guest = dict(os.environ, XDG_CURRENT_DESKTOP='Hyprland',
+                                     XDG_SESSION_TYPE='wayland', XDG_SESSION_DESKTOP='Tuxintosh')
+                        guest.update(info)
+                        layout.env = guest
+                        mgr = Controller(guest, layout)
+                        record('Compositor ready')
+                    elif mgr and k == 'outputs':
+                        layout.restore()
+                    elif mgr and k:
+                        mgr.on_command(k)
+                    if mgr:
+                        mgr.tick()
+                        if mgr.done:
+                            break
+                    elif time.monotonic() > deadline:
+                        record('Compositor startup timed out')
+                        break
+            finally:
+                if mgr:
+                    mgr.leave()
+                    end = time.monotonic() + 134
+                    while mgr.boot and time.monotonic() < end:
+                        mgr.tick()
+                        time.sleep(.25)
+                    mgr.display.close()
+                    if proc.poll() is None:
+                        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                            layout.ctl('dispatch', 'hl.dsp.exit()')
+                            proc.wait(5)
+                stop(proc)
+                record('Ended login session')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -7,7 +7,7 @@
 #include "hal_abi.h"
 
 enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjVolume = 4, kObjMute = 5, kObjInput = 6, kObjMic = 7 };
-enum { kSpeaker, kInput, kDeviceCount };
+enum { kSpeaker, kInput, kFirstNamedInput, kDeviceCount = kFirstNamedInput + 16 };
 
 #define kMicUID CFSTR("ApfelkernMicrophone")
 #define kDeviceUID CFSTR("Speaker")
@@ -60,9 +60,48 @@ static const AudioStreamBasicDescription kInputFormat = {
 // serializes this device's IO cycles between StartIO and StopIO. No waits,
 // allocation, or logging on the real-time thread.
 enum { kPacketFrames = 480, kDontWait = 0x80 };
-static int gMic = -1;
-static Float32 gPacket[kPacketFrames];
-static UInt32 gNext, gEnd, gUntilPing;
+// One socket, FIFO and clock per input. A client selecting two devices
+// must never drain, replace or retain a packet from a different source.
+typedef struct {
+  int fd;
+  Float32 samples[kPacketFrames];
+  UInt32 next, end, untilPing;
+} InputState;
+static InputState gInput[kDeviceCount];
+typedef struct { char uid[32], label[128]; } InputInfo;
+_Static_assert(sizeof(InputInfo)==160, "microphone list record");
+static InputInfo gInfo[kDeviceCount];
+static AudioObjectID kDevices[kDeviceCount] = {kObjDevice,kObjInput};
+static UInt32 gDeviceCount = kFirstNamedInput;
+static void inventory(void) {
+  int fd=open("/Library/Application Support/Apfelkern/mic-list.bin",
+              O_CLOEXEC | 0x100 /* O_NOFOLLOW */ | 4 /* O_NONBLOCK */);
+  gDeviceCount=kFirstNamedInput;
+  if(fd<0)return;
+  while(gDeviceCount<kDeviceCount) {
+    InputInfo* info=&gInfo[gDeviceCount];
+    if(read(fd,info,sizeof *info)!=sizeof *info || !info->label[0] || info->label[127] ||
+       info->uid[31] || info->uid[0]!='M')break;
+    CFStringRef label=CFStringCreateWithCString(NULL,info->label,0x08000100);
+    if(!label)break;
+    CFRelease(label);
+    kDevices[gDeviceCount]=kObjInput+2*(gDeviceCount-kInput);
+    gBufferFrames[gDeviceCount]=kDefaultBufferFrames;
+    ++gDeviceCount;
+  }
+  close(fd);
+}
+static int input_index(AudioObjectID object) {
+  if(object<kObjInput || (object-kObjInput)/2>=gDeviceCount-kInput)return -1;
+  return kInput+(int)((object-kObjInput)/2);
+}
+static int device_index(AudioObjectID device) {
+  if(device==kObjDevice)return kSpeaker;
+  return (device&1) ? -1 : input_index(device);
+}
+static CFStringRef mic_uid(int index) {
+  return index==kInput ? kMicUID : CFStringCreateWithCString(NULL,gInfo[index].uid,0x08000100);
+}
 
 static int open_input(void) {
   static const struct { unsigned char size, family; char path[104]; } addr =
@@ -79,25 +118,28 @@ static int open_input(void) {
   return fd;
 }
 
-static void read_input(Float32* dst, UInt32 frames) {
+static void read_input(int index, Float32* dst, UInt32 frames) {
+  InputState* mic=&gInput[index];
   if (!dst || !frames) return;
-  if (gMic >= 0) {
-    if (!gUntilPing) {
-      if (send(gMic, "R", 1, kDontWait) == 1) gUntilPing = 4800;
+  if (mic->fd >= 0) {
+    if (!mic->untilPing) {
+      const char* request=index==kInput ? "R" : gInfo[index].uid;
+      const int length=index==kInput ? 1 : 32;
+      if(send(mic->fd,request,length,kDontWait)==length)mic->untilPing=4800;
     }
-    gUntilPing = gUntilPing > frames ? gUntilPing - frames : 0;
+    mic->untilPing = mic->untilPing > frames ? mic->untilPing - frames : 0;
     while (frames) {
-      if (gNext == gEnd) {
-        long n = recv(gMic, gPacket, sizeof gPacket, kDontWait);
+      if (mic->next == mic->end) {
+        long n = recv(mic->fd, mic->samples, sizeof mic->samples, kDontWait);
         if (n <= 0 || n % 4) break;
-        gNext = 0;
-        gEnd = (UInt32)n / 4;
+        mic->next = 0;
+        mic->end = (UInt32)n / 4;
       }
-      UInt32 count = gEnd - gNext;
+      UInt32 count = mic->end - mic->next;
       if (count > frames) count = frames;
-      memcpy(dst, gPacket + gNext, count * sizeof(Float32));
+      memcpy(dst, mic->samples + mic->next, count * sizeof(Float32));
       dst += count;
-      gNext += count;
+      mic->next += count;
       frames -= count;
     }
   }
@@ -198,20 +240,20 @@ static OSStatus put_array(const void* items, UInt32 count, UInt32 item_size, UIn
 static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress* a, UInt32 qualifierSize,
                          const void* qualifier, UInt32 inSize, UInt32* outSize, void* out) {
   const bool output_side = a->mScope == kAudioObjectPropertyScopeGlobal || a->mScope == kAudioObjectPropertyScopeOutput;
-  static const AudioObjectID kDevices[kDeviceCount] = {kObjDevice, kObjInput};
-  const UInt32 count = kDeviceCount;
-  const bool input = object == kObjInput || object == kObjMic;
+  const UInt32 count=gDeviceCount;
+  const int slot=input_index(object);
+  const bool input=slot>=kInput;
+  const AudioObjectID role=input ? ((object&1) ? kObjMic : kObjInput) : object;
   static const AudioObjectID kOwned[3] = {kObjStream, kObjVolume, kObjMute};
   static const AudioObjectID kControls[2] = {kObjVolume, kObjMute};
-  const int index = input ? kInput : kSpeaker;
-  const CFStringRef uid = input ? kMicUID : kDeviceUID;
+  const int index = input ? slot : kSpeaker;
   const AudioStreamBasicDescription* format = input ? &kInputFormat : &kFormat;
   const UInt32 channels = format->mChannelsPerFrame;
   const AudioObjectID device[1] = {kDevices[index]};
-  const AudioObjectID stream[1] = {input ? kObjMic : kObjStream};
+  const AudioObjectID stream[1] = {input ? kDevices[index]+1 : kObjStream};
   const bool present = input ? a->mScope == kAudioObjectPropertyScopeInput || a->mScope == kAudioObjectPropertyScopeGlobal
                              : output_side;
-  switch (object) {
+  switch (role) {
     case kObjPlugIn:
       switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
@@ -227,7 +269,11 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
           CFStringRef wanted = qualifierSize == sizeof(CFStringRef) && qualifier ? *(CFStringRef*)qualifier : NULL;
           AudioObjectID found = kAudioObjectUnknown;
           if (wanted && CFEqual(wanted, kDeviceUID)) found = kObjDevice;
-          if (wanted && CFEqual(wanted, kMicUID)) found = kObjInput;
+          for(UInt32 i=kInput; wanted && i<count && !found; ++i) {
+            CFStringRef u=mic_uid((int)i);
+            if(u && CFEqual(wanted,u))found=kDevices[i];
+            if(u && i!=kInput)CFRelease(u);
+          }
           PUT(AudioObjectID, found);
         }
         case kAudioPlugInPropertyResourceBundle: PUT(CFStringRef, CFSTR(""));
@@ -247,9 +293,10 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioDeviceClassID);
         case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjPlugIn);
-        case kAudioObjectPropertyName: PUT(CFStringRef, input ? CFSTR("Logitech PRO X (Linux)") : CFSTR("Apfelkern Speakers"));
+        case kAudioObjectPropertyName: PUT(CFStringRef, !input ? CFSTR("Apfelkern Speakers") :
+          index==kInput ? CFSTR("Linux Default Input") : CFStringCreateWithCString(NULL,gInfo[index].label,0x08000100));
         case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("Apfelkern"));
-        case kAudioDevicePropertyDeviceUID: PUT(CFStringRef, uid);
+        case kAudioDevicePropertyDeviceUID: PUT(CFStringRef, input ? mic_uid(index) : kDeviceUID);
         case kAudioDevicePropertyModelUID: PUT(CFStringRef, input ? CFSTR("ApfelkernInput") : CFSTR("ApfelkernAudio"));
         case kAudioDevicePropertyTransportType: PUT(UInt32, kAudioDeviceTransportTypeBuiltIn);
         case kAudioDevicePropertyRelatedDevices: return put_array(device, 1, sizeof(AudioObjectID), inSize, outSize, out);
@@ -411,9 +458,9 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 }
 
 static bool settable(AudioObjectID object, AudioObjectPropertySelector selector) {
-  if (object == kObjDevice || object == kObjInput)
+  if (device_index(object)>=0)
     return selector == kAudioDevicePropertyNominalSampleRate || selector == kAudioDevicePropertyBufferFrameSize;
-  if (object == kObjStream || object == kObjMic)
+  if (object == kObjStream || ((object&1) && input_index(object)>=kInput))
     return selector == kAudioStreamPropertyIsActive || selector == kAudioStreamPropertyVirtualFormat ||
            selector == kAudioStreamPropertyPhysicalFormat;
   if (object == kObjVolume)
@@ -467,7 +514,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       if (frames > kMaxBufferFrames) frames = kMaxBufferFrames;
       bool changed = false;
       pthread_mutex_lock(&gLock);
-      int index = object == kObjInput ? kInput : kSpeaker;
+      int index = device_index(object);
       if (gBufferFrames[index] != frames) {
         gBufferFrames[index] = frames;
         changed = true;
@@ -501,7 +548,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
     default: {  // the stream's format: there is one
       if (inDataSize != sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
       const AudioStreamBasicDescription* f = inData;
-      const AudioStreamBasicDescription* own = object == kObjMic ? &kInputFormat : &kFormat;
+      const AudioStreamBasicDescription* own = input_index(object)>=kInput ? &kInputFormat : &kFormat;
       bool same = f->mSampleRate == own->mSampleRate && f->mFormatID == own->mFormatID &&
                   f->mFormatFlags == own->mFormatFlags && f->mChannelsPerFrame == own->mChannelsPerFrame &&
                   f->mBitsPerChannel == own->mBitsPerChannel;
@@ -528,6 +575,7 @@ static ULONG Release(void* driver) {
 
 static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef host) {
   gHost = host;
+  inventory();
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
   gHostTicksPerFrame = (1e9 / kSampleRate) * tb.denom / tb.numer;
@@ -568,10 +616,6 @@ static OSStatus AbortDeviceConfigurationChange(AudioServerPlugInDriverRef driver
   return kAudioHardwareNoError;
 }
 
-static int device_index(AudioObjectID device) {
-  return device == kObjDevice ? kSpeaker : device == kObjInput ? kInput : -1;
-}
-
 static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client) {
   const int i = device_index(device);
   if (i < 0) return kAudioHardwareBadObjectError;
@@ -580,9 +624,13 @@ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device,
 #ifdef APFELKERN_AUDIO_DIAGNOSTICS
     gMixState = 0;
 #endif
-    if (i == kInput) {
-      gNext = gEnd = gUntilPing = 0;
-      gMic = open_input();
+    if (i >= kInput) {
+      memset(&gInput[i],0,sizeof gInput[i]); gInput[i].fd=open_input();
+      if(gInput[i].fd<0) {
+        --gIOClients[i];
+        pthread_mutex_unlock(&gLock);
+        return kAudioHardwareIllegalOperationError;
+      }
     }
     gPeriods[i] = 0;
     gAnchorHostTime[i] = mach_absolute_time();
@@ -595,10 +643,10 @@ static OSStatus StopIO(AudioServerPlugInDriverRef driver, AudioObjectID device, 
   const int i = device_index(device);
   if (i < 0) return kAudioHardwareBadObjectError;
   pthread_mutex_lock(&gLock);
-  if (gIOClients[i] && --gIOClients[i] == 0 && i == kInput) {
-    if (gMic >= 0) close(gMic);
-    gMic = -1;
-    memset(gPacket, 0, sizeof gPacket);
+  if (gIOClients[i] && --gIOClients[i] == 0 && i >= kInput) {
+    if(gInput[i].fd>=0)close(gInput[i].fd);
+    memset(&gInput[i],0,sizeof gInput[i]);
+    gInput[i].fd=-1;
   }
   pthread_mutex_unlock(&gLock);
   return kAudioHardwareNoError;
@@ -629,7 +677,7 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectI
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client,
                                   UInt32 operation, Boolean* outWillDo, Boolean* outWillDoInPlace) {
   *outWillDo = (device == kObjDevice && operation == kAudioServerPlugInIOOperationWriteMix) ||
-               (device == kObjInput && operation == kAudioServerPlugInIOOperationReadInput);
+               (device_index(device)>=kInput && operation == kAudioServerPlugInIOOperationReadInput);
 #ifdef APFELKERN_AUDIO_DIAGNOSTICS
   if (device == kObjDevice && (operation == 'pout' || operation == 'pmix')) *outWillDo = true;
 #endif
@@ -646,9 +694,11 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef driver, AudioObjectI
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, AudioObjectID stream,
                               UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo* cycle,
                               void* mainBuffer, void* secondaryBuffer) {
-  if (device == kObjInput) {
-    if (operation == kAudioServerPlugInIOOperationReadInput && stream == kObjMic)
-      read_input(mainBuffer, frames);
+  const int i=device_index(device);
+  if(i<0)return kAudioHardwareBadObjectError;
+  if(i>=kInput) {
+    if(operation==kAudioServerPlugInIOOperationReadInput && stream==device+1)
+      read_input(i,mainBuffer,frames);
     return kAudioHardwareNoError;
   }
 #ifdef APFELKERN_AUDIO_DIAGNOSTICS

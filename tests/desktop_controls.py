@@ -119,7 +119,8 @@ def run(exe, finish):
                     def keys():
                         return [(a, b) for kind, page, a, b, _ in read() if kind == b"IDKY" and page == 7]
 
-                    assert not grabbed()
+                    time.sleep(.25)
+                    assert grabbed(), "initial auto capture"
                     assert "performance t_ms" not in log.read_text()
                     initial = read()
                     assert (b"IDBX", 0, int.from_bytes(b"IDRM", "little"), 0, 0) in initial, initial
@@ -127,50 +128,54 @@ def run(exe, finish):
                     if supports:
                         conn.sendall(struct.pack("<4sIII",b"IDRM",1,0,0))
                         sync()
-                    key("F6")
-                    assert grabbed(), "F6 failed to grab"
-                    assert keys() == []
-                    request = guest / "Users/darwin/Library/Caches/Apfelkern/open-spotlight"
-                    for name, usage in (("Super_L", 227), ("Super_R", 231)):
-                        key(name, 1)
-                        assert not request.exists()
-                        key(name, 0)
-                        time.sleep(.13)
+                    mission = [(224, 1), (82, 1), (82, 0), (224, 0)]  # Control-Up
+                    def burst(*names):
+                        for symbol in names:
+                            code = x.XKeysymToKeycode(d, x.XStringToKeysym(symbol.encode()))
+                            assert code
+                            for flag in (1, 0):
+                                test.XTestFakeKeyEvent(d, code, flag, 0)
+                        sync()
+                        time.sleep(.12)
+                        return keys()
+
+                    for super_name, usage in (("Super_L", 227), ("Super_R", 231)):
+                        key(super_name, 1)
+                        assert keys() == [(usage, 1)]
+                        key(super_name, 0)
+                        time.sleep(.14)
                         events = keys()
-                        assert events == [(usage, 1), (44, 1), (44, 0), (usage, 0)], events
-                        assert not request.exists()
-                    # Right-Super must still behave as Command in a chord, and
-                    # a real Command-Space must generate just one activation.
-                    for symbol,code in (("v",25),("space",44)):
-                        key("Super_R", 1)
-                        key(symbol)
-                        key("Super_R", 0)
-                        events=keys()
-                        assert events==[(231,1),(code,1),(code,0),(231,0)],events
-                    # A tap followed immediately by typing cannot leak a
-                    # synthesized modifier into the user's next key.
-                    for symbol in ("Super_L","a"):
-                        code=x.XKeysymToKeycode(d,x.XStringToKeysym(symbol.encode()))
-                        for flag in (1,0):test.XTestFakeKeyEvent(d,code,flag,0)
-                    sync()
-                    events=keys()
-                    assert events==[(227,1),(44,1),(44,0),(227,0),(4,1),(4,0)], events
-                    # Releasing capture in the middle of a very fast tap
-                    # must leave no delayed Space or held Command events.
-                    for symbol in ("Super_R","F6"):
-                        code=x.XKeysymToKeycode(d,x.XStringToKeysym(symbol.encode()))
-                        for flag in (1,0):test.XTestFakeKeyEvent(d,code,flag,0)
-                    sync()
-                    assert not grabbed()
-                    assert keys()==[(231,1),(231,0)]
-                    key("F6")
-                    assert grabbed() and keys()==[]
+                        assert events == [(usage, 0)] + mission, events
+                        for symbol, code in (("c", 6), ("v", 25), ("space", 44)):
+                            key(super_name, 1)
+                            key(symbol)
+                            key(super_name, 0)
+                            events = keys()
+                            assert events == [(usage, 1), (code, 1), (code, 0), (usage, 0)], events
+                    # Drain any in-flight synthetic chord before unrelated typing.
+                    events = burst("Super_L", "a")
+                    assert events == [(227, 1), (227, 0)] + mission + [(4, 1), (4, 0)], events
+                    events = burst("Super_R", "F6")
+                    assert events == [(231, 1), (231, 0), (63, 1), (63, 0)], events
                     key("Super_L", 1)
-                    key("c")
+                    time.sleep(.76)
                     key("Super_L", 0)
                     events = keys()
-                    assert events == [(227, 1), (6, 1), (6, 0), (227, 0)], events
-                    assert not request.exists()
+                    assert events == [(227, 1), (227, 0)], events
+                    # A Command-scroll is a chord too.
+                    key("Super_R", 1)
+                    for state in (1, 0):
+                        test.XTestFakeButtonEvent(d, 4, state, 0)
+                    sync()
+                    key("Super_R", 0)
+                    events = keys()
+                    assert events == [(231, 1), (231, 0)], events
+                    print("PASS both Super taps -> Control-Up, Cmd-Space once, Cmd-C/V, fast typing, F6 cancellation, hold and wheel", flush=True)
+                    def hold_to_release():
+                        key("F6", 1)
+                        time.sleep(10.25)
+                        key("F6", 0)
+                        assert not grabbed()
                     key("F5")
                     time.sleep(1.1)
                     assert "performance t_ms" in log.read_text()
@@ -218,7 +223,7 @@ def run(exe, finish):
                         time.sleep(.85)
                         motion(-6,-4,0)
                         button(1,1,1)
-                        key("F6")
+                        hold_to_release()
                         assert mouse() == [(b"IDRM",0.,0.,0)]
                         test.XTestFakeButtonEvent(d,1,0,0)
                         test.XTestFakeMotionEvent(d,0,444,375,0)
@@ -237,12 +242,10 @@ def run(exe, finish):
                         data = [row[3] for row in result]
                         assert 1 in data and data[-1] == 0, data
                     print("PASS relative HID beyond edges, button masks, toggle and lease" if supports else "PASS absolute fallback with an older kernel")
-                    key("F6")
-                    assert not grabbed(), "F6 failed to release"
+                    hold_to_release()
                     assert not keys()
                     key("Super_L")
-                    assert not request.exists()
-                    assert not any(code==44 for code,state in keys())
+                    assert not any(code in (44, 82) for code, state in keys())
                     key("F6")
                     assert grabbed()
                     key("Shift_L", 1)
@@ -263,7 +266,7 @@ def run(exe, finish):
                         print("PASS focus loss released held mouse and keyboard")
                     x.XSetInputFocus(d, win, 2, 0)
                     sync()
-                    key("F6")
+                    time.sleep(.25)
                     assert grabbed()
                     event = Message()
                     event.type, event.format, event.window = 33, 32, win.value
@@ -278,7 +281,7 @@ def run(exe, finish):
                     assert (tmp / "proof").read_text().strip() == "confirmed"
                     assert (tmp / "starts").read_text().splitlines() == ["start"]
                     assert "launchd exit " + str(ord(finish)) in log.read_text()
-                    print("Passed X11 grabs, both Super taps, native Cmd-Space, fast follow-up typing, F6 cancellation, Cmd+C/V, real Cmd-Space, pointer, F5, focus loss and close, exit", finish)
+                    print("Passed X11 grabs, both Super taps for Mission Control, fast follow-up typing, F6 cancellation, Cmd+C/V, real Cmd-Space, pointer, F5, focus loss and close, exit", finish)
             except BaseException:
                 print(log.read_text(), file=sys.stderr)
                 raise

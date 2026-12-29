@@ -17,9 +17,19 @@ struct Key {
 };
 static QList<Key> forwarded;
 static QList<QPointF> wheelTurns;
+struct DesktopPoint {
+  bool right;
+  QSize panel;
+  QPointF position;
+  quint32 buttons;
+};
+static QList<DesktopPoint> desktopPoints;
 PanelLink::PanelLink(QObject* parent) : QObject(parent) {}
 void PanelLink::sendKey(quint32 page, quint32 usage, bool down) { forwarded.append({page, usage, down}); }
 void PanelLink::sendPointer(float, float, quint32) {}
+void PanelLink::sendDesktopPointer(bool right, QSize panel, float x, float y, quint32 buttons) {
+  desktopPoints.append({right, panel, {x, y}, buttons});
+}
 void PanelLink::sendRelative(float, float, quint32) { QFAIL("Offscreen test has no relative input connection"); }
 void PanelLink::sendWheel(float vertical, float horizontal) {
   wheelTurns.append(QPointF(horizontal, vertical));
@@ -69,6 +79,48 @@ struct Fixture {
 class PanelInputTest : public QObject {
   Q_OBJECT
  private slots:
+  void dragBetweenDisplays() {
+    Fixture f;
+    QWidget second;
+    PanelView right(&f.link, false, &second, &f.view);
+    second.resize(f.host.size());
+    second.move(f.host.x() + f.host.width(), f.host.y());
+    right.setGeometry(second.rect());
+    second.show();
+    QApplication::setActiveWindow(&f.host);
+    f.view.setFrame(picture());
+    right.setFrame(picture());
+    QApplication::processEvents();
+
+    // During a drag Qt sends the entire sequence to the window of the press.
+    auto send = [&](QEvent::Type type, PanelView& target, Qt::MouseButtons buttons) {
+      const QPoint global = target.mapToGlobal(QPoint(240, 180));
+      QMouseEvent event(type, f.view.mapFromGlobal(global), global,
+                        type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                        buttons, Qt::NoModifier);
+      QApplication::sendEvent(&f.view, &event);
+    };
+    desktopPoints.clear();
+    send(QEvent::MouseButtonPress, f.view, Qt::LeftButton);
+    send(QEvent::MouseMove, right, Qt::LeftButton);
+    send(QEvent::MouseButtonRelease, right, Qt::NoButton);
+    QCOMPARE(desktopPoints.size(), 3);
+    for (int i = 0; i < 3; ++i) {
+      const auto& point = desktopPoints.at(i);
+      QCOMPARE(point.right, i != 0);
+      QCOMPARE(point.panel, QSize(400, 200));
+      QCOMPARE(point.position, QPointF(0.5, 0.5));
+      QCOMPARE(point.buttons, i == 2 ? 0u : 1u);
+    }
+    QTest::keyClick(&f.view, Qt::Key_F5);
+    auto* firstLabel = f.view.findChild<QLabel*>();
+    auto* secondLabel = right.findChild<QLabel*>();
+    QVERIFY(firstLabel && secondLabel && firstLabel->isVisible() && secondLabel->isVisible());
+    QTest::keyClick(&right, Qt::Key_F5);
+    QVERIFY(firstLabel->isHidden() && secondLabel->isHidden());
+    QVERIFY(forwarded.isEmpty());
+  }
+
   void wheelWithoutPointerMotion() {
     Fixture f;
     f.view.setFrame(picture());

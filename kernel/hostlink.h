@@ -80,6 +80,7 @@
 namespace idroid::hostlink {
 
 inline constexpr int kDefaultPort = 27042;
+extern bool g_dual_panel;  // TUX_DUAL_DISPLAY=1, read once in the dedicated session.
 extern bool g_unpaced;  // Apfelkern: no artificial wait in the native panel or display pipe.
 extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
@@ -218,10 +219,10 @@ struct PanelVBlank {
     rate = hz;
   }
 };
-void set_scanout(bool (*lock)(Picture*), void (*unlock)());
+void set_scanout(bool (*lock)(Picture*, unsigned), void (*unlock)(), unsigned head = 0);
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
-void changed(bool shown_by_host = false);
+void changed(bool shown_by_host = false, unsigned head = 0);
 
 // Opens the speaker (kAudioDevice in devfs): the descriptor the guest writes to, with
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.

@@ -38,7 +38,7 @@ ConfigurationDialog::ConfigurationDialog(const Configuration& c, const QString& 
   rootState_ = new QLabel(system);
   rootState_->setWordWrap(true);
   systemForm->addRow(QString(), rootState_);
-  clipboard_ = new QCheckBox(tr("Share the text of the clipboard with the system"), system);
+  clipboard_ = new QCheckBox(tr("Share clipboard text, images and files with macOS"), system);
   clipboard_->setChecked(c.clipboard);
   systemForm->addRow(QString(), clipboard_);
   share_ = new QLineEdit(c.share, system);

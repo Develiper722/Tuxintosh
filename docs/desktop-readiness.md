@@ -20,11 +20,11 @@ The goal is a Linux desktop environment (DE) that can replace a regular desktop 
 - [ ] **Repeatable installation.** Verify the complete build, install, update and rollback from a clean checkout on another machine.
 - [ ] **Window management.** Pass a repeatable test of multiple windows, child dialogs, menus, focus, minimization, full screen and restoration across Mac and Linux apps.
 - [ ] **Input and games.** Verify relative mouse movement, keyboard handoff, controller input, focus loss and sustained gameplay in representative games.
-- [ ] **Displays.** Handle multiple monitors, scaling changes and display hotplug without losing windows or input.
+- [ ] **Displays.** Two matching displays can start side by side. Verify scaling changes and live hotplug without losing windows or input.
 - [ ] **Cross-app workflows.** Support clipboard and drag-and-drop for text, images and files in both directions, including file pickers.
 - [ ] **Calls and sharing.** Verify a complete call with microphone, camera and screen sharing, including permission and device changes.
 - [ ] **Daily stability.** Complete two full work sessions with bounded memory and disk usage. Verify sleep, resume, crash recovery and shutdown without document loss.
-- [ ] **Standalone login.** Start from a Linux display manager, integrate system notifications and power controls, lock and unlock, then sign out cleanly. This is a later phase. The current app stays inside the existing Linux session.
+- [ ] **Standalone login.** The [separate login](session.md) now includes startup, recovery and sign-out. Full qualification still requires system notifications, power controls, lock and unlock, and repeatable clean logout.
 
 ## Updating the score
 

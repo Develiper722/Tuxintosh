@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run a click-to-lock and scroll test on a new, private, software-only display."""
+import os
+import runpy
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+Satellite = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'satellite.py'))['Satellite']
+
+
+def stop(proc, grace=1):
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=1)
+
+
+def run(out, fixture, base, host):
+    env = dict(PATH='/usr/bin:/bin', HOME=str(base), XDG_RUNTIME_DIR=str(base),
+               TUX_SESSION_DIR=str(base), QT_QPA_PLATFORM='offscreen',
+               APFELKERN_SHM_ONLY='1', __GL_SHADER_DISK_CACHE='0',
+               LIBGL_ALWAYS_SOFTWARE='1', MESA_SHADER_CACHE_DISABLE='true')
+    host.bind(str(base / 'capture.sock'))
+    host.settimeout(.35)
+    server = client = satellite = None
+    events = base / 'events'
+
+    def lines():
+        return events.read_text().splitlines() if events.exists() else []
+
+    def wait(predicate, detail):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            for p in (server, satellite and satellite.process, client):
+                if p and p.poll() is not None:
+                    raise RuntimeError((p.args[0], p.returncode))
+            time.sleep(.01)
+        raise AssertionError((detail, lines()))
+
+    try:
+        server = subprocess.Popen([out / 'apfelkern-wayland', base], env=env)
+        wait(lambda: (base / 'apfelkern-0').is_socket(), 'private Wayland socket')
+        satellite = Satellite(out / 'xwayland-satellite', env)
+        assert satellite.listener and int(satellite.display[1:]) >= 10000
+        with events.open('wb') as log:
+            client = subprocess.Popen([fixture, satellite.display],
+                                      env=dict(env, DISPLAY=satellite.display), stdout=log)
+        wait(lambda: satellite.poll() or satellite.process, 'private Satellite')
+        wait(lambda: (base / 'win-1.json').is_file(), 'fixture window')
+        with (base / 'input/events').open('wb', buffering=0) as pipe:
+            def send(*ops):
+                pipe.write(''.join(f'1 {op}\n' for op in ops).encode())
+
+            send('focus 1', 'move 200 170')
+            wait(lambda: 'focus 1' in lines() and 'enter' in lines(), 'initial focus')
+            send('button 272 1 200 170')
+            wait(lambda: 'grabbed' in lines(), 'XGrabPointer')
+            # Xwayland can briefly confine first, then replace it with a lock.
+            # Wait for a renewed request from the same surface before motion.
+            confirmations = 0
+            for _ in range(12):
+                try:
+                    msg, addr = host.recvfrom(128)
+                except socket.timeout:
+                    continue
+                if msg == f'UNLOCK {server.pid} 1'.encode():
+                    confirmations = 0
+                if msg == f'LOCK {server.pid} 1'.encode():
+                    host.sendto(b'ACTIVE 1', addr)
+                    confirmations += 1
+                    if confirmations == 2:
+                        break
+            else:
+                raise AssertionError('No sustained request for F6 capture')
+            # No other pointer events between deltas. A v4 parent never
+            # supplies a wl_pointer.frame that would flush Xwayland for us.
+            x, y = 180, 120
+            for n in range(1, 6):
+                host.sendto(f'REL 1 {n} -{n+1}'.encode(), addr)
+                x, y = x + n, y - n - 1
+                raw = f' 0={n}.000 1=-{n+1}.000'
+                wait(lambda: any(s.startswith('raw ') and s.endswith(raw) for s in lines())
+                     and f'motion {x} {y}' in lines(), f'XI2 relative delta {n} before a wheel')
+                host.sendto(b'ACTIVE 1', addr)
+            send('scroll 0 1 200 170')
+            wait(lambda: 'button 4 0' in lines(), 'wheel during lock')
+            send('button 272 0 200 170')
+            wait(lambda: 'ungrabbed' in lines(), 'XUngrabPointer')
+            send('move 240 175', 'scroll 0 -1 240 175')
+            wait(lambda: 'button 5 0' in lines(), 'wheel after release')
+            send('button 273 1 240 175', 'button 273 0 240 175')
+            wait(lambda: 'button 3 0' in lines(), 'right click after release')
+            before_blur = len(lines())
+            send('focus 0')
+            wait(lambda: 'focus 0' in lines()[before_blur:] and 'leave' in lines()[before_blur:], 'blur')
+            send('focus 1', 'scroll 0 1 240 175')
+            wait(lambda: lines().count('focus 1') >= 2 and lines().count('button 4 0') == 2,
+                 'stationary scroll after focus returns')
+            assert [s for s in lines() if s.startswith('button ')] == [
+                f'button {button} {state}' for button, state in
+                ((1, 1), (4, 1), (4, 0), (1, 0), (5, 1), (5, 0),
+                 (3, 1), (3, 0), (4, 1), (4, 0))], lines()
+            print('PASS X11 click capture, 5 isolated XI2 deltas, wheel during lock, '
+                  'release, right click, refocus and stationary wheel')
+    finally:
+        stop(client)
+        if satellite:
+            satellite.close(stop)
+        stop(server)
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix='tux-grab-') as temp, \
+            socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        run(Path(sys.argv[1]), Path(sys.argv[2]), Path(temp), sock)

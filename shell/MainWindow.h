@@ -4,6 +4,7 @@
 #pragma once
 #include <QFile>
 #include <QMainWindow>
+#include <memory>
 
 #include "SetupAssistant.h"
 #include <QProcess>
@@ -38,6 +39,7 @@ struct Options {
   bool panelFixed = false;
   bool refreshFixed = false;
   bool fullscreen = false;
+  bool dual = false;
   bool shutdownOnClose = false;
   bool performanceOverlay = false;
   bool unpaced = false;
@@ -54,6 +56,7 @@ class MainWindow : public QMainWindow {
  public:
   explicit MainWindow(const Options& options);
   ~MainWindow() override;
+  QMainWindow* rightWindow() const { return rightWindow_.get(); }
   void startKernel();
   void stopKernel();
   void configure();
@@ -67,6 +70,7 @@ class MainWindow : public QMainWindow {
 
  protected:
   void closeEvent(QCloseEvent* event) override;
+  bool eventFilter(QObject* object, QEvent* event) override;
 
  private:
   void checkShutdown();
@@ -84,6 +88,9 @@ class MainWindow : public QMainWindow {
   ClipboardShare* clipboard_;
   PanelLink* link_;
   PanelView* view_;
+  // Independent top-level (no transient parent), owned by this boot.
+  std::unique_ptr<QMainWindow> rightWindow_;
+  PanelView* rightView_ = nullptr;
   QPlainTextEdit* log_;
   QLabel* state_;
   QLabel* installText_;        // the status bar while an application is installed

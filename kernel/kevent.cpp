@@ -4,6 +4,10 @@
 #include "arch/x86_64/memory_pressure.h"  // Apfelkern: host warning and recovery
 #include "arch/x86_64/vnode_watch.h"  // Apfelkern: inode change notifications
 
+#if defined(__ANDROID__) && defined(__x86_64__)
+#include <malloc.h>
+#include "identity.h"
+#endif
 #include <fcntl.h>
 #include <pthread.h>
 #include <poll.h>
@@ -719,6 +723,12 @@ void wl_watchdog() {
 }
 
 void* timer_main(void*) {
+#if defined(__ANDROID__) && defined(__x86_64__) && defined(M_PURGE)
+  // Mac startup creates temporary host-side buffers while mapping images
+  // and registering ports. Purge only unused bionic heap pages once, on
+  // an existing watchdog tick, with no event or IPC lock held.
+  int startup_ticks = identity::mac() ? 3 : 0;
+#endif
   uint64_t watchdog_at = 0;
   uint64_t network_at = 0;
   while (true) {
@@ -760,6 +770,13 @@ void* timer_main(void*) {
       }
       if (now >= watchdog_at) {
         wl_watchdog();
+#if defined(__ANDROID__) && defined(__x86_64__) && defined(M_PURGE)
+        if (startup_ticks && --startup_ticks == 0) {
+          const int saved = errno;
+          (void)mallopt(M_PURGE, 0);
+          errno = saved;
+        }
+#endif
         watchdog_at = commpage::absolute_time() + sec;
       }
       if (next == UINT64_MAX || next > watchdog_at) next = watchdog_at;

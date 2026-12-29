@@ -2,7 +2,7 @@
 
 // Code signatures of guest executables: the identifier, team ID and entitlements from the
 // Mach-O's embedded signature (LC_CODE_SIGNATURE superblob), for csops. Nothing is
-// verified; the firmware's binaries are all platform binaries.
+// verified here. A bundle on a writable volume is not a platform binary.
 #include <fcntl.h>
 #include <sys/stat.h>  // Apfelkern: image measurement
 #include <unistd.h>
@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 
 #include "darwin.h"
 #include "loader.h"
@@ -24,6 +25,23 @@ namespace idroid::trap {
 namespace {
 
 namespace d = idroid::darwin;
+
+// Distinguish an installed app (including nested helpers, translocated apps
+// and user-local updaters) from the immutable macOS image. Do not infer a
+// platform signature from an app's identifier, team ID or entitlements.
+// This only removes the legacy platform classification for app bundles.
+constexpr bool external_app(std::string_view path) {
+  if (path.find(".app/") == std::string_view::npos) return false;
+  if (path.find("/../") != std::string_view::npos) return true;
+  if (path.starts_with("/System/")) return path.starts_with("/System/Volumes/Data/");
+  if (path.starts_with("/usr/")) return path.starts_with("/usr/local/");
+  return !path.starts_with("/bin/") && !path.starts_with("/sbin/");
+}
+
+// XNU osfmk/kern/cs_blobs.h. CS_NO_UNTRUSTED_HELPERS (formerly
+// CS_DYLD_PLATFORM) describes the loader and is independent of this bit.
+constexpr uint32_t kPlatformBinary = 0x04000000u;
+constexpr uint32_t kCategoryPlatform = 1u, kCategoryNone = 10u;
 
 uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
 uint32_t le32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -296,10 +314,9 @@ Sys csops(Ctx&, const uint64_t* a) {
   char gpath[512];
   if (!proc::path_of(pid ? pid : proc::self_pid(), gpath, sizeof gpath)) return Sys::fail(d::ESRCH_);
   switch (ops) {
-    case 0: {  // STATUS: as a hardened, validated platform binary: CS_VALID, HARD, KILL,
-               // RESTRICT, ENFORCEMENT, REQUIRE_LV, ENTITLEMENTS_VALIDATED, DYLD_PLATFORM,
-               // PLATFORM_BINARY, SIGNED (daemons trust entitlements only when validated)
-      uint32_t flags = 0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x4000000 | 0x20000000;
+    case 0: {  // STATUS: keep the existing guest loader and enforcement flags.
+      uint32_t flags = 0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x20000000;
+      if (!external_app(gpath)) flags |= kPlatformBinary;
       if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &flags, 4);
       return Sys::ok();
     }
@@ -347,8 +364,10 @@ Sys csops(Ctx&, const uint64_t* a) {
       memcpy(reinterpret_cast<uint8_t*>(uaddr) + 8, id, idlen);
       return Sys::ok();
     }
-    case 17: {  // VALIDATION_CATEGORY: platform
-      uint32_t cat = 1;
+    case 17: {  // VALIDATION_CATEGORY
+      // No verified CMS category is available for a third-party app.
+      // Leave signature checks and consent decisions to the guest services.
+      uint32_t cat = external_app(gpath) ? kCategoryNone : kCategoryPlatform;
       if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &cat, 4);
       return Sys::ok();
     }

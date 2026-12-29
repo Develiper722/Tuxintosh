@@ -8,6 +8,8 @@
 #include <QAbstractNativeEventFilter>
 #include <QElapsedTimer>
 #include <QImage>
+#include <QPointer>
+#include <memory>
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
@@ -24,11 +26,11 @@ class QDropEvent;
 class PanelView : public QWidget, private QAbstractNativeEventFilter {
   Q_OBJECT
  public:
-  explicit PanelView(PanelLink* link, bool unpaced, QWidget* parent = nullptr);
+  explicit PanelView(PanelLink* link, bool unpaced, QWidget* parent = nullptr, PanelView* primary = nullptr);
   void setFrame(const QImage& image);
   void setPatch(QSize canvas, QRect area, QByteArrayView bytes);
   void setPower(bool on);
-  void setImmersive() { immersive_ = true; }
+  void setImmersive();
   void enablePerformanceOverlay() { setPerformanceOverlay(true); }
   void setTargetHz(quint32 hz) { targetHz_ = hz; }
   void clear();
@@ -75,19 +77,37 @@ class PanelView : public QWidget, private QAbstractNativeEventFilter {
   QLabel* overlay_ = nullptr;
   QTimer sampleTimer_;
   void captureNotice(const QString& text);
+  bool canCapture() const;
+  void requestCapture();
+  void acquireInput();
+  void startRelative();
+  void handleF6(QKeyEvent* event, bool down);
+  void finishHold();
+  static constexpr int unlockMs = 10000;
+  QTimer captureTimer_, holdTimer_;
+  QElapsedTimer f6Held_;
+  quint32 f6Scan_ = 0, f6Time_ = 0;
+  int grabAttempts_ = 0;
+  bool showGrabHint_ = true;
   HostCapture capture_;
-  RelativeInput relative_{[this]{return capture_.active() && on_ && isActiveWindow() && hasFocus();},[this]{releaseInput();}};
+  // Only the primary creates a capture socket and subscribes to XI2. Both
+  // views use that endpoint, with a single active grab on the focused view.
+  QPointer<PanelView> peer_;
+  bool secondary_ = false;
+  std::shared_ptr<RelativeInput> relative_;
+  bool desktopActive() const;
+  bool captureAllowed() const;
   QTimer noticeTimer_;
   QLabel* notice_ = nullptr;
-  // An unchorded Super release completes the guest Command-Space shortcut.
-  // Keep the delayed key-up events cancellable on blur, disconnect and F6.
-  void advanceSpotlight();
-  void endSpotlight(bool finishTap);
-  QElapsedTimer spotlightHeld_;
-  QTimer spotlightTimer_;
-  enum class SpotlightStep { PressSpace, ReleaseSpace, ReleaseCommand };
-  SpotlightStep spotlightStep_ = SpotlightStep::PressSpace;
-  quint32 spotlightCandidate_ = 0, spotlightCommand_ = 0;
+  // A solo Super tap invokes Mission Control only during input capture.
+  void advanceMissionControl();
+  void endMissionControl(bool finishTap);
+  QElapsedTimer superHeld_;
+  quint32 superCandidate_ = 0;
+  QTimer missionTimer_;
+  enum class MissionStep { Idle, PressControl, PressUp, ReleaseUp, ReleaseControl };
+  MissionStep missionStep_ = MissionStep::Idle;
+  quint8 screenshotKeys_ = 0;
   float pointerX_ = 0, pointerY_ = 0;
   quint32 pointerButtons_ = 0;
   bool f6Down_ = false;

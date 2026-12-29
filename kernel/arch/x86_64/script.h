@@ -22,6 +22,7 @@ int read_script_line(const char* host_path, ScriptLine* out);
 // The argument list of the interpreter: its words, the path of the script, then the
 // arguments of the caller after the first one. `argv` is the list of the caller (strings
 // from strdup, a null pointer at its end). The function frees the list and its first string
-// and returns a new list of the same form.
+// and returns a new list of the same form. Allocation failure releases the whole
+// input list and returns nullptr.
 char** script_argv(char** argv, const ScriptLine& line, const char* script_path);
 }  // namespace apfelkern

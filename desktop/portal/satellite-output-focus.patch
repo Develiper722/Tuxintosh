@@ -1,27 +1,95 @@
 --- a/src/server/event.rs
 +++ b/src/server/event.rs
-@@ -838,6 +838,20 @@
+@@ -566,6 +566,15 @@
+ }
+ pub struct LastClickSerial(pub client::wl_seat::WlSeat, pub u32);
+
++// Keep the association on the lock entity so destroying the protocol object
++// also retires this state. The same wl_pointer can enter another surface.
++pub(super) struct LockOwner {
++    pub pointer: Entity,
++    pub surface: Entity,
++    pub activated: bool,
++}
++struct LegacyEnter(f64, f64);
++
+ impl Event for client::wl_pointer::Event {
+     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+         // Workaround GTK (stupidly) autoclosing popups if it receives an wl_pointer.enter
+@@ -617,6 +626,8 @@
+             }
+         }
+
++        // Only the immediately following event can be the duplicate.
++        let previous_enter = state.world.remove_one::<LegacyEnter>(target).ok();
+         match self {
+             Self::Enter {
+                 serial,
+@@ -657,6 +668,20 @@
+                 let mut do_enter = || {
+                     debug!("pointer entering {} ({serial} {})", surface.id(), scale.0);
+                     server.enter(serial, surface, surface_x * scale.0, surface_y * scale.0);
++                    // Qt's v4 seat sends an immediate Motion at the exact
++                    // Enter coordinates. On returning to a persistent lock,
++                    // Xwayland can interpret it as raw relative X/Y before
++                    // the host confirms recapture. Enter already positions it.
++                    if state
++                        .world
++                        .get::<&client::wl_pointer::WlPointer>(target)
++                        .is_ok_and(|source| source.version() < client::wl_pointer::EVT_FRAME_SINCE)
++                        && state.world.query::<&LockOwner>().iter().any(|(_, owner)| {
++                            owner.activated && owner.pointer == target && Some(owner.surface) == surface_entity
++                        })
++                    {
++                        cmd.insert_one(target, LegacyEnter(surface_x, surface_y));
++                    }
+                     connection.raise_to_top(*window);
+                     if !surface_is_popup {
+                         state.last_hovered = Some(*window);
+@@ -736,6 +761,12 @@
+                         return;
+                     }
+                 }
++                if let Some(LegacyEnter(x, y)) = previous_enter
++                    && x == surface_x
++                    && y == surface_y
++                {
++                    return;
++                }
+                 let (server, scale) = state
+                     .world
+                     .query_one_mut::<(&WlPointer, &SurfaceScaleFactor)>(target)
+@@ -838,9 +869,29 @@
                  }
              }
          }
 +
-+        // Version 4 has no grouping. Complete each old-style event as soon
-+        // as it is forwarded. A v5+ parent sends its own boundaries.
-+        let Ok((source, sink)) = state
-+            .world
-+            .query_one_mut::<(&client::wl_pointer::WlPointer, &WlPointer)>(target)
-+        else {
-+            return;
-+        };
-+        if source.version() < client::wl_pointer::EVT_FRAME_SINCE
-+            && sink.version() >= client::wl_pointer::EVT_FRAME_SINCE
-+        {
-+            sink.frame();
-+        }
++        finish_legacy_frame(&mut state.world, target);
++    }
++}
++
++// The parent v4 seat has no frame event. Finish each event, including a
++// relative-only update when the pointer is locked. Xwayland otherwise keeps
++// replacing the pending delta until a button, wheel or absolute motion arrives.
++fn finish_legacy_frame(world: &mut World, target: Entity) {
++    let Ok((source, sink)) =
++        world.query_one_mut::<(&client::wl_pointer::WlPointer, &WlPointer)>(target)
++    else {
++        return;
++    };
++    if source.version() < client::wl_pointer::EVT_FRAME_SINCE
++        && sink.version() >= client::wl_pointer::EVT_FRAME_SINCE
++    {
++        sink.frame();
      }
  }
 
-@@ -1003,7 +1017,12 @@
++pub(super) struct RelativeParent(pub Entity);
++
+ impl Event for client::wl_keyboard::Event {
+     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+         let state = state.deref_mut();
+@@ -1003,7 +1054,12 @@
  pub(super) struct OnOutput(pub Entity);
  struct OutputName(String);
  fn get_output_name(output: Option<&OnOutput>, world: &World) -> Option<String> {
@@ -35,7 +103,7 @@
  }
 
  #[derive(Copy, Clone, PartialEq, Debug)]
-@@ -1209,7 +1228,9 @@
+@@ -1209,7 +1265,9 @@
          }
      }
 
@@ -46,7 +114,7 @@
      drop(query);
 
      update_window_output_offsets(output, global_output_offset, world, connection);
-@@ -1401,11 +1422,20 @@
+@@ -1401,11 +1459,20 @@
                      xdg.logical_size(dimensions.width, dimensions.height);
                  }
              }
@@ -68,6 +136,44 @@
                      Description { description }
                  ]
              },
+@@ -1449,7 +1516,13 @@
+
+ impl Event for zwp_relative_pointer_v1::Event {
+     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+-        let server = state.world.get::<&RelativePointerServer>(target).unwrap();
++        let Ok((server, parent)) = state
++            .world
++            .query_one_mut::<(&RelativePointerServer, &RelativeParent)>(target)
++        else {
++            return;
++        };
++        let pointer = parent.0;
+         simple_event_shunt! {
+             server, self => [
+                 RelativeMotion {
+@@ -1462,12 +1535,21 @@
+                 }
+             ]
+         }
++        finish_legacy_frame(&mut state.world, pointer);
+     }
+ }
+
+ impl Event for zwp_locked_pointer_v1::Event {
+     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+-        let server = state.world.get::<&LockedPointerServer>(target).unwrap();
++        let Ok((server, owner)) = state
++            .world
++            .query_one_mut::<(&LockedPointerServer, &mut LockOwner)>(target)
++        else {
++            return;
++        };
++        if matches!(self, Self::Locked) {
++            owner.activated = true;
++        }
+         simple_event_shunt! {
+             server, self => [
+                 Locked,
 --- a/src/server/tests.rs
 +++ b/src/server/tests.rs
 @@ -160,6 +160,7 @@
@@ -272,7 +378,34 @@
 
 --- a/src/server/dispatch.rs
 +++ b/src/server/dispatch.rs
-@@ -1444,7 +1444,12 @@
+@@ -537,7 +537,9 @@
+                     client.get_relative_pointer(&client_pointer, &state.qh, entity)
+                 };
+                 let server = data_init.init(id, entity);
+-                state.world.spawn_at(entity, (server, client));
++                state
++                    .world
++                    .spawn_at(entity, (server, client, event::RelativeParent(pointer_entity)));
+             }
+             _ => warn!("unhandled relative pointer request: {request:?}"),
+         }
+@@ -1026,9 +1028,14 @@
+                     .copied()
+                     .unwrap();
+
++                let owner = event::LockOwner {
++                    pointer: ptr_key,
++                    surface: surf_key,
++                    activated: false,
++                };
+                 state
+                     .world
+-                    .spawn_at(entity, (client, server, surface_scale));
++                    .spawn_at(entity, (client, server, surface_scale, owner));
+             }
+             Request::Destroy => {
+                 client.destroy();
+@@ -1444,7 +1451,12 @@
              .world
              .global_list
              .registry()
@@ -286,3 +419,509 @@
 
          state.selection_states.seat_created(&state.qh, &client);
          state.world.spawn_at(entity, (server, client));
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -19,6 +19,15 @@
+
+     fn set_window_dims(&mut self, window: x::Window, dims: PendingSurfaceState) -> bool;
+     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool);
++    fn set_window_state(
++        &mut self,
++        window: x::Window,
++        fullscreen: bool,
++        _zoomed: bool,
++        _iconic: bool,
++    ) {
++        self.set_fullscreen(window, fullscreen);
++    }
+     fn focus_window(&mut self, window: x::Window, output_name: Option<String>);
+     fn close_window(&mut self, window: x::Window);
+     fn unmap_window(&mut self, window: x::Window);
+--- a/src/server/event.rs
++++ b/src/server/event.rs
+@@ -390,17 +390,31 @@
+
+                 let mut role = data.get::<&mut SurfaceRole>().unwrap();
+                 if let SurfaceRole::Toplevel(Some(toplevel)) = &mut *role {
+-                    let prev_fs = toplevel.fullscreen;
+-                    toplevel.fullscreen =
+-                        states.contains(&(u32::from(xdg_toplevel::State::Fullscreen) as u8));
+-                    if toplevel.fullscreen != prev_fs {
+-                        state.connection.set_fullscreen(
++                    let has = |value: xdg_toplevel::State| {
++                        states
++                            .chunks_exact(4)
++                            .any(|bytes| bytes == u32::from(value).to_ne_bytes())
++                    };
++                    let full = has(xdg_toplevel::State::Fullscreen);
++                    let max = has(xdg_toplevel::State::Maximized);
++                    let iconic = has(xdg_toplevel::State::Suspended);
++                    if (full, max, iconic)
++                        != (toplevel.fullscreen, toplevel.maximized, toplevel.minimized)
++                    {
++                        state.connection.set_window_state(
+                             *data.get::<&x::Window>().unwrap(),
+-                            toplevel.fullscreen,
++                            full,
++                            max,
++                            iconic,
+                         );
+-                        if let Some(decorations) = toplevel.decoration.satellite.as_mut() {
+-                            decorations.handle_fullscreen(toplevel.fullscreen);
++                        if full != toplevel.fullscreen
++                            && let Some(decorations) = toplevel.decoration.satellite.as_mut()
++                        {
++                            decorations.handle_fullscreen(full);
+                         }
++                        toplevel.fullscreen = full;
++                        toplevel.maximized = max;
++                        toplevel.minimized = iconic;
+                     }
+                 };
+
+@@ -677,7 +691,9 @@
+                         .get::<&client::wl_pointer::WlPointer>(target)
+                         .is_ok_and(|source| source.version() < client::wl_pointer::EVT_FRAME_SINCE)
+                         && state.world.query::<&LockOwner>().iter().any(|(_, owner)| {
+-                            owner.activated && owner.pointer == target && Some(owner.surface) == surface_entity
++                            owner.activated
++                                && owner.pointer == target
++                                && Some(owner.surface) == surface_entity
+                         })
+                     {
+                         cmd.insert_one(target, LegacyEnter(surface_x, surface_y));
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -101,6 +101,9 @@
+
+ #[derive(Default, Debug)]
+ struct WindowAttributes {
++    initial_full: bool,
++    initial_max: bool,
++    initial_iconic: bool,
+     acquire_input_via_wm: bool,
+     has_take_focus: bool,
+     role: WindowRole,
+@@ -239,6 +242,8 @@
+     toplevel: XdgToplevel,
+     xdg: XdgSurfaceData,
+     fullscreen: bool,
++    maximized: bool,
++    minimized: bool,
+     decoration: decoration::DecorationsData,
+ }
+
+@@ -1193,38 +1198,67 @@
+         self.last_focused_toplevel.unwrap_or(x::WINDOW_NONE)
+     }
+
+-    pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
+-        let Some(data) = self
+-            .windows
+-            .get(&window)
+-            .copied()
+-            .and_then(|id| self.world.entity(id).ok())
+-        else {
+-            warn!("Tried to set unknown window {window:?} fullscreen");
++    pub fn initial_modes(&mut self, window: x::Window, full: bool, max: bool, iconic: bool) {
++        let Some(&id) = self.windows.get(&window) else {
+             return;
+         };
++        if let Ok(mut win) = self.world.get::<&mut WindowData>(id) {
++            win.attrs.initial_full = full;
++            win.attrs.initial_max = max;
++            win.attrs.initial_iconic = iconic;
++        }
++    }
+
+-        let Some(role) = data.get::<&SurfaceRole>() else {
+-            warn!("Tried to set window without role fullscreen: {window:?}");
++    pub fn minimize_window(&mut self, window: x::Window) {
++        let Some(&id) = self.windows.get(&window) else {
+             return;
+         };
++        if let Ok(role) = self.world.get::<&SurfaceRole>(id)
++            && let SurfaceRole::Toplevel(Some(top)) = &*role
++        {
++            top.toplevel.set_minimized();
++        } else if let Ok(mut win) = self.world.get::<&mut WindowData>(id) {
++            win.attrs.initial_iconic = true;
++        }
++    }
+
+-        let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
+-            warn!("Tried to set an unmapped toplevel or non toplevel fullscreen: {window:?}");
++    pub fn set_maximized(&mut self, window: x::Window, state: super::xstate::SetState) {
++        self.change_mode(window, state, false);
++    }
++
++    pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
++        self.change_mode(window, state, true);
++    }
++
++    fn change_mode(&mut self, window: x::Window, state: super::xstate::SetState, full: bool) {
++        let Some(&id) = self.windows.get(&window) else {
+             return;
+         };
+-
+         use crate::xstate::SetState;
+-        match state {
+-            SetState::Add => toplevel.toplevel.set_fullscreen(None),
+-            SetState::Remove => toplevel.toplevel.unset_fullscreen(),
+-            SetState::Toggle => {
+-                if toplevel.fullscreen {
+-                    toplevel.toplevel.unset_fullscreen()
+-                } else {
+-                    toplevel.toplevel.set_fullscreen(None)
+-                }
+-            }
++        let desired = |prev: bool| match state {
++            SetState::Add => true,
++            SetState::Remove => false,
++            SetState::Toggle => !prev,
++        };
++        if let Ok(role) = self.world.get::<&SurfaceRole>(id)
++            && let SurfaceRole::Toplevel(Some(top)) = &*role
++        {
++            match (
++                full,
++                desired(if full { top.fullscreen } else { top.maximized }),
++            ) {
++                (true, true) => top.toplevel.set_fullscreen(None),
++                (true, false) => top.toplevel.unset_fullscreen(),
++                (false, true) => top.toplevel.set_maximized(),
++                (false, false) => top.toplevel.unset_maximized(),
++            }
++        } else if let Ok(mut win) = self.world.get::<&mut WindowData>(id) {
++            let current = if full {
++                &mut win.attrs.initial_full
++            } else {
++                &mut win.attrs.initial_max
++            };
++            *current = desired(*current);
+         }
+     }
+
+@@ -1247,7 +1281,21 @@
+             return;
+         };
+
+-        let Some(last_focused_toplevel) = self.last_focused_toplevel else {
++        // An iconic window has no focus or usable keyboard serial.
++        // Request a restore token bound to that exact surface.
++        let restore = self
++            .windows
++            .get(&window)
++            .and_then(|id| self.world.get::<&SurfaceRole>(*id).ok())
++            .is_some_and(
++                |role| matches!(&*role, SurfaceRole::Toplevel(Some(top)) if top.minimized),
++            );
++        let source_window = if restore {
++            Some(window)
++        } else {
++            self.last_focused_toplevel
++        };
++        let Some(last_focused_toplevel) = source_window else {
+             warn!("No last focused toplevel, cannot focus window {window:?}");
+             return;
+         };
+@@ -1272,7 +1320,11 @@
+                 window,
+                 smithay_client_toolkit::activation::RequestData {
+                     app_id: data.get::<&WindowData>().unwrap().attrs.class.clone(),
+-                    seat_and_serial: self.last_kb_serial.clone(),
++                    seat_and_serial: if restore {
++                        None
++                    } else {
++                        self.last_kb_serial.clone()
++                    },
+                     surface: Some((*surface).clone()),
+                 },
+             ),
+@@ -1509,9 +1561,15 @@
+             toplevel.set_title(title.name().to_string());
+         }
+
+-        if fullscreen {
++        if window.attrs.initial_max {
++            toplevel.set_maximized();
++        }
++        if window.attrs.initial_full || (fullscreen && !window.attrs.initial_max) {
+             toplevel.set_fullscreen(None);
+         }
++        if window.attrs.initial_iconic {
++            toplevel.set_minimized();
++        }
+
+         let wl_decoration = self.decoration_manager.as_ref().map(|decoration_manager| {
+             let decoration =
+@@ -1589,6 +1647,8 @@
+             },
+             toplevel,
+             fullscreen: false,
++            maximized: false,
++            minimized: false,
+             decoration: DecorationsData {
+                 wl: wl_decoration,
+                 satellite: sat_decoration,
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -1352,6 +1352,7 @@
+     f.satellite.set_win_hints(
+         win,
+         super::WmHints {
++            initial_iconic: false,
+             window_group: Some(prop_win),
+             acquire_input_via_wm: false,
+         },
+@@ -1700,6 +1701,7 @@
+     f.satellite.set_win_hints(
+         win_popup,
+         super::WmHints {
++            initial_iconic: false,
+             window_group: None,
+             acquire_input_via_wm: true,
+         },
+@@ -1741,6 +1743,7 @@
+     f.satellite.set_win_hints(
+         win_popup,
+         super::WmHints {
++            initial_iconic: false,
+             window_group: None,
+             acquire_input_via_wm: true,
+         },
+--- a/src/xstate/mod.rs
++++ b/src/xstate/mod.rs
+@@ -292,6 +292,10 @@
+                 self.atoms.motif_wm_hints,
+                 self.atoms.net_wm_state,
+                 self.atoms.wm_fullscreen,
++                self.atoms.wm_max_h,
++                self.atoms.wm_max_v,
++                self.atoms.wm_hidden,
++                self.atoms.wm_close,
+                 self.atoms.moveresize,
+             ],
+         );
+@@ -537,9 +541,40 @@
+                 };
+                 server_state.set_window_serial(e.window(), [data[0], data[1]]);
+             }
++            x if x == self.atoms.wm_change_state => {
++                if let x::ClientMessageData::Data32(data) = e.data()
++                    && data[0] == WmState::Iconic as u32
++                {
++                    server_state.minimize_window(e.window());
++                }
++            }
++            x if x == self.atoms.wm_close => {
++                // Use only the graceful delete protocol for client requests.
++                if self
++                    .get_protocols(e.window())
++                    .ok()
++                    .flatten()
++                    .is_some_and(|p| p.contains(&self.atoms.wm_delete_window))
++                {
++                    let data = [self.atoms.wm_delete_window.resource_id(), 0, 0, 0, 0];
++                    let event = x::ClientMessageEvent::new(
++                        e.window(),
++                        self.atoms.wm_protocols,
++                        x::ClientMessageData::Data32(data),
++                    );
++                    unwrap_or_skip_bad_window_ret!(self.connection.send_and_check_request(
++                        &x::SendEvent {
++                            destination: x::SendEventDest::Window(e.window()),
++                            propagate: false,
++                            event_mask: x::EventMask::empty(),
++                            event: &event,
++                        }
++                    ));
++                }
++            }
+             x if x == self.atoms.net_wm_state => {
+                 let x::ClientMessageData::Data32(data) = e.data() else {
+-                    unreachable!();
++                    return;
+                 };
+                 let Ok(action) = SetState::try_from(data[0]) else {
+                     warn!("unknown action for _NET_WM_STATE: {}", data[0]);
+@@ -550,13 +585,13 @@
+
+                 trace!("_NET_WM_STATE ({action:?}) props: {prop1:?} {prop2:?}");
+
+-                for prop in [prop1, prop2] {
+-                    match prop {
+-                        x if x == self.atoms.wm_fullscreen => {
+-                            server_state.set_fullscreen(e.window(), action);
+-                        }
+-                        _ => {}
+-                    }
++                let props = [prop1, prop2];
++                if props.contains(&self.atoms.wm_fullscreen) {
++                    server_state.set_fullscreen(e.window(), action);
++                }
++                // A pair of EWMH maximize atoms is one action, not two toggles.
++                if props.contains(&self.atoms.wm_max_h) || props.contains(&self.atoms.wm_max_v) {
++                    server_state.set_maximized(e.window(), action);
+                 }
+             }
+             x if x == self.atoms.active_win => {
+@@ -646,7 +681,20 @@
+             server_state.set_win_decorations(window, decorations);
+         }
+
++        // Clients can set EWMH states before they map, long before an
++        // xdg_toplevel exists. Do not mistake monitor-sized maximized
++        // windows for requests to enter a separate fullscreen Space.
++        let cookie = self.get_property_cookie(window, self.atoms.net_wm_state, x::ATOM_ATOM, 64);
++        let states = PropertyCookieWrapper::new(&self.connection, cookie)
++            .resolve(|reply| reply.value::<x::Atom>().to_vec())?
++            .unwrap_or_default();
+         let wm_hints = self.get_wm_hints(window)?;
++        server_state.initial_modes(
++            window,
++            states.contains(&self.atoms.wm_fullscreen),
++            states.contains(&self.atoms.wm_max_h) && states.contains(&self.atoms.wm_max_v),
++            wm_hints.is_some_and(|h| h.initial_iconic),
++        );
+         if let Some(hints) = wm_hints {
+             server_state.set_win_hints(window, hints);
+         }
+@@ -903,6 +951,11 @@
+         wm_pid => b"_NET_WM_PID" only_if_exists = false,
+         net_wm_state => b"_NET_WM_STATE" only_if_exists = false,
+         wm_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
++        wm_max_h => b"_NET_WM_STATE_MAXIMIZED_HORZ" only_if_exists = false,
++        wm_max_v => b"_NET_WM_STATE_MAXIMIZED_VERT" only_if_exists = false,
++        wm_hidden => b"_NET_WM_STATE_HIDDEN" only_if_exists = false,
++        wm_change_state => b"WM_CHANGE_STATE" only_if_exists = false,
++        wm_close => b"_NET_CLOSE_WINDOW" only_if_exists = false,
+         active_win => b"_NET_ACTIVE_WINDOW" only_if_exists = false,
+         client_list => b"_NET_CLIENT_LIST" only_if_exists = false,
+         supported => b"_NET_SUPPORTED" only_if_exists = false,
+@@ -968,6 +1021,7 @@
+     /// https://tronche.com/gui/x/icccm/sec-4.html#s-4.1.2.4
+     pub struct WmHintsFlags: u32 {
+         const Input = 1;
++        const InitialState = 2;
+         const WindowGroup = 64;
+     }
+ }
+@@ -1009,6 +1063,7 @@
+
+ #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+ pub struct WmHints {
++    pub initial_iconic: bool,
+     pub window_group: Option<x::Window>,
+     pub acquire_input_via_wm: bool,
+ }
+@@ -1018,11 +1073,13 @@
+         let mut ret = Self::default();
+         let flags = WmHintsFlags::from_bits_truncate(value[0]);
+
+-        if flags.contains(WmHintsFlags::WindowGroup) {
++        ret.initial_iconic = flags.contains(WmHintsFlags::InitialState)
++            && value.get(2) == Some(&(WmState::Iconic as u32));
++        if flags.contains(WmHintsFlags::WindowGroup) && value.len() > 8 {
+             let window = x::Window::new(value[8]);
+             ret.window_group = Some(window);
+         }
+-        if flags.contains(WmHintsFlags::Input) {
++        if flags.contains(WmHintsFlags::Input) && value.len() > 1 {
+             ret.acquire_input_via_wm = value[1] == 1;
+         }
+
+@@ -1350,24 +1407,69 @@
+     }
+
+     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool) {
+-        let data = if fullscreen {
+-            std::slice::from_ref(&self.atoms.wm_fullscreen)
+-        } else {
+-            &[]
+-        };
++        self.set_window_state(window, fullscreen, false, false);
++    }
+
+-        if let Err(e) = self
+-            .connection
+-            .send_and_check_request(&x::ChangeProperty::<x::Atom> {
++    fn set_window_state(
++        &mut self,
++        window: x::Window,
++        fullscreen: bool,
++        zoomed: bool,
++        iconic: bool,
++    ) {
++        // Mirror the Mac acknowledgement, not an intermediate client guess.
++        // Retain all unrelated EWMH atoms when one of our modes changes.
++        let cookie = self.connection.send_request(&x::GetProperty {
++            window,
++            delete: false,
++            property: self.atoms.net_wm_state,
++            r#type: x::ATOM_ATOM,
++            long_offset: 0,
++            long_length: 256,
++        });
++        let Ok(reply) = self.connection.wait_for_reply(cookie) else {
++            return;
++        };
++        let managed = [
++            self.atoms.wm_fullscreen,
++            self.atoms.wm_max_h,
++            self.atoms.wm_max_v,
++            self.atoms.wm_hidden,
++        ];
++        let mut data = reply.value::<x::Atom>().to_vec();
++        data.retain(|atom| !managed.contains(atom));
++        if fullscreen {
++            data.push(self.atoms.wm_fullscreen);
++        }
++        if zoomed {
++            data.extend([self.atoms.wm_max_h, self.atoms.wm_max_v]);
++        }
++        if iconic {
++            data.push(self.atoms.wm_hidden);
++        }
++        unwrap_or_skip_bad_window_ret!(self.connection.send_and_check_request(
++            &x::ChangeProperty {
+                 mode: x::PropMode::Replace,
+                 window,
+                 property: self.atoms.net_wm_state,
+                 r#type: x::ATOM_ATOM,
+-                data,
+-            })
+-        {
+-            warn!("Failed to set fullscreen state on {window:?} ({e})");
+-        }
++                data: &data,
++            }
++        ));
++        let state = if iconic {
++            WmState::Iconic
++        } else {
++            WmState::Normal
++        };
++        unwrap_or_skip_bad_window_ret!(self.connection.send_and_check_request(
++            &x::ChangeProperty {
++                mode: x::PropMode::Replace,
++                window,
++                property: self.atoms.wm_state,
++                r#type: self.atoms.wm_state,
++                data: &[state as u32, x::Window::none().resource_id()],
++            }
++        ));
+     }
+
+     fn focus_window(&mut self, window: x::Window, output_name: Option<String>) {
+--- a/testwl/src/lib.rs
++++ b/testwl/src/lib.rs
+@@ -336,7 +336,7 @@
+         toplevel.states = states.clone();
+         let states: Vec<u8> = states
+             .into_iter()
+-            .map(|state| u32::from(state) as u8)
++            .flat_map(|state| u32::from(state).to_ne_bytes())
+             .collect();
+         toplevel.toplevel.configure(width, height, states);
+         toplevel.xdg.configure(last_serial);

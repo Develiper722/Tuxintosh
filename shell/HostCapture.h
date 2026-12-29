@@ -16,8 +16,9 @@ class HostCapture {
   HostCapture(const HostCapture&) = delete;
   HostCapture& operator=(const HostCapture&) = delete;
 
-  bool begin(QWidget* panel);
+  bool begin(QWidget* panel, bool confineToView = true);
   void end();
+  bool keyStillDown(std::uint32_t code) const;
   bool active() const { return connection_ != nullptr; }
 
  private:

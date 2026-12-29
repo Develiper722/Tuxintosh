@@ -1,0 +1,53 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check media endpoint policy on inactive test sockets. Never connect to the desktop."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import os,runpy,socket
+assert __debug__
+manager=Path(__file__).resolve().parents[2]/'linux-apps'
+module=runpy.run_path(str(manager))
+audio=module['configure_media_runtime']
+screen=module['configure_screen_share']
+with TemporaryDirectory(dir='/tmp') as tmp:
+    rt=Path(tmp)
+    base={'XDG_RUNTIME_DIR':'/private/app','WAYLAND_DISPLAY':'apfelkern-0'}
+    env=base.copy()
+    audio(env,rt)
+    assert env==base
+    (rt/'pulse').mkdir()
+    with socket.socket(socket.AF_UNIX) as pipe, socket.socket(socket.AF_UNIX) as pulse:
+        pipe.bind(str(rt/'pipewire-0'))
+        pulse.bind(str(rt/'pulse/native'))
+        custom=dict(base,PULSE_SERVER='unix:/custom/native',PIPEWIRE_RUNTIME_DIR='/other')
+        env=custom.copy()
+        audio(env,rt)
+        assert env==custom
+        rt.chmod(0o755)
+        env=base.copy()
+        audio(env,rt)
+        assert env==base
+        rt.chmod(0o700)
+        audio(env,rt)
+        assert env==dict(base,PULSE_SERVER='unix:'+str(rt/'pulse/native'),
+                         PULSE_RUNTIME_PATH=str(rt/'pulse'),PIPEWIRE_RUNTIME_DIR=str(rt))
+        (rt/'pulse/native').rename(rt/'hidden')
+        (rt/'pulse/native').symlink_to(rt/'hidden')
+        env=base.copy()
+        audio(env,rt)
+        assert env==dict(base,PIPEWIRE_RUNTIME_DIR=str(rt))
+    # No plugin is loaded. Test the actual launcher's per-application environment.
+    screen.__globals__['PORTAL']=rt
+    (rt/'media').mkdir()
+    (rt/'media/libgsttuxportalpool.so').touch()
+    base.update(GST_PLUGIN_PATH='/other',GST_TRACERS='other')
+    env=base.copy()
+    screen(env,'unrelated')
+    assert env==base
+    env['TUX_SEREIN_PORTAL']='0'
+    screen(env,'cz.viceverse.serein')
+    del env['TUX_SEREIN_PORTAL']
+    assert env==base
+    screen(env,'cz.viceverse.serein')
+    assert env==dict(base,GST_PLUGIN_PATH_1_0=str(rt/'media')+os.pathsep+'/other',GST_TRACERS='other;tuxportalpool')
+print('PASS media routes, invalid sockets, private display, plugin scope, overrides')

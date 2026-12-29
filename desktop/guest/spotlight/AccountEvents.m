@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The existing GUI login agent has an AppKit run loop. Use it to register
-// the native Intel jobs once per GUI session at first use. No polling,
+// the native Intel services in the GUI domain. No polling,
 // privileged helpers, account database access or application activity logs.
 #import <AppKit/AppKit.h>
 #import <unistd.h>
+#import <CommonCrypto/CommonDigest.h>
+#include <sys/stat.h>
 
 static NSString *const jobDirectory=@"/Library/Application Support/Apfelkern/AccountJobs";
 
@@ -23,63 +25,90 @@ static BOOL launchctl(NSArray<NSString *> *args) {
     return t.terminationStatus==0;
 }
 
-static BOOL registerJobs(void) {
-    NSString *domain=[NSString stringWithFormat:@"gui/%u",getuid()];
-    BOOL ready=YES;
-    for (NSString *name in @[@"identityservicesd",@"imagent",@"amsaccountsd"]) {
-        NSString *label=[@"com.apple." stringByAppendingString:name];
-        NSString *file=[jobDirectory stringByAppendingPathComponent:[label stringByAppendingString:@".plist"]];
-        // A firmware variant may already supply the service under another label.
-        if (![NSFileManager.defaultManager fileExistsAtPath:file]) continue;
-        NSArray *query=@[@"print",[domain stringByAppendingPathComponent:label]];
-        // A live App Store session may already have Apple's media agent.
-        // Never replace, unload or restart an existing provider.
-        if (launchctl(query)) continue;
-        if (![NSFileManager.defaultManager isReadableFileAtPath:file]) {ready=NO;continue;}
-        launchctl(@[@"bootstrap",domain,file]);
-        if (!launchctl(query)) ready=NO;
-    }
-    return ready;
+// These two optional, demand-only jobs are present in the unmodified
+// LaunchAgents backup shipped with this Intel guest. Pin whole definitions,
+// including program, Mach endpoints and events. Never load a user plist.
+static BOOL stockJob(NSString *name, NSString *path) {
+    NSString *digest = @{
+        @"commerce": @"e689d71759aafc764992de840af294409f55076759e4a971063855f399c0f7dc",
+        @"amsengagementd": @"f48563661ca9c77653f0b0dd99c88c1773fbb8065f0603e1ae93ec4fd692f572"
+    }[name];
+    struct stat st;
+    if (!digest || lstat(path.fileSystemRepresentation,&st) || !S_ISREG(st.st_mode) ||
+        (st.st_mode & 022) || st.st_size<1 || st.st_size>65536) return NO;
+    NSData *data=[NSData dataWithContentsOfFile:path];
+    if (!data || data.length!=(NSUInteger)st.st_size) return NO;
+    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes,(CC_LONG)data.length,hash);
+    NSMutableString *hex=[NSMutableString stringWithCapacity:sizeof(hash)*2];
+    for (NSUInteger i=0;i<sizeof(hash);i++) [hex appendFormat:@"%02x",hash[i]];
+    return [digest isEqualToString:hex];
 }
-static void requested(void) {
-    // Coalesce launch+activation. A failed registration can be retried on
-    // a later activation. launchctl never runs on a UI or indexing queue.
+
+static void registerJob(NSString *domain,NSString *name,BOOL stock) {
+    NSString *label=[@"com.apple." stringByAppendingString:name];
+    NSString *target=[domain stringByAppendingPathComponent:label];
+    // launchd may already own this job (including the live-network startup case).
+    if (launchctl(@[@"print",target])) return;
+    NSString *directory=stock?@"/System/Library/LaunchAgents.orig":jobDirectory;
+    NSString *file=[directory stringByAppendingPathComponent:[label stringByAppendingString:@".plist"]];
+    if (![NSFileManager.defaultManager isReadableFileAtPath:file]) return;
+    if (stock && !stockJob(name,file)) return;
+    launchctl(@[@"bootstrap",domain,file]);
+}
+
+static void prepare(BOOL store) {
+    NSString *domain=[NSString stringWithFormat:@"gui/%u",getuid()];
+    // These definitions have neither RunAtLoad nor KeepAlive. Register the
+    // endpoints before the first client request without starting a login.
+    for (NSString *name in @[@"amsaccountsd",@"identityservicesd",@"imagent"])
+        registerJob(domain,name,NO);
+    for (NSString *name in @[@"commerce",@"amsengagementd"])
+        registerJob(domain,name,YES);
+    if (!store) return;
+    // A Mac can come online after login. Reuse the native catalogue jobs on
+    // Store activation. Without -k, kickstart leaves running instances alone.
+    for (NSString *name in @[@"com.apple.appstorecomponentsd",@"com.apple.appstoreagent"])
+        launchctl(@[@"kickstart",[domain stringByAppendingPathComponent:name]]);
+}
+
+static void requested(BOOL store) {
+    // Coalesce a launch + activation. Remember a Store launch arriving during
+    // the initial registration. Later activations retry failed registrations.
     dispatch_async(dispatch_get_main_queue(),^{
-        static BOOL pending, ready;
-        if (pending || ready) return;
-        pending=YES;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-            @autoreleasepool {
-                BOOL result=registerJobs();
-                dispatch_async(dispatch_get_main_queue(),^{ready=result;pending=NO;});
-            }
+        static BOOL busy, queued, wantStore;
+        wantStore |= store;
+        if (busy) {queued=YES;return;}
+        BOOL next=wantStore;
+        busy=YES; queued=NO; wantStore=NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+            @autoreleasepool {prepare(next);}
+            dispatch_async(dispatch_get_main_queue(),^{
+                busy=NO;
+                if (queued) requested(wantStore);
+            });
         });
     });
 }
 
 void StartAccountEvents(void) {
-    if (!getuid() || getuid()!=geteuid() || ![NSFileManager.defaultManager isReadableFileAtPath:jobDirectory]) return;
+    if (!getuid() || getuid()!=geteuid()) return;
+    NSString *store=@"com.apple.AppStore";
     NSArray *clients=@[@"com.apple.systempreferences",@"com.apple.MobileSMS",
-        @"com.apple.iChat",@"com.apple.FaceTime",@"com.apple.AppStore",
-        @"com.apple.AppleIDSetupUIService",@"com.apple.Internet-Accounts-Settings.extension"];
+        @"com.apple.iChat",@"com.apple.FaceTime",store,@"com.apple.AppleIDSetupUIService",
+        @"com.apple.Internet-Accounts-Settings.extension"];
     NSNotificationCenter *nc=NSWorkspace.sharedWorkspace.notificationCenter;
     for (NSString *event in @[NSWorkspaceDidLaunchApplicationNotification,NSWorkspaceDidActivateApplicationNotification]) {
         [nc addObserverForName:event object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
             NSRunningApplication *app=n.userInfo[NSWorkspaceApplicationKey];
-            if (app.bundleIdentifier && [clients containsObject:app.bundleIdentifier]) requested();
+            NSString *bundle=app.bundleIdentifier;
+            if (bundle && [clients containsObject:bundle]) requested([bundle isEqualToString:store]);
         }];
     }
     [NSNotificationCenter.defaultCenter addObserverForName:NSUbiquityIdentityDidChangeNotification
         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-            (void)n;requested();
+            (void)n;requested(NO);
         }];
-    // Account apps may already be open at login. Check only those clients.
-    for (NSString *bundle in clients) {
-        if ([NSRunningApplication runningApplicationsWithBundleIdentifier:bundle].count) {requested();break;}
-    }
-    // A configured Drive also needs the native jobs on subsequent logins.
-    // Use only Foundation's availability signal. Never serialize the value.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
-        @autoreleasepool {if (NSFileManager.defaultManager.ubiquityIdentityToken!=nil) requested();}
-    });
+    // No need to query a user's identity token. Services stay on demand.
+    requested([NSRunningApplication runningApplicationsWithBundleIdentifier:store].count!=0);
 }

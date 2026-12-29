@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#if defined(__x86_64__) && defined(__linux__)
+#include "arch/x86_64/voice_cpu.h"
+#endif
+
 #include "arch/x86_64/memory_pressure.h"  // Apfelkern
 #include "script.h"  // Apfelkern
 #include "proc.h"
+#include "audit_table.h"
+#include "desktop_pressure.h"
 #include "spawn_cwd.h"
 #include "app_exit_scope.h"  // Apfelkern: lab-only primary lifecycle diagnostics
 #include "proc_activity.h"  // Apfelkern
@@ -15,6 +21,7 @@
 #include "bsd_aio.h"
 #include "sysv_sem.h"
 #include "guest_tcp.h"
+#include "socket_owner.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -36,7 +43,9 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string_view>
+#include <utility>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -501,15 +510,45 @@ int guest_env(const char* gpath, const char** out) {
   return n;
 }
 
+// Each list owns all of its strings. A fork makes independent copies of the
+// owner. Normal returns, including early spawn failures, release their copy.
+struct FreeExecStrings {
+  void operator()(char** list) const {
+    for (char** s = list; *s; ++s) free(*s);
+    free(list);
+  }
+};
+using ExecStrings = std::unique_ptr<char*[], FreeExecStrings>;
+
 // `extra`: strings appended to the copy (--guest-env, for every program's environment).
-char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra = 0) {
-  const uint64_t* v = reinterpret_cast<const uint64_t*>(arr);
+ExecStrings copy_strings(const char* const* v, const char* const* extra = nullptr, int nextra = 0) {
   size_t n = 0;
   while (v && v[n]) ++n;
-  char** r = static_cast<char**>(calloc(n + nextra + 1, sizeof(char*)));
-  for (size_t i = 0; i < n; ++i) r[i] = strdup(reinterpret_cast<const char*>(v[i]));
-  for (int i = 0; i < nextra; ++i) r[n + i] = strdup(extra[i]);
+  ExecStrings r(static_cast<char**>(calloc(n + nextra + 1, sizeof(char*))));
+  if (!r) return {};
+  for (size_t i = 0; i < n; ++i)
+    if (!(r[i] = strdup(v[i]))) return {};
+  // A launched program may pass its complete environment on to exec or
+  // spawn. Do not append the same defaults again at each level. Preserve
+  // the first value, including an app's explicit setting, as getenv does.
+  size_t end = n;
+  for (int i = 0; i < nextra; ++i) {
+    const char* eq = strchr(extra[i], '=');
+    if (eq && eq != extra[i]) {
+      const size_t key = static_cast<size_t>(eq - extra[i]) + 1;
+      size_t j = 0;
+      while (j < end && strncmp(r[j], extra[i], key) != 0) ++j;
+      if (j != end) continue;
+    }
+    if (!(r[end++] = strdup(extra[i]))) return {};
+  }
   return r;
+}
+
+ExecStrings copy_args(uint64_t guest, const apfelkern::ScriptLine& line, const char* script) {
+  auto args = copy_strings(reinterpret_cast<const char* const*>(guest));
+  if (args && script) args.reset(apfelkern::script_argv(args.release(), line, script));
+  return args;
 }
 
 const int kSigMap[][2] = {  // Darwin, Linux (those that differ)
@@ -568,6 +607,7 @@ void init_first(int32_t pid) {
   g = shm::make<Table>();
   sysv_sem::init();
   guest_tcp::init();
+  socket_owner::init();
   g->next_pid = pid + 1;
   // Apfelkern: keep detached descendants in the guest's wait hierarchy.
   // Linux otherwise adopts them into a host ancestor outside this table.
@@ -596,7 +636,7 @@ void init_first(int32_t pid) {
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("fileports", 64 * 1024);
-  shared_slot("audit", 16 * 1024);
+  static_cast<audit::Table*>(shared_slot("audit", sizeof(audit::Table)))->init();
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;
@@ -679,20 +719,18 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
-void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
+// Spawn and execve already copied their input before replacing the image.
+// The caller transfers ownership, including any rewritten script arguments.
+[[noreturn]] static void enter_image(const char* path_in, ExecStrings args, ExecStrings env) {
 #ifdef __x86_64__
   apfelkern::accounting::reset();  // Apfelkern: an exec can never inherit this permission.
 #endif
-  // Copy everything that may live in the old image first.
   char path_buf[1024];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
-  int argc = 0, nenv = 0;
-  while (argv_in && argv_in[argc]) ++argc;
-  while (envp_in && envp_in[nenv]) ++nenv;
-  char** argv = static_cast<char**>(calloc(argc + 1, sizeof(char*)));
-  char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
-  for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
-  for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  char* const* argv = args.get();
+  char* const* envp = env.get();
+  int argc = 0;
+  while (argv[argc]) ++argc;
 
   // Apfelkern: opt-in client for the image service, with its own executable
   // identity and no Apple entitlements. The original utility remains intact.
@@ -705,6 +743,17 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 #ifdef __x86_64__
   apfelkern::halt::protocol.image(self_pid(), path_buf, argc, argv);  // Apfelkern
 #endif
+  // The saved IDs of a new user image must reflect the effective IDs at
+  // exec. Do not retain the launch helper's old privileges after a full
+  // drop to an ordinary user. Never change a real or effective ID here.
+  if (!assumed_identity()) {
+    shm::Hold h(g->lock);
+    auto& ids = self().cred;
+    if (ids.ruid >= 501 && ids.ruid == ids.euid && ids.rgid == ids.egid && ids.egid != 0) {
+      ids.svuid = ids.euid;
+      ids.svgid = ids.egid;
+    }
+  }
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
   if (g->app_trace) {
@@ -793,10 +842,17 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   th->suspend_count = 0;
   th->stopped = 0;
   guest_signals_on_exec(th);
+#if defined(__x86_64__) && defined(__linux__)
+  apfelkern::voice_cpu::exec(path_buf);
+#endif
   th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
 
   uint64_t lo, hi;
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
+  // build_stack copied every byte to the guest. This frame never unwinds,
+  // even for a suspended child, so release the host snapshots explicitly.
+  args.reset();
+  env.reset();
   loader::Image dyld;
   // Apfelkern: a static program starts at its own entry point, with argc at the stack pointer
   // (build_stack puts the program's header under it, for dyld).
@@ -823,6 +879,14 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   r.pc = dyld.entry;
   r.sp = sp;
   idroid_enter_guest_regs(&r.x[0]);
+}
+
+void exec_image(const char* path, const char* const* argv, const char* const* envp) {
+  // Initial startup borrows its input vectors. Keep the public copy contract.
+  auto args = copy_strings(argv);
+  auto env = copy_strings(envp);
+  if (!args || !env) fatal("cannot copy initial exec arguments");
+  enter_image(path, std::move(args), std::move(env));
 }
 
 // The host thread that ends this process, 0 while it lives. What on_exit() takes apart, the other
@@ -873,7 +937,7 @@ void on_exit(int status) {
 // (0..100, falling as pressure rises; the base answered a constant 80). iOS sheds processes
 // itself when memory runs out, lowest priority first; ikernel has no memorystatus daemon,
 // and until now the first thing to die under Android pressure was the panel app whole
-// (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
+// (LMK-killed, every guest process in it). On mobile only, pid 1 watches the host's
 // MemAvailable and under pressure kills restartable guest processes: on-demand extensions
 // (widget and poster .appex processes, which launchd starts again when asked) below 12%,
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
@@ -994,7 +1058,7 @@ void shed_under_pressure() {
   if (now - last < 1000000000LL) return;
   if (!last_ns.compare_exchange_strong(last, now)) return;
 
-  long total_kb = 0, avail_kb = 0;
+  long total_kb = 0, avail_kb = -1;
   if (FILE* f = fopen("/proc/meminfo", "r")) {
     char line[128];
     while (fgets(line, sizeof line, f)) {
@@ -1003,12 +1067,12 @@ void shed_under_pressure() {
     }
     fclose(f);
   }
-  if (total_kb <= 0) return;
+  if (total_kb <= 0 || avail_kb < 0) return;
   long pct = avail_kb * 100 / total_kb;
   if (pct < 0) pct = 0;
   if (pct > 100) pct = 100;
   g->mem_level = static_cast<int32_t>(pct);
-  if (pct >= 12) return;
+  if (!pressure::shed_processes(loader::is_macos(), pct)) return;
   const bool severe = pct < 6;
 
   // Apfelkern: only launchd uses this list. Keep one small process-local
@@ -1316,12 +1380,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!found) return trap::Sys::fail(d::EPERM_);
     }
   }
-  char** argv = copy_strings(a[3]);
-  if (script_path) argv = apfelkern::script_argv(argv, script_line, script_path);  // Apfelkern
+  auto argv = copy_args(a[3], script_line, script_path);
   const char* added[17];
   const int nadded = guest_env(gpath, added);
-  char** envp = copy_strings(a[4], added, nadded);
-  if (!spawn_container[0] && envp) {
+  auto envp = copy_strings(reinterpret_cast<const char* const*>(a[4]), added, nadded);
+  if (!argv || !envp) return trap::Sys::fail(d::ENOMEM_);
+  if (!spawn_container[0]) {
     // Fallback when launchd/runningboardd passes the app's Data container via
     // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
     auto is_container_home = [](const char* v) {
@@ -1330,7 +1394,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
              strncmp(v, "/private/var/containers/Data/", 29) == 0;
     };
     const char* found = nullptr;
-    for (char** s = envp; *s; ++s) {
+    for (char** s = envp.get(); *s; ++s) {
       if (strncmp(*s, "CFFIXED_USER_HOME=", 18) == 0 && is_container_home(*s + 18)) {
         found = *s + 18;
         break;
@@ -1384,6 +1448,18 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
     p.responsible = self().responsible;
+    // Zero represents the current process. Copying that sentinel directly
+    // makes a command spawned by a GUI app look like its own initiator.
+    // Preserve real app attribution for direct, same-user system tools.
+    // An independent app, service or persona launch keeps its normal rules.
+    if (!p.responsible && !have_persona && identity::mac() &&
+        self().cred.euid >= 501 && self().cred.euid == self().cred.ruid &&
+        strstr(self().path, ".app/Contents/MacOS/")) {
+      const char* tool = !strncmp(gpath, "/usr/bin/", 9) ? gpath + 9 :
+                         !strncmp(gpath, "/usr/sbin/", 10) ? gpath + 10 : nullptr;
+      if (tool && tool[0] && tool[0] != '.' && !strchr(tool, '/'))
+        p.responsible = self().pid;
+    }
     if (have_persona) adopt_persona(p, persona);
     self().forks++;
     shm::wake_all(&g->events);
@@ -1417,19 +1493,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
 
-  auto finish = [&](trap::Sys result) {
-    for (char** s = argv; *s; ++s) free(*s);
-    for (char** s = envp; *s; ++s) free(*s);
-    free(argv);
-    free(envp);
-    return result;
-  };
   apfelkern::host_pid::Identity binding{};  // Apfelkern
   pid_t host = setexec ? 0 : fork_guest(binding);
   if (host < 0) {
     int e = errno;
     discard_child(pslot, slot, pid, 0);
-    return finish(trap::Sys::fail(d::err(e)));
+    return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
     {
@@ -1449,13 +1518,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           int st = 0;
           while (waitpid(host, &st, 0) < 0 && errno == EINTR) {}
           discard_child(pslot, slot, pid, host);
-          return finish(pr);
+          return pr;
         }
       }
     }
     if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
     ILOG(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
-    return finish(trap::Sys::ok());
+    return trap::Sys::ok();
   }
 
   // Child (or exec in place).
@@ -1556,7 +1625,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           // An entry may have been removed after validation. Do not start
           // the requested helper in the wrong directory in that case.
           if (e) {
-            if (setexec) return finish(trap::Sys::fail(e));
+            if (setexec) return trap::Sys::fail(e);
             on_exit(127 << 8);
             _exit(127);
           }
@@ -1593,7 +1662,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     threads::reset_after_fork(false);
   }
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(gpath, argv, envp);
+  enter_image(gpath, std::move(argv), std::move(envp));
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -1702,11 +1771,11 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   }
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
-  char** argv = copy_strings(a[1]);
-  if (script_path) argv = apfelkern::script_argv(argv, script_line, script_path);  // Apfelkern
+  auto argv = copy_args(a[1], script_line, script_path);
   const char* added[17];
   const int nadded = guest_env(gpath, added);
-  char** envp = copy_strings(a[2], added, nadded);
+  auto envp = copy_strings(reinterpret_cast<const char* const*>(a[2]), added, nadded);
+  if (!argv || !envp) return trap::Sys::fail(d::ENOMEM_);
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
   threads::kill_others();
@@ -1718,7 +1787,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   trap::reset_sync_after_fork();
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(path_copy, argv, envp);
+  enter_image(path_copy, std::move(argv), std::move(envp));
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
@@ -2041,6 +2110,19 @@ int32_t guest_pid_of(int32_t host_pid) {
   shm::Hold h(g->lock);
   Proc* p = by_host_pid(host_pid);
   return p ? p->pid : -1;
+}
+
+// Apfelkern: only a live process in this guest with the same pidfs
+// identity as the socket peer may supply a local peer PID or credentials.
+int32_t local_peer_pid(int32_t host_pid, uint64_t device, uint64_t inode, Cred* peer_cred) {
+  if (host_pid <= 0 || !inode || apfelkern::host_pid::mode != apfelkern::host_pid::Mode::Verified)
+    return -1;
+  shm::Hold h(g->lock);
+  Proc* p = by_host_pid(host_pid);
+  if (!p || p->exited || p->host_identity.error || p->host_identity.device != device ||
+      p->host_identity.inode != inode) return -1;
+  if (peer_cred) *peer_cred = p->cred;
+  return p->pid;
 }
 
 int32_t guest_pid_of_signal_safe(int32_t host_pid) {

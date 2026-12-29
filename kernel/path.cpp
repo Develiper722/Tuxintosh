@@ -83,72 +83,98 @@ bool to_host(const char* guest, char* host) {
 }
 
 constexpr size_t kSysCacheSlots = 1024;
-// Apfelkern: store a key and optional target separately from the lock.
-// A slot gets each block at most once under its private busy flag. Keep
-// first-use order in *each* array so one long key per page of short names
-// cannot fault in all the tails. No free list, eviction or shared state.
+// Apfelkern: each process follows hundreds of paths in the same sealed
+// directories. Retain exact keys, including case and spelling, while storing
+// their common leading bytes once in read-only data. No cached result or
+// writable route storage is shared across processes.
+constexpr std::string_view kPrefixes[] = {
+    "", "/System/Library/PrivateFrameworks/", "/System/Library/Frameworks/", "/System/Library/"};
 struct Location {
-  uint16_t head = 0, tail = 0, extra = 0;  // one-based indices, 0 = unused
+  uint16_t head = 0, tail = 0, extra = 0, spill = 0;  // one-based, 0 = unused
+  uint8_t prefix = 0;
 };
 template <size_t Count>
 struct RouteText {
   static_assert(Count <= UINT16_MAX);
-  static constexpr size_t kShort = 128;
-  std::atomic<size_t> heads{0}, tails{0}, extras{0};
-  char first[Count][kShort], rest[Count][256 - kShort], overflow[Count][256];
+  std::atomic<size_t> heads{0}, tails{0}, extras{0}, spills{0};
+  char first[Count][64], second[Count][64], last[Count][128], overflow[Count][256];
 
-  // Every counter has at most Count owners. A fork through an insertion
-  // inherits a busy (unused) slot and never recycles that slot's indices.
+  // Allocate at most once per owner, in first-use order independently in each
+  // array. A fork through an insertion inherits a busy (unusable) slot.
   static void reserve(uint16_t& id, std::atomic<size_t>& next) {
     if (!id) id = static_cast<uint16_t>(1 + next.fetch_add(1, std::memory_order_relaxed));
   }
 
   bool matches(const Location& loc, const char* key, size_t n) const {
-    return !memcmp(first[loc.head - 1], key, n < kShort ? n : kShort) &&
-           (n <= kShort || !memcmp(rest[loc.tail - 1], key + kShort, n - kShort));
+    const auto prefix = kPrefixes[loc.prefix];
+    if (!prefix.empty()) {
+      if (n < prefix.size() || memcmp(key, prefix.data(), prefix.size())) return false;
+      n -= prefix.size();
+      key += prefix.size();
+    }
+    if (n <= 64) return !memcmp(first[loc.head - 1], key, n);
+    if (memcmp(first[loc.head - 1], key, 64)) return false;
+    if (n <= 128) return !memcmp(second[loc.tail - 1], key + 64, n - 64);
+    return !memcmp(second[loc.tail - 1], key + 64, 64) &&
+           !memcmp(last[loc.extra - 1], key + 128, n - 128);
   }
 
-  // The key is length-delimited. Keep every target (including its NUL)
-  // contiguous, in the unused part of a key block whenever it fits.
+  // Store the target including its NUL in the first available contiguous
+  // space after the key, falling back to a full block for long targets.
   const char* target(const Location& loc, size_t n, size_t bytes) const {
-    if (n + bytes <= kShort) return first[loc.head - 1] + n;
-    const size_t offset = n > kShort ? n - kShort : 0;
-    if (offset + bytes <= 256 - kShort) return rest[loc.tail - 1] + offset;
-    return overflow[loc.extra - 1];
+    n -= kPrefixes[loc.prefix].size();
+    if (n + bytes <= 64) return first[loc.head - 1] + n;
+    if (bytes <= 64 && n + bytes <= 128) return second[loc.tail - 1] + (n > 64 ? n - 64 : 0);
+    if (bytes <= 128 && n + bytes <= 256) return last[loc.extra - 1] + (n > 128 ? n - 128 : 0);
+    return overflow[loc.spill - 1];
   }
 
   void put(Location& loc, const char* key, size_t n, const char* value, size_t bytes) {
+    loc.prefix = 0;
+    for (uint8_t i = 1; i < sizeof kPrefixes / sizeof *kPrefixes; ++i) {
+      const auto prefix = kPrefixes[i];
+      if (n >= prefix.size() && !memcmp(key, prefix.data(), prefix.size())) {
+        loc.prefix = i;
+        key += prefix.size();
+        n -= prefix.size();
+        break;
+      }
+    }
     reserve(loc.head, heads);
-    memcpy(first[loc.head - 1], key, n < kShort ? n : kShort);
-    if (n > kShort) {
+    memcpy(first[loc.head - 1], key, n < 64 ? n : 64);
+    if (n > 64) {
       reserve(loc.tail, tails);
-      memcpy(rest[loc.tail - 1], key + kShort, n - kShort);
+      memcpy(second[loc.tail - 1], key + 64, n < 128 ? n - 64 : 64);
+    }
+    if (n > 128) {
+      reserve(loc.extra, extras);
+      memcpy(last[loc.extra - 1], key + 128, n - 128);
     }
     if (!value) return;
-    if (n + bytes <= kShort) {
+    if (n + bytes <= 64) {
       memcpy(first[loc.head - 1] + n, value, bytes);
+    } else if (bytes <= 64 && n + bytes <= 128) {
+      reserve(loc.tail, tails);
+      memcpy(second[loc.tail - 1] + (n > 64 ? n - 64 : 0), value, bytes);
+    } else if (bytes <= 128 && n + bytes <= 256) {
+      reserve(loc.extra, extras);
+      memcpy(last[loc.extra - 1] + (n > 128 ? n - 128 : 0), value, bytes);
     } else {
-      const size_t offset = n > kShort ? n - kShort : 0;
-      if (offset + bytes <= 256 - kShort) {
-        reserve(loc.tail, tails);
-        memcpy(rest[loc.tail - 1] + offset, value, bytes);
-      } else {
-        reserve(loc.extra, extras);
-        memcpy(overflow[loc.extra - 1], value, bytes);
-      }
+      reserve(loc.spill, spills);
+      memcpy(overflow[loc.spill - 1], value, bytes);
     }
   }
 };
 RouteText<kSysCacheSlots> g_sys_text;
-struct alignas(32) SysCacheSlot {
+struct alignas(16) SysCacheSlot {
   std::atomic_flag busy{};
-  bool valid{false};
-  uint8_t kind{0};  // 1 = dir, 2 = symlink
+  uint8_t kind{0};  // 0 = empty, 1 = dir, 2 = symlink
   uint8_t klen{0};
   uint8_t tlen{0};
+  uint16_t tag{0};  // quick reject only, always verify the complete key
   Location text;
-  uint64_t hash{0};
 };
+static_assert(sizeof(SysCacheSlot) == 16);
 SysCacheSlot g_sys_cache[kSysCacheSlots];
 
 uint64_t fnv1a(const char* s, size_t n) {
@@ -183,7 +209,8 @@ bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint8_t* kind_ou
   SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
   if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
   bool hit = false;
-  if (slot.valid && slot.hash == h && slot.klen == klen && g_sys_text.matches(slot.text, key, klen)) {
+  if (slot.kind && slot.tag == static_cast<uint16_t>(h / kSysCacheSlots) &&
+      slot.klen == klen && g_sys_text.matches(slot.text, key, klen)) {
     if (slot.kind == 1) {
       *kind_out = 1;
       hit = true;
@@ -204,13 +231,11 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
   if (klen >= 256 || (kind == 2 && tlen >= 256)) return;
   SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
   if (slot.busy.test_and_set(std::memory_order_acquire)) return;
-  slot.valid = false;
-  slot.hash = h;
+  slot.tag = static_cast<uint16_t>(h / kSysCacheSlots);
   slot.klen = static_cast<uint8_t>(klen);
   slot.kind = kind;
   slot.tlen = kind == 2 ? static_cast<uint8_t>(tlen) : 0;
   g_sys_text.put(slot.text, key, klen, kind == 2 ? target : nullptr, slot.tlen + 1);
-  slot.valid = true;
   slot.busy.clear(std::memory_order_release);
 }
 
@@ -218,7 +243,7 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
 // directories, often through Framework.framework/Resources and Versions/Current.
 // Cache only the resolution of the parent. Walk the final component every time
 // so stat, open, lstat and readlink see its current metadata and error state.
-struct alignas(32) ParentRoute {
+struct alignas(16) ParentRoute {
   std::atomic_flag busy{};
   uint8_t key_size, path_size, links;
   bool same;
@@ -274,7 +299,7 @@ struct ParentLookup {
 
 // Apfelkern: called only while configuring the root before the guest starts.
 void reset_routes() {
-  for (SysCacheSlot& slot : g_sys_cache) slot.valid = false;
+  for (SysCacheSlot& slot : g_sys_cache) slot.kind = 0;
   for (ParentRoute& slot : g_parents) slot.key_size = 0;
 }
 

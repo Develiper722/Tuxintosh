@@ -28,6 +28,7 @@ struct Transaction {
 // The two outstanding transactions include the one waiting for GPU writes.
 struct Pipe {
   bool active = false;
+  unsigned head = 0;
   uint64_t key = 0, generation = 0;
   uint32_t issued = 0, begun = 0, completed = 0, completion_words = 0;
   Registration events;
@@ -56,7 +57,12 @@ void after_fork() {
   new (&mutex) std::mutex();
   new (&work) std::condition_variable();
   new (&progress) std::condition_variable();
-  for (auto& p : pipes) p = {};
+  // Apfelkern: most processes never open a display pipe. Leave their
+  // demand-zero pages untouched. Compare the entire record since a child
+  // can inherit a partially closed or not-yet-active pipe.
+  static constexpr Pipe empty{};
+  for (auto& p : pipes)
+    if (memcmp(&p, &empty, sizeof p) != 0) p = {};
   running = false;
 }
 
@@ -172,7 +178,7 @@ void* refresh(void*) {
       guard.lock();
       uint32_t old_front = 0;
       if (p.active && p.generation == live && ready) {
-        present(t.id, t.surface, false, nullptr, 0, &old_front);
+        present(t.id, t.surface, false, nullptr, 0, &old_front, p.head);
         if (log_on(Log::kFrames)) {
           static uint64_t since = frames_now_ns(), frames = 0, cpu_ns = 0;
           ++frames;
@@ -237,8 +243,11 @@ int32_t method(uint64_t key, uint32_t selector, const std::vector<uint64_t>& in,
   std::unique_lock<std::mutex> guard(mutex);
   Pipe* p = find(key);
   if (selector == 0) {
-    if (in.size() != 1 || out.size() != 1 || (static_cast<uint32_t>(in[0]) != 0 &&
-        static_cast<uint32_t>(in[0]) != UINT32_MAX)) return kIOReturnBadArgument;
+    if (in.size() != 1 || out.size() != 1) return kIOReturnBadArgument;
+    const uint32_t index = static_cast<uint32_t>(in[0]);
+    const unsigned head = index == UINT32_MAX ? 0u : index;
+    if (head >= intel_display::count()) return kIOReturnBadArgument;
+    if (p && p->head != head && (p->count || p->waiting || p->begun)) return kBusy;
     if (!p) {
       for (auto& slot : pipes)
         if (!slot.active) { p = &slot; break; }
@@ -247,8 +256,9 @@ int32_t method(uint64_t key, uint32_t selector, const std::vector<uint64_t>& in,
       p->generation = ++generation;
       p->active = true;
     }
+    p->head = head;
     out[0] = 1;  // Accelerator ID published for the Intel framebuffer.
-    ILOG(kMissing, "Intel pipe: associated display 0, accelerator 1");
+    ILOG(kMissing, "Intel pipe: associated display %u, accelerator 1", head);
     return 0;
   }
   if (!p) return kNotAttached;

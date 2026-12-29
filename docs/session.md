@@ -1,0 +1,81 @@
+# Tuxintosh at the Linux login screen
+
+The optional Wayland session starts a dedicated Hyprland compositor and runs Tuxintosh fullscreen. Closing macOS in this session reopens it. **Press Ctrl + Alt + Delete and choose Log out to return to the greeter.** You can still select your usual desktop there. The application menu shortcut keeps its ordinary close behavior.
+
+This is experimental. Tests cover simulated monitor reports, installation into temporary directories and recovery decisions. Login on a physical seat, input capture and recovery on real hardware still need verification. Keep a working desktop available and back up the Mac volume before changing builds.
+
+## Install
+
+1. Follow [Build and install](../README.md#build-and-install). Finish setup and verify the Mac opens as an app, then close it. Keep the built checkout in place.
+2. Use a display manager that reads `/usr/share/wayland-sessions`. Install a Lua-capable Hyprland providing `/usr/bin/start-hyprland` and `/usr/bin/hyprctl`, XWayland, libX11, the Qt Wayland plugin, `dbus-run-session`, and Python 3 with PyGObject and GTK 3. Install GTK Layer Shell for the recovery overlay and startup status. The controller calls `/usr/bin/python3`.
+3. For two monitors, also run `./scripts/build-dual.sh` after the base build. A fresh build with `./scripts/build-tuxintosh.sh --dual` includes this step.
+4. From the checkout, install the controller for your own account. Then register the shared login entry once as administrator.
+
+```sh
+./scripts/install-session.py
+sudo /usr/bin/python3 -IB scripts/install-session.py --register
+```
+
+The first command copies the controller, recovery UI, logo and configuration into `~/.local/lib/tuxintosh-session`. It records the checkout path. Run it again from the intended build after moving or updating it, while signed in to your regular Linux desktop.
+
+The administrator step adds only `/usr/local/bin/tuxintosh-session` and `/usr/share/wayland-sessions/tuxintosh.desktop`. It refuses conflicting files. The entry can appear for all accounts. Each account needs its own user installation. The wrapper refuses root and an existing graphical session. Installation leaves other login entries, defaults and autostart settings alone.
+
+When ready, save work, sign out, choose **Tuxintosh** at the greeter and sign in. The compositor uses temporary configuration and state directories, a private D-Bus session and a private control socket. Only its own instance receives display commands. Guest applications still run with your account's file access. Review the [Linux integration notes](../desktop/README.md) before enabling those components.
+
+## Monitor selection
+
+At each Mac boot the controller reads active outputs from its own compositor. It uses the leftmost compatible output first. With exactly two unmirrored, unrotated displays at scale 1 and equal pixel dimensions, it arranges them side by side and checks their positions before asking for a second guest display. Both physical displays stay on their preferred modes.
+
+The guest uses the detected size from 320 through 4095 pixels on each axis. The virtual refresh rate rounds to whole hertz and uses the lower rate for a pair. The virtual display clock can cap it below the physical rate, including a ceiling of 300 Hz. With missing or incompatible reports, extra outputs, a missing dual build or failed alignment, the controller requests one guest display. If no supported mode is available it requests 1920×1080 at 60 Hz.
+
+Automatic detection needs no connector names. To change the order, first list the connected ports from your regular Linux desktop. This reads the connector status without changing any settings.
+
+```sh
+for status in /sys/class/drm/card*-*/status; do
+    [ -r "$status" ] && [ "$(cat "$status")" = connected ] || continue
+    port=$(basename "$(dirname "$status")")
+    printf '%s\n' "${port#*-}"
+done
+```
+
+Use the connector spelling reported by Hyprland if it differs from the kernel list. For example, the same HDMI port might appear as `HDMI-1` under X11 and `HDMI-A-1` in the session. The controller uses the Hyprland name. To check the current configuration from a Linux terminal inside Tuxintosh, run `hyprctl monitors` on the session compositor.
+
+To override the order, rerun the user installer with the connector names. The following examples are alternatives. Each invocation replaces the account's session options. Combine `--previous` with the monitor options to keep both.
+
+```sh
+./scripts/install-session.py --primary DP-2 --secondary HDMI-A-1
+./scripts/install-session.py --single --primary eDP-1
+./scripts/install-session.py --previous /path/to/another/built/checkout
+```
+
+A missing requested connector falls back to one available display. **Ctrl + Alt + Home** restores the compositor's automatic layout and requests a single guest display on the next Mac boot in this login. Restart macOS through recovery after changing cables. Live guest reconfiguration is unsupported.
+
+## Recovery
+
+- **Ctrl + Alt + Escape** opens recovery. Choose **Return to macOS** or press Escape to resume a running guest. **Safe mode** tries software graphics on one display for one boot. **Previous version** is available with a second built checkout configured through `--previous`. It must have a compatible launcher. Both choices use the same Mac files and settings.
+- **Ctrl + Alt + Delete** opens the session menu. Choose **Log out** for a normal shutdown without a restart. After 125 seconds of shutdown, you can keep waiting or confirm a forced stop. **Force stop can lose unsaved work and damage files.** The guard targets its own launcher and verified children.
+- An early exit triggers retries after two and four seconds. The third short run opens recovery. Two minutes of uptime reset the counter. The guard requests shutdown if graphics or guest processes disappear. Suspected stalls prompt you before restarting. The controller checks its XWayland connection before each boot and can retry through native Wayland.
+- A separate running Mac can block startup. Close it before retrying. If the compositor itself fails, select a working desktop at the greeter. Check `~/.local/state/tuxintosh-session/session.log` for recent startup and recovery events.
+
+## Remove
+
+Leave Tuxintosh first. In your usual Linux desktop, remove your account's controller with the first command. Use the second command only when all accounts have finished using the shared entry. Use the same checkout version that registered it. Modified shared files are left in place.
+
+```sh
+./scripts/install-session.py --remove
+sudo /usr/bin/python3 -IB scripts/install-session.py --register --remove
+```
+
+Removal keeps the guest, event logs, checkout and normal desktop shortcut.
+
+## Offline checks
+
+Run these checks from the checkout with Python 3 and a C/C++20 toolchain. They use synthetic outputs and disposable files. They need no display, login manager, real guest or administrator privileges.
+
+```sh
+python3 -IB tests/test_session_login.py
+python3 -IB tests/test_session_launcher.py
+python3 -IB tests/test_monitor_detection.py
+python3 -IB tests/test_display_mode.py
+./tests/check-dual.sh
+```

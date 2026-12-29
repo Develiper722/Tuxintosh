@@ -38,6 +38,7 @@ extern int pthread_mutex_unlock(pthread_mutex_t*);
 extern int mach_timebase_info(mach_timebase_info_data_t*);
 extern UInt64 mach_absolute_time(void);
 extern int open(const char*, int, ...);
+extern long read(int, void*, size_t);
 extern long write(int, const void*, size_t);
 extern int close(int);
 extern int socket(int, int, int);

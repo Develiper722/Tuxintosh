@@ -23,3 +23,6 @@ read -r -a flags <<<"$(pkg-config --cflags --libs wayland-client)"
 "${CC:-cc}" -O2 -Wall -Wextra -Wno-missing-field-initializers -I"$tmp" \
     "$here/client.c" "${bindings[@]}" -o "$tmp/client" "${flags[@]}"
 timeout 20 python3 -IB "$here/synthetic.py" "$out/apfelkern-wayland" "$tmp/client"
+timeout 20 python3 -IB "$here/confine.py" "$out/apfelkern-wayland" "$tmp/client"
+timeout 40 python3 -IB "$here/clipboard.py" "$out/apfelkern-wayland" "$tmp/client"
+timeout 20 python3 -IB "$here/actions.py" "$out/apfelkern-wayland" "$tmp/client"

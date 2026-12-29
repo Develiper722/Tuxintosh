@@ -27,7 +27,7 @@ namespace idroid::vm {
 namespace {
 
 constexpr uint64_t kPages = (kGuestHi - kGuestLo) / kPage;
-uint64_t g_bits[kPages / 64];  // 1 = used
+alignas(4096) uint64_t g_bits[kPages / 64];  // 1 = used
 std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
@@ -219,6 +219,25 @@ void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
 // Clears allocator bits in [lo, hi) while leaving [kNestingStart, kNestingEnd) marked used,
 // keeping the nesting range's bitmap pages untouched and shared across forks.
 void clear_outside_nesting(uint64_t lo, uint64_t hi) {
+#if defined(__x86_64__) && defined(__linux__) && defined(MADV_DONTNEED)
+  // A complete x86 exec starts with an empty low map. Only this private
+  // zero-initialized bitmap occupies these pages. Avoid copying the parent's
+  // bits just to clear them, and never discard a partial map or kept range.
+  static_assert(sizeof(g_bits) % 4096 == 0);
+  if (lo == kGuestLo && hi == kGuestHi && kNestingStart == kNestingEnd &&
+      sysconf(_SC_PAGESIZE) == 4096) {
+    const int saved = errno;
+    if (madvise(g_bits, sizeof(g_bits), MADV_DONTNEED) != 0) {
+      // Advice can fail after partial progress. Clear remaining set words
+      // without faulting the entire bitmap in as private dirty memory.
+      for (auto& word : g_bits)
+        if (word) word = 0;
+    }
+    g_used_pages.store(0, std::memory_order_relaxed);
+    errno = saved;
+    return;
+  }
+#endif
   if (lo < kNestingStart) {
     uint64_t end = hi < kNestingStart ? hi : kNestingStart;
     set_range((lo - kGuestLo) / kPage, (end - lo) / kPage, false);
@@ -776,19 +795,13 @@ bool copy_populated_pages(int fd, uint64_t addr, uint64_t len) {
 
 }  // namespace
 
-bool make_shareable(uint64_t addr, uint64_t len, int prot) {
+bool make_shareable(uint64_t addr, uint64_t len, int prot, int fd) {
   memobj::prepare_write(addr, len);
   memobj::forget_region(addr, len);
   note_ro_cache_write(addr, len);
   std::lock_guard<std::mutex> hold(g_share_lock);
   const ShareSource kind = classify_share_source(addr, len);
   if (kind == ShareSource::kAlreadyShared) return true;
-  int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
-  if (fd < 0) return false;
-  if (ftruncate(fd, static_cast<off_t>(len)) != 0) {
-    close(fd);
-    return false;
-  }
   void* at = reinterpret_cast<void*>(addr);
   g_held_lo = addr;
   g_held_hi = addr + len;
@@ -805,7 +818,6 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   }
   const bool ok = mmap(at, len, prot, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
   if (!ok) mprotect(at, len, prot);
-  close(fd);
   g_released_ns = monotonic_ns();
   g_holding = 0;
   syscall(SYS_futex, &g_holding, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);

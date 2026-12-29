@@ -5,7 +5,8 @@
 // namespace, next to the registry helpers. Layouts from the Reims GPU driver
 // (guest/kext/src/RgfxDeviceControl.cpp, RgfxAgdcDisplays.hpp, ReimsGraphics.cpp
 // and RgfxAccelerator.cpp, revision 35ae0d81) and IOGraphicsTypes.h (WSAA).
-// Only the one framebuffer already in the prepared registry is driven here.
+// The login session may opt in to a second independent port on the same
+// accelerator. The on-disk registry and the ordinary single-panel boot stay intact.
 
 std::string path_of(int i, const std::string& plane);
 uint64_t num_of(const Value& d, const char* key);
@@ -17,11 +18,20 @@ struct Display {
   uint32_t width = 0, height = 0;
   std::string edid;
 };
-Display display;
+Display display, right;
+
+uint32_t count() { return right.framebuffer >= 0 ? 2u : 1u; }
+const Display& port(unsigned i) { return i ? right : display; }
+bool is_framebuffer(int node) {
+  return node >= 0 && (node == display.framebuffer || node == right.framebuffer);
+}
+unsigned index_of(const Node& fb) {
+  return right.framebuffer >= 0 && &fb == &g_nodes[right.framebuffer] ? 1u : 0u;
+}
 
 // A set by the window server is visible to other clients after fork.
 struct Shared {
-  std::atomic<uint32_t> wsaa{0};
+  std::atomic<uint32_t> wsaa[2]{};
   std::atomic<uint32_t> init_flags{0};
 };
 Shared* shared = nullptr;
@@ -45,6 +55,84 @@ Value boolean(bool b) {
   v.t = Value::kBool;
   v.b = b;
   return v;
+}
+
+// Build a second IOService branch from the prepared, mode-adjusted Intel
+// framebuffer. Reims uses one dependent group on the PCI device and one
+// IOAccelIndex per display. Keep display0 under each independent framebuffer.
+void attach_right(uint64_t last_id) {
+  const int fb = display.framebuffer;
+  if (last_id > UINT64_MAX - 3 || display.edid.size() != 128) return;
+  int connection = -1, screen = -1;
+  for (int c : g_nodes[fb].children) {
+    if (!conforms(g_nodes[c], "IODisplayConnect")) continue;
+    for (int d : g_nodes[c].children) {
+      if (!conforms(g_nodes[d], "IODisplay")) continue;
+      const Value* edid = g_nodes[d].props.get("IODisplayEDID");
+      if (!edid || edid->t != Value::kData || edid->s.size() != 128) continue;
+      connection = c;
+      screen = d;
+      break;
+    }
+    if (screen >= 0) break;
+  }
+  if (screen < 0) return;
+
+  const int next = static_cast<int>(g_nodes.size());
+  Node second = g_nodes[fb], connector = g_nodes[connection], monitor = g_nodes[screen];
+  second.id = last_id + 1;
+  // Qualify both registry names. An unqualified name is also an alias
+  // for a unit in from_path(), which would otherwise hide the right port.
+  const std::string original_name = second.name;
+  g_nodes[fb].name += "@0";
+  second.name += "@1";
+  second.children = {next + 1};
+  set_prop(second.props, "IOAccelIndex", make_num(1, 32));
+  set_prop(second.props, "IOFBDependentIndex", make_num(1, 32));
+  set_prop(second.props, "IOFramebufferOpenGLIndex", make_num(1));
+  connector.id = last_id + 2;
+  connector.parent = next;
+  connector.children = {next + 2};
+  monitor.id = last_id + 3;
+  monitor.parent = next + 1;
+  monitor.children.clear();
+  // Synthetic TUX1 and TUX2 serials also let the session layout helper
+  // identify the primary without relying on enumeration order or real IDs.
+  auto identify = [&](Node& target, const std::string& name, uint32_t serial) {
+    set_prop(target.props, "DisplaySerialNumber", make_num(serial, 32));
+    Value flags;
+    flags.t = Value::kData;
+    flags.s.assign(4, 0);
+    set_prop(target.props, "IODisplayConnectFlags", std::move(flags));
+    for (auto& [key, value] : target.props.dict) {
+      if (key == "IODisplayPrefsKey") {
+        const std::string needle = "/" + original_name + "/";
+        const auto start = value.s.find(needle);
+        if (start != std::string::npos)
+          value.s.replace(start, needle.size(), "/" + name + "/");
+      }
+      if ((key != "IODisplayEDID" && key != "IODisplayEDIDOriginal") ||
+          value.t != Value::kData || value.s.size() != 128) continue;
+      auto* data = reinterpret_cast<uint8_t*>(value.s.data());
+      for (unsigned b = 0; b < 4; ++b) data[12 + b] = static_cast<uint8_t>(serial >> (8 * b));
+      uint8_t sum = 0;
+      for (unsigned i = 0; i < 127; ++i) sum += data[i];
+      data[127] = static_cast<uint8_t>(-sum);
+    }
+  };
+  identify(g_nodes[screen], g_nodes[fb].name, 0x54555831);
+  identify(monitor, second.name, 0x54555832);
+  display.edid = g_nodes[screen].props.get("IODisplayEDID")->s;
+  right = display;
+  right.framebuffer = next;
+  right.edid = monitor.props.get("IODisplayEDID")->s;
+  set_prop(g_nodes[display.accelerator].props, "DisplayPortCount", make_num(2, 32));
+  g_nodes[display.card].children.push_back(next);
+  g_nodes.push_back(std::move(second));
+  g_nodes.push_back(std::move(connector));
+  g_nodes.push_back(std::move(monitor));
+  ILOG(kFrames, "intel display: second framebuffer %#llx at +%u+0, %ux%u",
+       (unsigned long long)g_nodes[next].id, display.width, right.width, right.height);
 }
 
 void attach() {
@@ -160,6 +248,7 @@ void attach() {
   display.control = static_cast<int>(g_nodes.size());
   g_nodes[card].children.push_back(display.control);
   g_nodes.push_back(std::move(n));
+  if (hostlink::g_dual_panel) attach_right(last_id + 1);
   ILOG(kFrames, "intel display: PCI %#llx AGDC %#llx accelerator %#llx framebuffer %#llx, %ux%u",
        (unsigned long long)g_nodes[card].id, (unsigned long long)g_nodes[display.control].id,
        (unsigned long long)g_nodes[accelerator].id, (unsigned long long)g_nodes[fb].id,
@@ -214,13 +303,13 @@ int32_t attribute(uint32_t selector, const std::string& in, uint64_t capacity,
     case 0x980:
       // Mask bit 1 is the first port. The user client returns registry IDs,
       // not kernel pointers. The last of the five counts is read by IOPresentment.
-      for (size_t i = 0; i < 4; ++i) put(i * 8, 2, 8);
-      for (size_t i = 0; i < 5; ++i) put(0x20 + i * 4, 1);
+      for (size_t i = 0; i < 4; ++i) put(i * 8, ((1ull << count()) - 1) << 1, 8);
+      for (size_t i = 0; i < 5; ++i) put(0x20 + i * 4, count());
       put(0x34, g_nodes[display.card].id, 8);
-      put(0x3c, g_nodes[display.framebuffer].id, 8);
+      for (unsigned i = 0; i < count(); ++i) put(0x3c + i * 8, g_nodes[port(i).framebuffer].id, 8);
       break;
     case 0x921:
-      // Reims' single-pipe ABI record. The mode size itself is a 0x711 query.
+      // Reims' per-pipe ABI record. The mode size itself is a 0x711 query.
       put(8, 1, 8);
       put(0x1c, 0x500);
       put(0x20, 0x400);
@@ -231,22 +320,24 @@ int32_t attribute(uint32_t selector, const std::string& in, uint64_t capacity,
     case 0x925:
       // The type-2 IOPresentment client on macOS 26.7.3 sends the zero-based
       // framebuffer index. Reims' vendor callback below Apple's AGDC layer
-      // receives the one-based port number. Both name our single connector.
-      if (in.size() != size || read32(0) > 1) return kIOReturnBadArgument;
+      // receives the one-based port number. Both conventions report a connected port.
+      if (in.size() != size || read32(0) > count()) return kIOReturnBadArgument;
       memcpy(out.data(), in.data(), 8);
       put(8, 1); // the prepared framebuffer has a single connected display
       break;
     case 0x986: {
-      if (in.size() != size || read32(0) != 1) return kIOReturnBadArgument;
+      if (in.size() != size || !read32(0) || read32(0) > count()) return kIOReturnBadArgument;
+      const auto& edid = port(read32(0) - 1).edid;
       const uint32_t block = read32(8);
-      if (block >= display.edid.size() / 128) return kIOReturnNotFound;
+      if (block >= edid.size() / 128) return kIOReturnNotFound;
       memcpy(out.data(), in.data(), 12);
-      memcpy(out.data() + 12, display.edid.data() + 128 * block, 128);
+      memcpy(out.data() + 12, edid.data() + 128 * block, 128);
       break;
     }
     case 0x711: {
       // The capability request uses a zero-based pipe, unlike 0x925/0x986.
-      if (in.size() != size || read32(0) != 0) return kIOReturnBadArgument;
+      if (in.size() != size || read32(0) >= count()) return kIOReturnBadArgument;
+      const Display& panel = port(read32(0));
       const uint32_t query = read32(4);
       if (!query || (query & (query - 1)) || !(query & 0xffbf)) return kIOReturnUnsupported;
       memcpy(out.data(), in.data(), 8);
@@ -263,10 +354,10 @@ int32_t attribute(uint32_t selector, const std::string& in, uint64_t capacity,
         for (size_t i = 0; i < 2; ++i) {
           const size_t at = entry + 0x1c + i * 0x188;
           put(at, 1, 8);
-          put(at + 8, display.height);
-          put(at + 12, display.width);
-          put(at + 16, display.height);
-          put(at + 20, display.width);
+          put(at + 8, panel.height);
+          put(at + 12, panel.width);
+          put(at + 16, panel.height);
+          put(at + 20, panel.width);
           put(at + 24, 0x10000);
         }
       }

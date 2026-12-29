@@ -45,7 +45,20 @@ QScreen* fullscreenTarget(bool leftmost, const QString& output) {
   return left;
 }
 
-void showFullscreen(MainWindow& window, QPointer<QScreen> target) {
+// XWayland connector names need not match DRM. The login session has
+// already set the monitor modes and arrangement before spawning Qt.
+QScreen* rightNeighbor(QScreen* left) {
+  if (!left) return nullptr;
+  const QRect a = left->geometry();
+  for (auto* screen : left->virtualSiblings()) {
+    const QRect b = screen->geometry();
+    if (screen != left && b.top() == a.top() && b.left() == a.x() + a.width() &&
+        b.size() == a.size()) return screen;
+  }
+  return nullptr;
+}
+
+void showFullscreen(QMainWindow& window, QPointer<QScreen> target) {
   window.setWindowFlag(Qt::FramelessWindowHint);
   window.winId();
   if (target) {
@@ -219,9 +232,23 @@ int main(int argc, char** argv) {
     return app.exec();
   }
 
+  // Match the dedicated kernel's exact opt-in. Ordinary desktop runs still
+  // use the launcher's snapshot of the output under the pointer.
+  const bool dualRequested = qgetenv("TUX_DUAL_DISPLAY") == "1";
+  QPointer<QScreen> mainScreen;
+  if (o.fullscreen)
+    mainScreen = fullscreenTarget(leftmost || dualRequested, parser.value(QStringLiteral("fullscreen-output")));
+  QPointer<QScreen> otherScreen = dualRequested ? rightNeighbor(mainScreen) : nullptr;
+  o.dual = !otherScreen.isNull();
+  if (dualRequested && !o.dual) {
+    // Never let the guest map windows or the cursor to an invisible output.
+    qWarning() << "Apfelkern: no adjacent pair of equal fullscreen outputs, using one display";
+    qunsetenv("TUX_DUAL_DISPLAY");
+  }
   MainWindow window(o);
   if (o.fullscreen) {
-    showFullscreen(window, fullscreenTarget(leftmost, parser.value(QStringLiteral("fullscreen-output"))));
+    if (window.rightWindow()) showFullscreen(*window.rightWindow(), otherScreen);
+    showFullscreen(window, mainScreen);
   } else {
     window.resize(1100, 860);
     window.show();

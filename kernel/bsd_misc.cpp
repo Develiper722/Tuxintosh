@@ -24,6 +24,7 @@
 #include "mig.h"
 #include "proc.h"
 #include "shm.h"
+#include "audit_table.h"
 #include "trap.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
@@ -53,55 +54,12 @@ using proc::kSystemPersona;
 // Audit sessions (Security.framework SessionCreate/SessionGetInfo, libbsm audit_get/set_sflags,
 // logind, securityd). Shared across processes so A_GETSINFO_ADDR / A_GETSFLAGS / A_SETSFLAGS
 // and audit_session_join observe the same session table.
-struct AuditSession {
-  bool used;
-  int32_t asid;
-  int32_t auid;
-  uint32_t mask_s, mask_f;
-  uint8_t termid[24];
-  uint64_t flags;
-};
-struct AuditTable {
-  shm::Lock lock;
-  int32_t next_asid;
-  AuditSession sessions[128];
-};
-AuditTable* g_audit;
+using AuditSession = audit::Session;
+using AuditTable = audit::Table;
 
 AuditTable* audit_table() {
-  if (!g_audit) {
-    g_audit = static_cast<AuditTable*>(proc::shared_slot("audit", sizeof(AuditTable)));
-    shm::Hold h(g_audit->lock);
-    if (g_audit->next_asid == 0) {
-      g_audit->next_asid = 100001;
-      auto& s = g_audit->sessions[0];
-      s.used = true;
-      s.asid = 100000;
-      s.auid = -1;
-      s.flags = 0x1;  // AU_SESSION_FLAG_IS_INITIAL
-    }
-  }
-  return g_audit;
-}
-
-AuditSession* audit_find_locked(AuditTable* t, int32_t asid) {
-  for (auto& s : t->sessions)
-    if (s.used && s.asid == asid) return &s;
-  return nullptr;
-}
-
-AuditSession* audit_alloc_locked(AuditTable* t, int32_t asid) {
-  if (auto* s = audit_find_locked(t, asid)) return s;
-  for (auto& s : t->sessions) {
-    if (!s.used) {
-      memset(&s, 0, sizeof s);
-      s.used = true;
-      s.asid = asid;
-      s.auid = -1;
-      return &s;
-    }
-  }
-  return nullptr;
+  // Created before fork. No lazy per-process initialization races.
+  return static_cast<AuditTable*>(proc::shared_slot("audit", sizeof(AuditTable)));
 }
 
 void audit_write_addr(const AuditSession& s, uint8_t* dst, size_t len) {
@@ -342,7 +300,7 @@ Sys persona_call(const uint64_t* a) {
 int32_t audit_auid_of(int32_t asid) {
   auto* t = audit_table();
   shm::Hold h(t->lock);
-  auto* s = audit_find_locked(t, asid ? asid : 100000);
+  auto* s = t->find(asid ? asid : 100000);
   return s ? s->auid : -1;
 }
 
@@ -482,7 +440,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         memcpy(&req, gp<uint8_t>(a[1]) + 36, 4);
         auto* t = audit_table();
         shm::Hold h(t->lock);
-        auto* s = audit_find_locked(t, req ? req : proc::asid());
+        auto* s = t->find(req ? req : proc::asid());
         if (!s) { *out = Sys::fail(d::EINVAL_); return true; }
         audit_write_addr(*s, gp<uint8_t>(a[1]), len);
         *out = Sys::ok(0);
@@ -492,7 +450,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (!a[1] || len < 8) { *out = Sys::fail(d::EINVAL_); return true; }
         auto* t = audit_table();
         shm::Hold h(t->lock);
-        auto* s = audit_find_locked(t, proc::asid());
+        auto* s = t->find(proc::asid());
         uint64_t fl = s ? s->flags : 0;
         memcpy(gp<uint8_t>(a[1]), &fl, 8);
         *out = Sys::ok(0);
@@ -504,8 +462,9 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         memcpy(&fl, gp<uint8_t>(a[1]), 8);
         auto* t = audit_table();
         shm::Hold h(t->lock);
-        auto* s = audit_alloc_locked(t, proc::asid());
-        if (s) s->flags = fl;
+        auto* s = t->get(proc::asid());
+        if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
+        s->flags = fl;
         *out = Sys::ok(0);
         return true;
       }
@@ -516,7 +475,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         int32_t id = proc::asid_of_pid(pid);
         auto* t = audit_table();
         shm::Hold h(t->lock);
-        auto* s = audit_find_locked(t, id);
+        auto* s = t->find(id);
         if (!s) { *out = Sys::fail(d::EINVAL_); return true; }
         audit_write_addr(*s, gp<uint8_t>(a[1]) + 4, len - 4);
         *out = Sys::ok(0);
@@ -540,11 +499,10 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int32_t new_asid = 0;
       {
         shm::Hold h(t->lock);
-        if (req_asid == -1 /*AU_ASSIGN_ASID*/) new_asid = t->next_asid++;
-        else if (req_asid == 0) new_asid = proc::asid();
-        else new_asid = req_asid;
-        auto* s = audit_alloc_locked(t, new_asid);
+        auto* s = req_asid == -1 /*AU_ASSIGN_ASID*/
+                      ? t->assign() : t->get(req_asid ? req_asid : proc::asid());
         if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
+        new_asid = s->asid;
         s->auid = auid;
         s->mask_s = ms;
         s->mask_f = mf;
@@ -693,7 +651,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (!a[0] || !copy_in(&auid, a[0], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
       auto* t = audit_table();
       shm::Hold h(t->lock);
-      auto* s = audit_alloc_locked(t, proc::asid());
+      auto* s = t->get(proc::asid());
       if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
       s->auid = auid;
       *out = Sys::ok(0);
@@ -703,7 +661,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0] && a[1]) {
         auto* t = audit_table();
         shm::Hold h(t->lock);
-        auto* s = audit_find_locked(t, proc::asid());
+        auto* s = t->find(proc::asid());
         if (s) {
           audit_write_addr(*s, gp<uint8_t>(a[0]), a[1]);
         } else {

@@ -48,6 +48,8 @@ func createFixture(t *testing.T) *fixture {
 	for _, p := range []string{docs + "/note.txt", docs + "/.dot", home + "/.ssh/key", home + "/.steam/game", docs + "/Codex/secret", docs + "/excluded/item", docs + "/test.sav", docs + "/.env", docs + "/Vodka-data", docs + "/secret.pem", "/usr/share/public", "/home/other/thing", "/mnt/other", "/dev/test"} {
 		must(t, os.WriteFile(src+p, []byte("example"), 0640))
 	}
+	// Test an exact mode even when the builder uses a restrictive umask.
+	must(t, os.Chmod(src+"/usr/share/public", 0640))
 	must(t, os.Link(src+home+"/.ssh/key", src+docs+"/linkToPrivateFile"))
 	must(t, unix.Mkfifo(src+docs+"/fifo", 0600))
 	for name, target := range map[string]string{"alias": "note.txt", "abs": "/usr/share/public", "bad": "../.ssh/key", "branch": "../.ssh", "chain": "bad", "badabs": "/mnt/other", "escape": "../../../../usr/share/public", "loop": "loop", "hidden-dir": "excluded", "broken": "missing", "folder": "/usr/share"} {

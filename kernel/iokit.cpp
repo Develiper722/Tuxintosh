@@ -314,6 +314,8 @@ std::vector<uint8_t> serialize(const Value& v) {
   return o;
 }
 
+#include "surface_values.inc"
+
 // IOKit's XML (OSSerialize): no plist wrapper.
 void xml(std::string& o, const Value& v) {
   auto esc = [&](const std::string& s) {
@@ -555,7 +557,7 @@ void add_virtual_services() {
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")}};
   if (intel) {
-    // Apfelkern: the Metal plug-in's public IOKit class and its single display.
+    // Apfelkern: intel_display::attach can publish a second display port.
     Value ports;
     ports.t = Value::kNumber;
     ports.num = 1;
@@ -690,6 +692,33 @@ void add_network_stack() {
 // keys: the endpoint has none (its client's selector 2). It hangs below IOResources, in the
 // IOService plane: the device tree's "smc" node is in IODeviceTree's alone.
 // Apfelkern: registry entry from tiann/iDroid 0318f3a5ea84.
+// fwprep creates a password-backed local Mac account, independently of
+// the phone passcode model. Inspect only the directory service's authority
+// metadata. Do not parse, cache or log credential material.
+static bool configured_mac_password() {
+  if (!identity::mac()) return false;
+  char hp[path::kMax];
+  if (path::resolve("/private/var/db/dslocal/nodes/Default/users/darwin.plist", false, hp,
+                    nullptr, nullptr, true)) return false;
+  int fd = open(hp, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) return false;
+  struct stat st{};
+  bool found = false;
+  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && !(st.st_mode & 0022) &&
+      st.st_size > 0 && st.st_size <= 1024*1024) {
+    const size_t bytes = size_t(st.st_size);
+    void* map = mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map != MAP_FAILED) {
+      constexpr char field[] = "authentication_authority", auth[] = ";ShadowHash;";
+      found = memmem(map, bytes, field, sizeof(field)-1) &&
+              memmem(map, bytes, auth, sizeof(auth)-1);
+      munmap(map, bytes);
+    }
+  }
+  close(fd);
+  return found;
+}
+
 void add_credential_manager() {
   int parent = -1;
   uint64_t top = 0;
@@ -1297,7 +1326,7 @@ struct FrontBuffer {
   uint32_t id = 0;
   hostlink::Picture picture{};
 };
-FrontBuffer g_front;
+FrontBuffer g_fronts[2];
 // The surface a thread of the link reads: held for the read, so its pages stay.
 thread_local uint32_t t_front_read = 0;
 
@@ -1305,15 +1334,16 @@ thread_local uint32_t t_front_read = 0;
 // making the pixels current may wait for the GPU, whose work on the surface may wait for a
 // swap to be shown, and showing one takes the lock. (So a swap may come meanwhile, and what
 // is read is then a later picture of that surface: one that was or will be on the screen.)
-bool front_lock(hostlink::Picture* out) {
+bool front_lock(hostlink::Picture* out, unsigned head) {
+  auto& front = g_fronts[head];
   uint32_t id;
   {
-    std::lock_guard<std::mutex> hold(g_front.lock);
-    id = g_front.id;
+    std::lock_guard<std::mutex> hold(front.lock);
+    id = front.id;
     iosurface::Props lay;
     void* base = nullptr;
     if (!id || !iosurface::hold(id, &lay, &base)) return false;
-    *out = g_front.picture;
+    *out = front.picture;
   }
   // Apfelkern: the panel skips this frame on failure and will not unlock it.
   if (!iosurface::cpu_reads(id)) {
@@ -1333,15 +1363,16 @@ void front_unlock() {
 std::atomic<bool> g_front_on_host{false};
 // Apfelkern: a committed GPU frame wakes the panel itself. Avoid rereading
 // the same 8 MiB IOSurface each tick while the desktop is stationary.
-std::atomic<bool> g_intel_scanout{false};
+std::atomic<bool> g_intel_scanout[2]{};
 
 // `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
 // reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
 // the host times its part of the frame from (kernel/gpu_link.h's kPresent).
 void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
-             uint64_t since_ns = 0, uint32_t* deferred_front = nullptr) {
+             uint64_t since_ns = 0, uint32_t* deferred_front = nullptr, unsigned head = 0) {
+  auto& front = g_fronts[head];
   if (copied) *copied = false;
-  if (surface_id != g_front.id) {
+  if (surface_id != front.id) {
     iosurface::Props lay;
     void* base = nullptr;
     if (!iosurface::hold(surface_id, &lay, &base)) {
@@ -1370,23 +1401,24 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
     }
     uint32_t old;
     {
-      std::lock_guard<std::mutex> hold(g_front.lock);
-      old = g_front.id;
-      g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+      std::lock_guard<std::mutex> hold(front.lock);
+      old = front.id;
+      front.id = surface_id;
+      front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
     }
     // Apfelkern: Intel presents under the pipe mutex. The final release can
     // wait on the GPU. Transfer the old front-buffer hold to the worker.
     if (deferred_front) *deferred_front = old;
     else if (old) iosurface::unhold(old);
   }
-  hostlink::set_scanout(front_lock, front_unlock);
-  if (gpu::glass()) g_intel_scanout.store(true);
+  hostlink::set_scanout(front_lock, front_unlock, head);
+  if (gpu::glass()) g_intel_scanout[head].store(true);
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
   const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
-  g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
+  // Only the original mobile swap queue can present directly to a GPU host.
+  if (!head) g_front_on_host.store(on_host);
+  if (!on_host) hostlink::changed(false, head);
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
@@ -2465,13 +2497,14 @@ struct Framebuffer {
   uint32_t width = 0, height = 0;
   std::atomic<bool> watched{false};
 };
-Framebuffer g_fb;
+Framebuffer g_framebuffers[2];
 constexpr uint32_t kFbCursorMemory = 100, kFbVramMemory = 110;
 constexpr int32_t kFbMode = 1;  // the one display mode's ID
 
-bool fb_lock(hostlink::Picture* out) {
-  if (!g_fb.vram) return false;
-  *out = {reinterpret_cast<const uint8_t*>(g_fb.vram), g_fb.width, g_fb.height, uint64_t{g_fb.width} * 4, false};
+bool fb_lock(hostlink::Picture* out, unsigned head) {
+  const auto& fb = g_framebuffers[head];
+  if (!fb.vram) return false;
+  *out = {reinterpret_cast<const uint8_t*>(fb.vram), fb.width, fb.height, uint64_t{fb.width} * 4, false};
   return true;
 }
 void fb_unlock() {}
@@ -2480,7 +2513,7 @@ void fb_unlock() {}
 // StdFBShmem_t offsets published in IOGraphics/IOFramebufferShared.h.
 // Keep these on the same mach_absolute_time grid as the Intel display pipe.
 // Publish the timestamp last, after period and count are coherent.
-std::atomic<uint64_t> g_vbl_page{0};
+std::atomic<uint64_t> g_vbl_page[2]{};
 void intel_vbl(uint64_t page) {
   if (!page) return;
   auto* data = reinterpret_cast<uint64_t*>(page);
@@ -2497,25 +2530,27 @@ void intel_vbl(uint64_t page) {
   __atomic_store_n(&data[8], at, __ATOMIC_RELEASE);
 }
 
-void* fb_watch(void*) {
+void* fb_watch(void* opaque) {
+  const unsigned head = static_cast<Framebuffer*>(opaque) == &g_framebuffers[1] ? 1u : 0u;
   hostlink::PanelPacer pacer;
   for (;;) {
     pacer.wait(hostlink::panelRefreshHz());
-    intel_vbl(g_vbl_page.load());
-    if (!g_intel_scanout.load()) hostlink::changed();
+    intel_vbl(g_vbl_page[head].load());
+    if (!g_intel_scanout[head].load()) hostlink::changed(false, head);
   }
   return nullptr;
 }
 
 // The card's memory, made at the first call that needs it. False: there is no memory for it.
 bool fb_ready(const Node& n) {
-  if (g_fb.vram) return true;
-  g_fb.width = static_cast<uint32_t>(num_of(n.props, "IOFBWidth"));
-  g_fb.height = static_cast<uint32_t>(num_of(n.props, "IOFBHeight"));
-  if (!g_fb.width || !g_fb.height || g_fb.width > 8192 || g_fb.height > 8192) return false;
-  g_fb.vram_bytes = (uint64_t{g_fb.width} * g_fb.height * 4 + 0xfff) & ~uint64_t{0xfff};
-  if (vm::map_anon(&g_fb.vram, g_fb.vram_bytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
-    g_fb.vram = 0;
+  auto& fb = g_framebuffers[intel_display::index_of(n)];
+  if (fb.vram) return true;
+  fb.width = static_cast<uint32_t>(num_of(n.props, "IOFBWidth"));
+  fb.height = static_cast<uint32_t>(num_of(n.props, "IOFBHeight"));
+  if (!fb.width || !fb.height || fb.width > 8192 || fb.height > 8192) return false;
+  fb.vram_bytes = (uint64_t{fb.width} * fb.height * 4 + 0xfff) & ~uint64_t{0xfff};
+  if (vm::map_anon(&fb.vram, fb.vram_bytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
+    fb.vram = 0;
     return false;
   }
   return true;
@@ -2525,24 +2560,27 @@ bool fb_ready(const Node& n) {
 // client (type 1) can query modes or map memory first, even in this process.
 // A rejected map or a property query must not claim the panel or a VBL thread.
 int32_t fb_map(const Node& n, uint32_t client_type, uint32_t mtype) {
+  const unsigned head = intel_display::index_of(n);
+  auto& fb = g_framebuffers[head];
+  auto& front = g_fronts[head];
   if (mtype != kFbCursorMemory && mtype != kFbVramMemory && mtype != 0) return kIOReturnUnsupported;
-  if ((mtype == kFbCursorMemory && !g_fb.cursor) || !fb_ready(n)) return kIOReturnNoMemory;
-  if (client_type != 0 || g_fb.watched.exchange(true)) return 0;
+  if ((mtype == kFbCursorMemory && !fb.cursor) || !fb_ready(n)) return kIOReturnNoMemory;
+  if (client_type != 0 || fb.watched.exchange(true)) return 0;
 
   // Apfelkern: a pipe may already have installed the first IOSurface. Keep the
   // same unlock callback across transitions so an outstanding read is released.
   if (intel_display::active()) {
-    std::lock_guard<std::mutex> hold(g_front.lock);
-    if (!g_front.id) hostlink::set_scanout(fb_lock, front_unlock);
+    std::lock_guard<std::mutex> hold(front.lock);
+    if (!front.id) hostlink::set_scanout(fb_lock, front_unlock, head);
   } else {
-    hostlink::set_scanout(fb_lock, fb_unlock);
+    hostlink::set_scanout(fb_lock, fb_unlock, head);
   }
   hostlink::start();
   pthread_t watcher;
-  if (create_host_thread(&watcher, nullptr, fb_watch, nullptr) == 0) {
+  if (create_host_thread(&watcher, nullptr, fb_watch, &fb) == 0) {
     pthread_detach(watcher);
   } else {
-    g_fb.watched.store(false);  // retry on the next server mapping
+    fb.watched.store(false);  // retry on the next server mapping
   }
   return 0;
 }
@@ -2550,6 +2588,8 @@ int32_t fb_map(const Node& n, uint32_t client_type, uint32_t mtype) {
 // One call of the frame buffer's user client. `obytes` has the size the caller asked for.
 int32_t fb_method(const Node& n, uint32_t selector, const std::vector<uint64_t>& in, std::vector<uint64_t>& oscal,
                   std::vector<uint8_t>& obytes) {
+  const unsigned head = intel_display::index_of(n);
+  auto& fb = g_framebuffers[head];
   if (!fb_ready(n)) return kIOReturnNoMemory;
   auto put = [&](size_t at, uint64_t v, size_t size) {
     if (at + size <= obytes.size()) memcpy(obytes.data() + at, &v, size);
@@ -2560,30 +2600,32 @@ int32_t fb_method(const Node& n, uint32_t selector, const std::vector<uint64_t>&
       // StdFBShmem_t, then the cursors' pictures: 32 bits a pixel, up to 32 frames, and a mask.
       constexpr uint64_t kHeader = 236, kScreenBounds = 48, kVersion = 56, kStructSize = 60;
       const uint64_t bytes = (kHeader + in[1] * in[2] * 4 * 33 + 0xfff) & ~uint64_t{0xfff};
-      if (g_fb.cursor && g_fb.cursor_bytes < bytes) return kIOReturnNoMemory;
-      if (!g_fb.cursor) {
-        if (vm::map_anon(&g_fb.cursor, bytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
-          g_fb.cursor = 0;
+      if (fb.cursor && fb.cursor_bytes < bytes) return kIOReturnNoMemory;
+      if (!fb.cursor) {
+        if (vm::map_anon(&fb.cursor, bytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
+          fb.cursor = 0;
           return kIOReturnNoMemory;
         }
-        g_fb.cursor_bytes = bytes;
+        fb.cursor_bytes = bytes;
       }
-      auto* m = reinterpret_cast<uint8_t*>(g_fb.cursor);
-      const int16_t bounds[4] = {0, static_cast<int16_t>(g_fb.width), 0, static_cast<int16_t>(g_fb.height)};
+      auto* m = reinterpret_cast<uint8_t*>(fb.cursor);
+      const int16_t left = head ? static_cast<int16_t>(intel_display::display.width) : 0;
+      const int16_t bounds[4] = {left, static_cast<int16_t>(left + fb.width),
+                                 0, static_cast<int16_t>(fb.height)};
       memcpy(m + kScreenBounds, bounds, sizeof bounds);  // IOGBounds: minx, maxx, miny, maxy
       const uint32_t version = static_cast<uint32_t>(in[0]), size = static_cast<uint32_t>(bytes);
       memcpy(m + kVersion, &version, 4);
       memcpy(m + kStructSize, &size, 4);
       if (gpu::compositor()) {
-        intel_vbl(g_fb.cursor);
-        g_vbl_page.store(g_fb.cursor);
+        intel_vbl(fb.cursor);
+        g_vbl_page[head].store(fb.cursor);
         ILOG(kFrames, "intel display: VBL timing at %d Hz, cursor version %#x", hostlink::panelRefreshHz(), version);
       }
       return 0;
     }
     case 1: {  // the pixels of (mode, depth, aperture) -> IOPixelInformation
       if (obytes.size() < 172) return kIOReturnBadArgument;
-      put(0, g_fb.width * 4, 4);  // bytes a row
+      put(0, fb.width * 4, 4);  // bytes a row
       put(8, 32, 4);              // bits a pixel
       put(12, 2, 4);              // kIORGBDirectPixels
       put(16, 3, 4);              // components
@@ -2592,8 +2634,8 @@ int32_t fb_method(const Node& n, uint32_t selector, const std::vector<uint64_t>&
       put(28, 0x0000ff00, 4);
       put(32, 0x000000ff, 4);
       memcpy(obytes.data() + 88, "--------RRRRRRRRGGGGGGGGBBBBBBBB", 32);  // IO32BitDirectPixels
-      put(156, g_fb.width, 4);
-      put(160, g_fb.height, 4);
+      put(156, fb.width, 4);
+      put(160, fb.height, 4);
       return 0;
     }
     case 2:  // the current mode and depth
@@ -2603,8 +2645,8 @@ int32_t fb_method(const Node& n, uint32_t selector, const std::vector<uint64_t>&
       return 0;
     case 5:  // a mode -> IODisplayModeInformation, and what follows it in the caller's size
       if (in.empty() || static_cast<int32_t>(in[0]) != kFbMode) return kIOReturnBadArgument;
-      put(0, g_fb.width, 4);
-      put(4, g_fb.height, 4);
+      put(0, fb.width, 4);
+      put(4, fb.height, 4);
       put(8, static_cast<uint32_t>(hostlink::panelRefreshHz()) << 16, 4);  // Hz, 16.16
       put(16, 0x7, 4);      // valid, safe, default
 #ifdef __x86_64__
@@ -2634,22 +2676,22 @@ int32_t fb_method(const Node& n, uint32_t selector, const std::vector<uint64_t>&
       if (!intel_display::active() || in.empty() || in[0] != intel_display::kWindowServerActive)
         return kIOReturnUnsupported;
       if (oscal.empty()) return kIOReturnBadArgument;
-      oscal[0] = intel_display::shared->wsaa.load();
+      oscal[0] = intel_display::shared->wsaa[head].load();
       return 0;
     case 19: {  // Apfelkern: IOFramebuffer::extSetAttribute, including CPU/GPU transitions.
       if (!intel_display::active() || in.empty() || in[0] != intel_display::kWindowServerActive)
         return 0;
       if (in.size() < 2) return kIOReturnBadArgument;
       const uint32_t value = static_cast<uint32_t>(in[1]);
-      const uint32_t before = intel_display::shared->wsaa.exchange(value);
+      const uint32_t before = intel_display::shared->wsaa[head].exchange(value);
       ILOG(kFrames, "intel display: wsrv %#x -> %#x (state %u, transactional %u)", before, value,
            value & intel_display::kStateMask, (value & intel_display::kTransactional) != 0 ? 1u : 0u);
       // The first transaction switches to its IOSurface in present(). When
       // WindowServer returns to the old aperture, stop showing that surface.
       if (!(value & intel_display::kStateMask) && (before & intel_display::kStateMask)) {
-        g_intel_scanout.store(false);
-        hostlink::set_scanout(fb_lock, front_unlock);
-        hostlink::changed();
+        g_intel_scanout[head].store(false);
+        hostlink::set_scanout(fb_lock, front_unlock, head);
+        hostlink::changed(false, head);
       }
       return 0;
     }
@@ -2757,7 +2799,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (kind == Kobj::kIoConnect) { out.cstr("IOUserClient", 13); return true; }
       if (!need_node()) return true;
       // Apfelkern: CoreDisplay reads the Reims framebuffer class via this call.
-      const Value* override_name = node == intel_display::display.framebuffer && intel_display::active()
+      const Value* override_name = intel_display::is_framebuffer(node) && intel_display::active()
           ? g_nodes[node].props.get("IOClassNameOverride") : nullptr;
       const std::string& c = override_name ? override_name->s : g_nodes[node].cls;
       out.cstr(c.c_str(), c.size() + 1);
@@ -3078,8 +3120,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // Apfelkern: the cursor's shared memory, the card's memory, or an aperture of it.
         if (int32_t r = fb_map(n, c.type, mtype)) { out.ret = r; return true; }
         ILOG(kMissing, "IOConnectMapMemory %s type %u", n.cls.c_str(), mtype);
-        out.u64(mtype == kFbCursorMemory ? g_fb.cursor : g_fb.vram);
-        out.u64(mtype == kFbCursorMemory ? g_fb.cursor_bytes : g_fb.vram_bytes);
+        const auto& fb = g_framebuffers[intel_display::index_of(n)];
+        out.u64(mtype == kFbCursorMemory ? fb.cursor : fb.vram);
+        out.u64(mtype == kFbCursorMemory ? fb.cursor_bytes : fb.vram_bytes);
         return true;
       }
       if (mtype != 0) {
@@ -3388,11 +3431,31 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         bool have = selector == 0 && surface_props(inband, &props);
         if (selector == 0 && !have) { out.ret = kIOReturnBadArgument; return true; }
         std::vector<uint8_t> so;
-        int32_t r = iosurface::method(selector, scalars, inband, have ? &props : nullptr, oscal, so);
+        const bool values = selector >= 9 && selector <= 11;
+        int32_t r = values ? surface_values(selector, inband, so)
+                           : iosurface::method(selector, scalars, inband, have ? &props : nullptr, oscal, so);
         if (r) {
           if (!frame_call) ILOG(kMissing, "IOSurface method %u -> %#x", selector, r);
           out.ret = r;
           return true;
+        }
+        // IOSurfaceCopyValue requests the dictionary in a 16 KiB (or
+        // larger) OOL buffer. Never send a truncated serialized object.
+        if (values) {
+          const bool indirect = ool_addr && ool_out;
+          if (so.size() > (indirect ? ool_out : inband_out)) {
+            out.ret = kIOReturnNoSpace;
+            return true;
+          }
+          if (indirect) {
+            if (!vm::range_in_guest(ool_addr, so.size())) { out.ret = kIOReturnBadArgument; return true; }
+            if (!so.empty()) memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+            ool_written = so.size();
+            inband_out = 0;
+            so.clear();
+          } else {
+            inband_out = static_cast<uint32_t>(so.size());
+          }
         }
         if (so.size() > inband_out) so.resize(inband_out);
         if (!so.empty() || selector == 0 || selector == 4 || selector == 13 || selector == 34) {
@@ -3496,7 +3559,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
         // has been unlocked since boot 4. A phone without a passcode: its keybag is open
         // from boot on (what waits for "first unlock" goes ahead).
-        oscal[0] = 2 | 4;
+        // The emulated device was already open. Only the password-present
+        // bit changes. LocalAuthentication must still validate the password.
+        oscal[0] = 4 | (configured_mac_password() ? 0 : 2);
       } else if (cls == "AppleKeyStore" && selector == 10 && !inband.empty() && inband.size() <= 64) {
         // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
         // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
@@ -3534,6 +3599,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
+        if (configured_mac_password()) obytes[sizeof state - 1] = 0;
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;
@@ -3644,10 +3710,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             put(kCardAt + 16, g_nodes[card].id, 8);
             put(kCardAt + 24, 1, 8);
             put(kCardAt + 32, g_nodes[fb].id, 8);
-            // Apfelkern: one display with pipe index zero. The accelerator's ID
-            // follows all 32 framebuffer/index pairs, including the unused ones.
+            // The accelerator ID follows 32 framebuffer/index pairs. Each
+            // port must agree with the AGDC table and IOAccelIndex.
             if (intel_display::active() && fb == intel_display::display.framebuffer) {
               put(kCardAt + 8, g_nodes[intel_display::display.control].id, 8);
+              put(kCardAt + 24, intel_display::count(), 8);
+              for (unsigned i = 0; i < intel_display::count(); ++i) {
+                put(kCardAt + 32 + 16 * i, g_nodes[intel_display::port(i).framebuffer].id, 8);
+                put(kCardAt + 40 + 16 * i, i, 8);
+              }
               put(kCardAt + 32 + 32 * 16, g_nodes[intel_display::display.accelerator].id, 8);
               ILOG(kFrames, "intel display: GPUWrangler linked AGDC, accelerator and framebuffer");
             }

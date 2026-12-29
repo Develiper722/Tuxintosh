@@ -256,6 +256,11 @@ int main(int argc, char** argv) {
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
+#if defined(__x86_64__) && defined(TUX_DUAL_LOGIN)
+  // The shell may withdraw the request if an output disappeared at startup.
+  const char* dual = getenv("TUX_DUAL_DISPLAY");
+  hostlink::g_dual_panel = gpu_glass && identity::mac() && dual && !strcmp(dual, "1");
+#endif
 #if defined(__x86_64__) && defined(__linux__)
   // Apfelkern: one host page-size check for the entire macOS process tree.
   vm::nano_hint::configure(identity::mac());

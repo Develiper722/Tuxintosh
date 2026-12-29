@@ -54,9 +54,20 @@ char** script_argv(char** argv, const ScriptLine& line, const char* script_path)
   while (argv && argv[argc]) ++argc;
   const int rest = argc > 1 ? argc - 1 : 0;
   char** r = static_cast<char**>(calloc(static_cast<size_t>(line.nwords + 1 + rest + 1), sizeof(char*)));
+  // The caller transferred ownership. Until all new strings exist the
+  // input still owns every argument, including the tail we intend to move.
+  auto failed = [&]() -> char** {
+    if (r) for (char** s = r; *s; ++s) free(*s);
+    free(r);
+    for (int i = 0; i < argc; ++i) free(argv[i]);
+    free(argv);
+    return nullptr;
+  };
+  if (!r) return failed();
   int k = 0;
-  for (int i = 0; i < line.nwords; ++i) r[k++] = strdup(line.word[i]);
-  r[k++] = strdup(script_path);
+  for (int i = 0; i < line.nwords; ++i)
+    if (!(r[k++] = strdup(line.word[i]))) return failed();
+  if (!(r[k++] = strdup(script_path))) return failed();
   for (int i = 1; i < argc; ++i) r[k++] = argv[i];
   if (argc > 0) free(argv[0]);
   free(argv);
