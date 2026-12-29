@@ -10,6 +10,7 @@ The Mac UI uses Apple's Spotlight panel and Finder. These guest components work 
 | `AccountEvents` | Registers the native account and catalog services for a GUI login and retries on relevant app activations. |
 | `TuxMetadata` | Answers a subset of metadata queries for Spotlight, Finder and `mdfind` through the agent. Uses the guest's MetadataUtilities framework. |
 | Disk image helpers | The optional [disk opener](../../guest/disk-opener/) supplies the Finder app and read-only command-line client. The installer expects both in the driver directory when enabled. |
+| `TuxLauncherGL.dylib` | Lets the Minecraft launcher read a real OpenGL version when its first pixel format is unavailable. |
 
 ## Build and registration
 
@@ -56,9 +57,9 @@ build/host/fwprep intel-cloud-jobs -root "$root" -apply
 
 Keep the sibling directory `root.icloud-backup` with that guest. To undo only this five-job update, run `build/host/fwprep intel-cloud-jobs -root "$root" -rollback` before making further launch-cache changes. The command checks the backup and refuses to overwrite later edits. It can also take an explicit `-backup DIR` outside the guest on the same filesystem. Use the same location for both operations.
 
-## Brave startup
+## Brave and ChatGPT startup
 
-On some Intel Tahoe 26.7.3 installations, the per-user CryptoTokenKit agent (`ctkd`) repeatedly exits. Brave can then wait for a reply while starting its token watcher. If the Dock icon keeps bouncing, close the Mac desktop and try one boot from the repository root with the [desktop components](../../README.md#build-and-install) installed.
+On some Intel Tahoe 26.7.3 installations, the per-user CryptoTokenKit agent (`ctkd`) repeatedly exits. Apps such as Brave and ChatGPT can wait for a synchronous reply while starting their token watchers. Check the guest launchd log for repeated failures of `user/501/com.apple.ctkd`. If only that job fails, close the Mac desktop and try one boot from the repository root with the [desktop components](../../README.md#build-and-install) installed.
 
 ```sh
 TUX_CTK_MODE=system ./scripts/tuxintosh-launch
@@ -66,9 +67,25 @@ TUX_CTK_MODE=system ./scripts/tuxintosh-launch
 
 The launcher checks the agent, system daemon and launch cache against the tested definitions. On a match it temporarily disables the per-user agent so the system service handles token requests. It restores the agent after shutdown and checks for an interrupted restore at the next boot. It leaves the system daemon, keychains and browser profile alone.
 
-To keep this setting for both the app and login session, run `printf 'system\n' > build/metal/bin/ctkd-mode` in your own build. Remove that file to return to the default, or set `TUX_CTK_MODE=normal` for one boot. Leave the default in place if you depend on per-user smart-card extensions. Those extensions have not been tested in this mode.
+If `system/com.apple.ctkd` also repeatedly crashes after Identity Services starts, launchd can delay each retry by 20 minutes. We reproduced this in an offline guest when a Secure Enclave request reached unsupported hardware. For machines with this failure, try one boot with the token endpoint unavailable.
 
-The startup check covered opening a local page with a clean profile. A tab that hangs after the browser opens may have a separate cause.
+```sh
+TUX_CTK_MODE=unavailable ./scripts/tuxintosh-launch
+```
+
+This mode also omits `com.apple.ctkd.token-client` from the system daemon's service list and launch cache for that boot. The two slot services stay registered. **Apps cannot use CryptoTokenKit tokens in this mode.** The guest reports the missing service to callers. No keys or credentials are created by the workaround. Keep the default if you need smart cards or token-based authentication.
+
+To keep either setting for the app and login session, write `system` or `unavailable` on one line in `build/metal/bin/ctkd-mode`. For example, run `printf 'unavailable\n' > build/metal/bin/ctkd-mode` in your own build. Remove that file to return to the default, or set `TUX_CTK_MODE=normal` for one boot.
+
+The startup check covers a native token watcher and a local page with a clean browser profile. A tab that hangs after the browser opens may have a separate cause.
+
+## App installation and launcher compatibility
+
+Finder records the Mac login as the owner of files and directories extracted from a disk image. The owner follows the app into `/Applications`, where launchers and updaters may need to replace files. Opening a previously cached image creates a fresh extraction alongside the old one. Existing apps, edited folders and symbolic link targets remain unchanged. For a legacy installation with an unwritable executable, quit the app and install a fresh copy from its official image after backing up the old bundle.
+
+The Intel launcher at `/Applications/Minecraft.app/Contents/MacOS/launcher` requests an accelerated OpenGL context while collecting startup information. If AppKit rejects that request, the optional driver retries an offline-capable core profile without requiring acceleration. An Apple software renderer can then answer the query. The driver preserves successful requests and never supplies a synthetic version. The desktop sync installs it alongside the other guest drivers. The kernel checks the packaged copy and the guest file before selecting it for the launcher. The driver clears its selection before helpers or Java start.
+
+The offline smoke test checks for a visible launcher window. It does not cover sign-in, downloads or in-game rendering.
 
 ## Search scope
 
