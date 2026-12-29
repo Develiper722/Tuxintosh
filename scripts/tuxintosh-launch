@@ -392,10 +392,8 @@ def resolve_display_mode(size, rate, monitor):
         detected_size, detected_rate = detect_display_mode(monitor)
     final_size = size or detected_size or "1920x1080"
     w, h = map(int, final_size.split("x"))
-    if rate is None:
-        final_rate = fit_edid_rate(w, h, detected_rate or 72) or 72
-    else:
-        final_rate = rate
+    # Explicit rates must fit the same timing descriptor as detected rates.
+    final_rate = fit_edid_rate(w, h, rate or detected_rate or 72)
     return final_size, final_rate
 
 def dedicated_session():
@@ -452,8 +450,8 @@ def main():
     if dedicated_session() and os.getenv("TUX_RECOVER_WAYLAND") == "1":
         # The previous X server may still have a socket but no event loop.
         monitor = args.primary
-        args.size = args.size or "1920x1080"
-        args.rate = args.rate or 60
+        args.size, args.rate = resolve_display_mode(
+            args.size or "1920x1080", args.rate or 60, monitor)
     else:
         monitor = args.primary or launch_monitor()
         args.size, args.rate = resolve_display_mode(args.size, args.rate, monitor)
