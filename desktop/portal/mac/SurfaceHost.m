@@ -650,6 +650,9 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     }else if(!owner && _shell.parentWindow)[_shell.parentWindow removeChildWindow:_shell];
     if(_popup){
         if(!owner)return;
+        // A Wayland tooltip with an empty input region is a separate
+        // AppKit window. Returning nil from hitTest alone blocks the owner.
+        _shell.ignoresMouseEvents=[d[@"pass_through"] boolValue];
         NSRect parent=[owner.shell contentRectForFrameRect:owner.shell.frame];
         NSRect frame=NSMakeRect(NSMinX(parent)+[d[@"x"] doubleValue],
             NSMaxY(parent)-[d[@"y"] doubleValue]-size.height,size.width,size.height);

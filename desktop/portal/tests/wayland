@@ -26,3 +26,4 @@ timeout 20 python3 -IB "$here/synthetic.py" "$out/apfelkern-wayland" "$tmp/clien
 timeout 20 python3 -IB "$here/confine.py" "$out/apfelkern-wayland" "$tmp/client"
 timeout 40 python3 -IB "$here/clipboard.py" "$out/apfelkern-wayland" "$tmp/client"
 timeout 20 python3 -IB "$here/actions.py" "$out/apfelkern-wayland" "$tmp/client"
+timeout 20 python3 -IB "$here/pointer_lifecycle.py" "$out/apfelkern-wayland" "$tmp/client"
