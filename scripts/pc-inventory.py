@@ -124,13 +124,13 @@ def hardware_data(monitor):
     return ','.join(map(str,(cores,mhz,peak,total,w,h)))
 
 
-def panel_identity(monitor):
-    """Pass only the public model fields from a matching external EDID."""
-    if not monitor or not re.fullmatch(r'(DP|HDMI)-[0-9]+',monitor):
+def panel_identity(monitor, drm=Path('/sys/class/drm')):
+    """Pass only the public model fields from a matching display EDID."""
+    if not monitor or not re.fullmatch(r'(DP|eDP|HDMI)-[0-9]+',monitor):
         return None
     key=monitor.replace('HDMI-', 'HDMI-A-')
     match=[]
-    for path in Path('/sys/class/drm').glob('card[0-9]*-'+key+'/edid'):
+    for path in Path(drm).glob('card[0-9]*-'+key+'/edid'):
         if not re.fullmatch(r'card[0-9]+-'+key,path.parent.name):
             continue
         try:

@@ -164,7 +164,30 @@ def monitor_at(geometry, x, y):
                 return match[5]
     return None
 
-def launch_monitor():
+def drm_monitor(drm=Path("/sys/class/drm")):
+    # Fall back to sysfs when xrandr is unavailable, returning a connector name
+    # only when a single connected, enabled display identifies it unambiguously.
+    active = []
+    try:
+        for entry in sorted(Path(drm).iterdir()):
+            match = re.fullmatch(r"card[0-9]+-(.+)", entry.name)
+            if not match:
+                continue
+            try:
+                status = (entry / "status").read_text().strip()
+                enabled = (entry / "enabled").read_text().strip()
+            except OSError:
+                continue
+            if status == "connected" and enabled == "enabled":
+                name = match[1]
+                if re.fullmatch(r"HDMI-A-[0-9]+", name):
+                    name = name.replace("HDMI-A-", "HDMI-", 1)
+                active.append(name)
+    except OSError:
+        return None
+    return active[0] if len(active) == 1 else None
+
+def launch_monitor(drm=Path("/sys/class/drm")):
     # Snapshot the click before GPU startup. RandR and XQueryPointer use
     # the same pixel coordinates even if Qt applies a per-screen scale.
     try:
@@ -182,8 +205,11 @@ def launch_monitor():
                 return None
         finally:
             x11.XCloseDisplay(display)
-        rows = subprocess.check_output(["/usr/bin/xrandr", "--listactivemonitors"], text=True,
-                                       timeout=1, stderr=subprocess.DEVNULL)
+        try:
+            rows = subprocess.check_output(["/usr/bin/xrandr", "--listactivemonitors"], text=True,
+                                           timeout=1, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return drm_monitor(drm)
         return monitor_at(rows, x.value, y.value)
     except (OSError, subprocess.SubprocessError, AttributeError, UnicodeError):
         return None  # Qt can still choose the screen at map time.
