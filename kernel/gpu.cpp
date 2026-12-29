@@ -206,10 +206,12 @@ struct ScanoutLease {
   uint32_t surface = 0;
   bool busy = false;
 };
-ScanoutLease g_reads[2];
+// A pipe and its panel can each have one read in flight. Late replies on
+// one display must never consume the other display's connection slots.
+ScanoutLease g_reads[2][2];
 
 void reset_reads() {
-  for (auto& r : g_reads) {
+  for (auto& display : g_reads) for (auto& r : display) {
     if (r.fd >= 0) ::close(r.fd);
     r = {};
   }
@@ -930,10 +932,11 @@ int32_t bounded_surface_call(int fd, gpulink::Op op, std::initializer_list<uint6
 
 // g_plain_lock held. One stalled surface must not occupy both slots.
 // Do not touch replies that still have a waiting reader.
-ScanoutLease* scanout_slot(uint32_t surface) {
+ScanoutLease* scanout_slot(uint32_t surface, unsigned head) {
+  if (head >= 2) return nullptr;
   ScanoutLease* free = nullptr;
   bool blocked = false;
-  for (auto& r : g_reads) {
+  for (auto& r : g_reads[head]) {
     if (r.busy) continue;
     if (r.fd >= 0) {
       char ignored;
@@ -950,7 +953,8 @@ ScanoutLease* scanout_slot(uint32_t surface) {
   return blocked ? nullptr : free;
 }
 
-int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, int timeout_ms = 0) {
+int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, int timeout_ms = 0,
+                 unsigned head = 0) {
   const bool scanout = timeout_ms && op == gpulink::kSurfaceLock;
   ScanoutLease* lease = nullptr;
   if (g_host.empty()) return kIOReturnUnsupported;
@@ -964,7 +968,7 @@ int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, int timeout
       reset_reads();
     }
     if (scanout) {
-      lease = scanout_slot(static_cast<uint32_t>(*in.begin()));
+      lease = scanout_slot(static_cast<uint32_t>(*in.begin()), head);
       if (!lease) return kIOReturnNotReady;
     }
     if (!g_plain.empty()) {
@@ -1057,8 +1061,8 @@ void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock,
 
 // Apfelkern: the pipe accepts two pending transactions and waits up to
 // five seconds for progress. Keep a missed readback below that limit.
-bool scanout_read(uint32_t id) {
-  const int32_t result = any_call(gpulink::kSurfaceLock, {id, 1, 1}, 1000);
+bool scanout_read(uint32_t id, unsigned head) {
+  const int32_t result = any_call(gpulink::kSurfaceLock, {id, 1, 1}, 1000, head);
   if (result) {
     static std::atomic<unsigned> failures{0};
     if (failures.fetch_add(1, std::memory_order_relaxed) < 8)

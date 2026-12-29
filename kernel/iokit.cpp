@@ -1346,7 +1346,7 @@ bool front_lock(hostlink::Picture* out, unsigned head) {
     *out = front.picture;
   }
   // Apfelkern: the panel skips this frame on failure and will not unlock it.
-  if (!iosurface::cpu_reads(id)) {
+  if (!iosurface::cpu_reads(id, head)) {
     iosurface::unhold(id);
     return false;
   }

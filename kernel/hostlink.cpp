@@ -102,6 +102,8 @@ uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its 
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
+  std::mutex wire{};
+  std::atomic<uint32_t> right_epoch{0};
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
   bool relative_query = false;  // Apfelkern: reply from the sender thread, between frames
@@ -214,7 +216,9 @@ void* touch_main(void* arg) {
       } else if (w[0] == 1 && (!w[1] || w[1] == kPanelBgrx2) && !w[2] && !w[3]) {
         pthread_mutex_lock(&g_lock);
         client->bgrx = true;
-        client->dual = g_dual_panel && w[1] == kPanelBgrx2;
+        const bool dual = g_dual_panel && w[1] == kPanelBgrx2;
+        if (dual != client->dual) ++client->right_epoch;
+        client->dual = dual;
         pthread_cond_broadcast(&g_cond);
         pthread_mutex_unlock(&g_lock);
       }
@@ -233,6 +237,9 @@ void* touch_main(void* arg) {
   client->gone = true;
   pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_lock);
+  // A stalled peer may have stopped reading in the middle of a frame.
+  // Release a blocked writer before the control thread joins the workers.
+  shutdown(fd, SHUT_RDWR);
   return nullptr;
 }
 
@@ -300,6 +307,115 @@ uint64_t scan(const Picture& p, std::vector<uint8_t>* out) {
   return hash ? hash : 1;
 }
 
+// A display owns its worker, snapshot and one outstanding read. No queue of
+// pictures can build up. Only a complete wire packet takes the client mutex.
+struct PanelSender {
+  PanelClient& client;
+  const unsigned head;
+  pthread_t worker{};
+  pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+  bool started = false, inline_only = false;
+
+  // The dispatcher changes these under g_lock only when the worker is idle.
+  bool busy = false, native = false;
+  uint32_t seen, seen_host, epoch = 0;
+  unsigned failures = 0;
+  PanelDamage damage;
+  std::vector<uint8_t> out;
+  uint64_t sent_hash = 0;
+
+  PanelSender(PanelClient& c, unsigned index)
+      : client(c), head(index), seen(g_changes[index] - 1), seen_host(g_host_changes[index]) {}
+
+  bool pending() const {
+    return !busy && (!head || client.dual) &&
+        (seen != g_changes[head] || native != client.bgrx ||
+         (head && epoch != client.right_epoch) || failures);
+  }
+
+  // Called under g_lock at the shared refresh deadline. Leave any changes
+  // arriving during readback for the next deadline, even after a failure.
+  bool schedule() {
+    if (!pending()) return false;
+    const uint32_t changes = g_changes[head] - seen;
+    const uint32_t host_changes = g_host_changes[head] - seen_host;
+    const bool reset = native != client.bgrx || (head && epoch != client.right_epoch);
+    native = client.bgrx;
+    epoch = client.right_epoch;
+    seen = g_changes[head];
+    seen_host = g_host_changes[head];
+    if (reset) {
+      damage.reset();
+      sent_hash = 0;
+    }
+    if (reset || (changes && (client.host_shown || changes != host_changes))) failures = 0;
+    else if (!failures) return false;
+    busy = true;
+    if (!started && !inline_only) {
+      started = create_host_thread(&worker, nullptr, run, this) == 0;
+      inline_only = !started;  // Resource pressure: retain the original synchronous path.
+    }
+    if (started) pthread_cond_signal(&wake);
+    return inline_only;
+  }
+
+  enum Result { Done, Missed, Disconnected };
+  Result capture() {
+    auto lock = g_scanout_lock[head].load();
+    auto unlock = g_scanout_unlock[head].load();
+    Picture p;
+    if (!lock || !unlock) return Done;
+    if (!lock(&p, head)) return Missed;
+    if (native && !p.rgba16f) {
+      const bool changed = damage.capture(p);
+      unlock();
+      if (!changed) return Done;
+      sent_hash = 0;
+      const uint32_t update[8] = {head ? kPanelBgrx2 : kPanelBgrx, p.width, p.height, seen,
+                                  damage.x, damage.y, damage.width, damage.height};
+      const auto rows = damage.rows(out);
+      std::lock_guard<std::mutex> write(client.wire);
+      if (head && epoch != client.right_epoch) return Done;
+      return sendPanelFrame(client.fd, update, sizeof update, rows.pixels, size_t{damage.width} * 4,
+                            rows.stride, damage.height) ? Done : Disconnected;
+    }
+    const uint64_t hash = scan(p, &out);
+    unlock();
+    if (hash == sent_hash) return Done;
+    damage.reset();
+    sent_hash = hash;
+    const uint32_t hdr[4] = {head ? kPanelFrame2 : kPanelFrame, p.width, p.height, seen};
+    std::lock_guard<std::mutex> write(client.wire);
+    if (head && epoch != client.right_epoch) return Done;
+    return sendPanelFrame(client.fd, hdr, sizeof hdr, out.data(), out.size(), out.size(), 1)
+               ? Done : Disconnected;
+  }
+
+  void deliver() {
+    const Result result = capture();
+    pthread_mutex_lock(&g_lock);
+    busy = false;
+    if (result == Disconnected) client.gone = true;
+    // The final static frame deserves another chance even without a new
+    // change notification. Never poll a dead surface indefinitely.
+    failures = result == Missed && failures < 3 ? failures + 1 : 0;
+    if (client.gone || pending()) pthread_cond_broadcast(&g_cond);
+    pthread_mutex_unlock(&g_lock);
+  }
+
+  static void* run(void* arg) {
+    auto& s = *static_cast<PanelSender*>(arg);
+    for (;;) {
+      pthread_mutex_lock(&g_lock);
+      while (!s.busy && !s.client.gone) pthread_cond_wait(&s.wake, &g_lock);
+      const bool stop = s.client.gone;
+      pthread_mutex_unlock(&g_lock);
+      if (stop) return nullptr;
+      s.deliver();
+    }
+  }
+};
+
 // One client, on a thread of its own: it gets the picture as it is now, then every change of
 // it. Each client's input goes to the one sink.
 void* serve_client(void* arg) {
@@ -310,19 +426,14 @@ void* serve_client(void* arg) {
   pthread_mutex_lock(&g_lock);
   // A separate cursor per head avoids rereading the idle screen on every
   // mouse move. Negotiation and reconnect always send a complete first frame.
-  uint32_t seen[2] = {g_changes[0] - 1, g_changes[1] - 1};
-  uint32_t seen_host[2] = {g_host_changes[0], g_host_changes[1]};
+  PanelSender senders[2] = {{client, 0}, {client, 1}};
   pthread_mutex_unlock(&g_lock);
   pthread_t reader;
   if (create_host_thread(&reader, nullptr, touch_main, &client) != 0) {
     close(fd);
     return nullptr;
   }
-  std::vector<uint8_t> out;
-  uint64_t sent_hash[2] = {};
-  PanelPacer pacer;  // Apfelkern: this client's frame deadlines.
-  bool bgrx = false, dual = false;
-  PanelDamage damage[2];
+  PanelPacer pacer;
   int sent_power = -1;
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
   auto sensor_changed = [&]() {
@@ -333,12 +444,13 @@ void* serve_client(void* arg) {
   while (true) {
     uint32_t hdr[4] = {};
     pthread_mutex_lock(&g_lock);
-    while (!client.gone && !client.relative_query && client.bgrx == bgrx &&
-           client.dual == dual && g_changes[0] == seen[0] && (!dual || g_changes[1] == seen[1]) &&
-           sent_power == g_power && !sensor_changed())
+    while (!client.gone && !client.relative_query && !senders[0].pending() &&
+           !senders[1].pending() && sent_power == g_power && !sensor_changed())
       pthread_cond_wait(&g_cond, &g_lock);
-    bool gone = client.gone;
+    const bool gone = client.gone;
     const bool requested = client.bgrx;
+    const bool retry = (senders[0].pending() && senders[0].failures) ||
+                       (senders[1].pending() && senders[1].failures);
     bool power_changed = !gone && sent_power != g_power;
     const bool relative_reply = !gone && !power_changed && client.relative_query;
     const int sensor = gone || power_changed || relative_reply ? 0 : sensor_changed();
@@ -364,66 +476,31 @@ void* serve_client(void* arg) {
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
     if (power_changed || relative_reply || sensor) {
+      std::lock_guard<std::mutex> write(client.wire);
       if (!write_all(fd, hdr, sizeof hdr)) break;
       continue;
     }
-    // Apfelkern: negotiated rectangles follow the guest display. Legacy clients stay capped.
-    if (!requested || !g_unpaced) pacer.wait(panelSendHz(requested));
+    // Share the pacing deadline, never the GPU wait. Even an uncapped
+    // benchmark must pace retries when no new frames are arriving.
+    if (!requested || !g_unpaced || retry) pacer.wait(panelSendHz(requested));
     pthread_mutex_lock(&g_lock);
-    // Take a pair of sequence numbers at the same pacing deadline. Let both
-    // heads send once per tick, even when the primary is continuously busy.
-    const bool new_right = !dual && client.dual;
-    dual = client.dual;
-    bool send_head[2] = {};
-    for (unsigned head = 0; head < (dual ? 2u : 1u); ++head) {
-      const uint32_t changes = g_changes[head] - seen[head];
-      const uint32_t host_changes = g_host_changes[head] - seen_host[head];
-      send_head[head] = (head && new_right) || bgrx != client.bgrx ||
-                        (changes && (client.host_shown || changes != host_changes));
-      seen[head] = g_changes[head];
-      seen_host[head] = g_host_changes[head];
+    bool fallback[2]{};
+    if (!client.gone) {
+      for (auto& s : senders) fallback[s.head] = s.schedule();
     }
-    bgrx = client.bgrx;
     pthread_mutex_unlock(&g_lock);
-    if (new_right) {
-      damage[1].reset();
-      sent_hash[1] = 0;
-    }
-    bool ok = true;
-    for (unsigned head = 0; head < (dual ? 2u : 1u) && ok; ++head) {
-      if (!send_head[head]) continue;
-      auto lock = g_scanout_lock[head].load();
-      auto unlock = g_scanout_unlock[head].load();
-      Picture p;
-      if (!lock || !unlock || !lock(&p, head)) continue;
-      auto& delta = damage[head];
-      if (bgrx && !p.rgba16f) {
-        const bool changed = delta.capture(p);
-        unlock();
-        if (!changed) continue;
-        sent_hash[head] = 0;
-        const uint32_t update[8] = {head ? kPanelBgrx2 : kPanelBgrx, p.width, p.height, seen[head],
-                                    delta.x, delta.y, delta.width, delta.height};
-        const auto rows = delta.rows(out);
-        ok = sendPanelFrame(fd, update, sizeof update, rows.pixels, size_t{delta.width} * 4,
-                            rows.stride, delta.height);
-        continue;
-      }
-      const uint64_t hash = scan(p, &out);
-      unlock();
-      if (hash == sent_hash[head]) continue;
-      delta.reset();
-      sent_hash[head] = hash;
-      hdr[0] = head ? kPanelFrame2 : kPanelFrame;
-      hdr[1] = p.width;
-      hdr[2] = p.height;
-      hdr[3] = seen[head];
-      ok = sendPanelFrame(fd, hdr, sizeof hdr, out.data(), out.size(), out.size(), 1);
-    }
-    if (!ok) break;
+    for (auto& s : senders) if (fallback[s.head]) s.deliver();
   }
+  pthread_mutex_lock(&g_lock);
+  client.gone = true;
+  for (auto& s : senders) pthread_cond_signal(&s.wake);
+  pthread_mutex_unlock(&g_lock);
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
+  for (auto& s : senders) {
+    if (s.started) pthread_join(s.worker, nullptr);
+    pthread_cond_destroy(&s.wake);
+  }
   close(fd);
   return nullptr;
 }

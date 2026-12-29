@@ -61,6 +61,14 @@ To override the order, rerun the user installer with the connector names. The fo
 
 A missing requested connector falls back to one available display. **Ctrl + Alt + Home** restores the compositor's automatic layout and requests a single guest display on the next Mac boot in this login. Restart macOS through recovery after changing cables. Live guest reconfiguration is unsupported.
 
+## Display responsiveness under load
+
+The Mac refresh clock keeps running while the GPU finishes a frame. Each display has its own readback worker and connection slots. If one screen is waiting, the other can still draw, and the input control channel can still answer. Updates that arrive during a read are combined for the next refresh. The panel can retry a missed read up to three times even when the picture has stopped changing.
+
+The two screens still share a physical GPU and the connection to the display window. A game can slow both down if it exhausts those resources. See [desktop resource settings](../desktop/README.md#memory-under-load) for CPU and memory behavior.
+
+Run `tests/check-dual.sh` from the source tree to simulate a stalled display and check refresh callbacks, independent screen updates and recovery on private sockets. This test uses no graphical session.
+
 ## Recovery
 
 - **Ctrl + Alt + Escape** opens recovery. Choose **Return to macOS** or press Escape to resume a running guest. **Safe mode** tries software graphics on one display for one boot. **Previous version** is available with a second built checkout configured through `--previous`. It must have a compatible launcher. Both choices use the same Mac files and settings.

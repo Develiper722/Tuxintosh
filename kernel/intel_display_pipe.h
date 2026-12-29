@@ -36,12 +36,15 @@ struct Pipe {
   unsigned waiting = 0;
   Transaction pending[2];
   unsigned count = 0;
-  bool presenting = false;
+  bool dispatched = false, presenting = false;
+  bool needs_tick() const { return count && !dispatched && !presenting; }
   unsigned logged = 0;
 };
 
 std::mutex mutex;
 std::condition_variable work, progress;
+std::condition_variable frames_ready[2];
+bool reader_started[2]{};
 Pipe pipes[16];
 uint64_t generation = 0;
 bool running = false;
@@ -53,10 +56,12 @@ Pipe* find(uint64_t key) {
 }
 
 void after_fork() {
-  // The parent owns all queued references and its host thread.
+  // The parent owns all queued references and its host threads.
   new (&mutex) std::mutex();
   new (&work) std::condition_variable();
   new (&progress) std::condition_variable();
+  for (auto& wake : frames_ready) new (&wake) std::condition_variable();
+  reader_started[0] = reader_started[1] = false;
   // Apfelkern: most processes never open a display pipe. Leave their
   // demand-zero pages untouched. Compare the entire record since a child
   // can inherit a partially closed or not-yet-active pipe.
@@ -123,14 +128,14 @@ void complete(Pipe& p, const Transaction& t, uint64_t time) {
 
 bool pending() {
   for (const auto& p : pipes)
-    if (p.waiting || p.count) return true;
+    if (p.waiting || p.needs_tick()) return true;
   return false;
 }
 
 bool can_present_early() {
   if (!hostlink::g_unpaced) return false;
   for (const auto& p : pipes)
-    if (p.count) return true;
+    if (p.needs_tick()) return true;
   return false;
 }
 
@@ -163,8 +168,28 @@ void* refresh(void*) {
       }
       vbl = {};
     }
+    // Keep the common clock independent of GPU progress on either display.
+    // Dispatch only existing transactions. A close before pickup releases
+    // the pending reference just as it would before the refresh deadline.
     for (auto& p : pipes) {
-      if (!p.count) continue;
+      if (!p.needs_tick()) continue;
+      p.dispatched = true;
+      frames_ready[p.head].notify_one();
+    }
+  }
+}
+
+void* read_frames(void* arg) {
+  const unsigned head = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg));
+  std::unique_lock<std::mutex> guard(mutex);
+  for (;;) {
+    frames_ready[head].wait(guard, [head] {
+      for (const auto& p : pipes) if (p.head == head && p.dispatched) return true;
+      return false;
+    });
+    for (auto& p : pipes) {
+      if (p.head != head || !p.dispatched) continue;
+      p.dispatched = false;
       const Transaction t = p.pending[0];
       const uint64_t live = p.generation;
       p.presenting = true;
@@ -174,7 +199,7 @@ void* refresh(void*) {
       const uint64_t start_ns = frames_now_ns();
       // Apfelkern: retire a missed transaction as for a missing surface,
       // without switching the front buffer to unconfirmed pixels.
-      const bool ready = t.surface && iosurface::cpu_reads(t.surface);
+      const bool ready = t.surface && iosurface::cpu_reads(t.surface, head);
       guard.lock();
       uint32_t old_front = 0;
       if (p.active && p.generation == live && ready) {
@@ -205,10 +230,20 @@ void* refresh(void*) {
         if (!p.pending[0].surface) {
           complete(p, p.pending[0], shown);
           p.count = 0;
-        }
+        } else work.notify_one();
       }
     }
   }
+}
+
+bool start_reader(unsigned head) {
+  if (reader_started[head]) return true;
+  pthread_t thread;
+  if (create_host_thread(&thread, nullptr, read_frames,
+                         reinterpret_cast<void*>(static_cast<uintptr_t>(head))) != 0) return false;
+  pthread_detach(thread);
+  reader_started[head] = true;
+  return true;
 }
 
 bool start() {
@@ -315,7 +350,7 @@ int32_t method(uint64_t key, uint32_t selector, const std::vector<uint64_t>& in,
         complete(*p, t, commpage::absolute_time());
         return 0;
       }
-      if (!start()) {
+      if (!start() || !start_reader(p->head)) {
         if (t.surface) iosurface::unhold(t.surface);
         return kIOReturnNoResources;
       }

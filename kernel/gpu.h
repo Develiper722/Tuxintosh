@@ -110,7 +110,7 @@ bool surface_ram(int* fd, uint64_t* size);
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);
 // Apfelkern: do not show an unconfirmed readback.
-bool scanout_read(uint32_t id);
+bool scanout_read(uint32_t id, unsigned head = 0);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);

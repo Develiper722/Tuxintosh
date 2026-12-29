@@ -1198,10 +1198,10 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 }
 
 // Apfelkern: keep displaying the previous image on a failed GPU readback.
-bool cpu_reads(uint32_t id) {
+bool cpu_reads(uint32_t id, unsigned head) {
   Local l;
   if (!local(id, &l)) return false;
-  return !word(l, kStOnGpu)->load(std::memory_order_relaxed) || gpu::scanout_read(id);
+  return !word(l, kStOnGpu)->load(std::memory_order_relaxed) || gpu::scanout_read(id, head);
 }
 
 }  // namespace idroid::iosurface

@@ -129,7 +129,41 @@ void check_child(int reference) {
   _exit(0);
 }
 
+static void check_scanout_slots() {
+  // No host or graphics hardware. Occupy both connections on each head,
+  // first with active requests, then with requests missing their deadlines.
+  int peers[2][2]{};
+  assert(!gpu::scanout_slot(1, 2));
+  for (unsigned head : {0u, 1u}) {
+    for (unsigned i : {0u, 1u}) {
+      int pair[2];
+      assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+      auto* slot = gpu::scanout_slot(10 + i, head);
+      assert(slot);
+      *slot = {pair[0], 10 + i, true};
+      peers[head][i] = pair[1];
+    }
+    assert(!gpu::scanout_slot(12, head));
+    for (auto& slot : gpu::g_reads[head]) slot.busy = false;
+    assert(!gpu::scanout_slot(12, head));
+  }
+  // Draining a late reply permits reuse only on that display. The same
+  // stalled surface on that display must not tie up the newly freed slot.
+  assert(send(peers[0][0], "x", 1, MSG_NOSIGNAL) == 1);
+  assert(!gpu::scanout_slot(11, 0));
+  assert(gpu::scanout_slot(12, 0));
+  assert(!gpu::scanout_slot(12, 1));
+  gpu::reset_reads();
+  for (auto& pair : peers) for (int fd : pair) {
+    char c;
+    assert(recv(fd, &c, 1, MSG_DONTWAIT) == 0);
+    close(fd);
+  }
+  puts("OK independent display read slots, late replies and connection cleanup");
+}
+
 int main() {
+  check_scanout_slots();
   static iosurface::Table table{};
   iosurface::g = &table;
   iosurface::task_owner(0, getpid());
