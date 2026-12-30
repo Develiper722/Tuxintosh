@@ -28,7 +28,9 @@ The X11 helper is built from a verified upstream archive plus a [small patch](po
 
 ## Sound and menu bar
 
-When TuxBridge reports a ready Mac speaker, the launcher offers new Linux apps a private PipeWire output. It forwards 48 kHz stereo sound to Core Audio for playback through the Mac mixer. The Mac volume and mute controls then apply once. A Mac app that shares system audio using ScreenCaptureKit can include this mix. Screen recording permissions and the sharing app’s sound setting still apply. Sharing an isolated application may omit the bridge process.
+When you open a Linux app from Finder or Spotlight, the launcher first tries to route 48 kHz stereo sound through the Mac process that owns its windows. This lets ScreenCaptureKit associate playback with the selected app. All windows belonging to that app share its sound. Mac volume and mute apply once.
+
+If the app's private output is unavailable at launch, the bridge tries the shared Mac output. A share of one window may miss sound on this route. In isolated tests, apps started together from a terminal could also capture each other's audio. Check the selected source and sound before sharing sensitive content. Screen recording permissions and the sharing app's audio setting still apply.
 
 The integration only selects playback for apps launched through the bridge. It leaves the microphone and system default device alone. Apps that explicitly target a device, use a custom audio configuration or start before the Mac is ready may play directly. The Mac slider adjusts eligible direct streams through temporary PipeWire gains. Direct ALSA and standalone PulseAudio bypass this integration.
 
@@ -67,6 +69,7 @@ The host keeps the index and Finder metadata in the user's XDG state directory u
 | `TUX_STEAM_VR=1` | Keep Steam's usual VR detection. By default the bridge skips a stale xrizer registration for the Steam session when no OpenXR runtime is selected. Explicit VR overrides take precedence. |
 | `TUX_GPU_DEFAULT_PAGES=1` | Let the GPU host use the default Linux page policy for this launch. |
 | `TUXINTOSH_RENDER_NODE` | Override NVIDIA device selection with a DRM render node. |
+| `TUX_WINDOW_AUDIO=0` | Use the shared playback route for newly launched Linux apps. |
 | `TUX_MIC_SOURCE` | Leave unset to disable microphone forwarding. Set an exact PipeWire Audio/Source node name to restrict forwarding to one input. Set `@DEFAULT_SOURCE@` to follow the Linux default at recording start and list up to 16 individual Linux inputs available at boot. Restart the Mac to refresh the list. A selected named input never switches to another one when unplugged. |
 
 For example, launch without sharing host files using `TUX_LINUX_FILES=0 ./scripts/tuxintosh-launch`. Changing an environment variable requires a new launch.

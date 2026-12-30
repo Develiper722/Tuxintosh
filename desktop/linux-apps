@@ -2066,15 +2066,15 @@ class Manager:
         if inst and (inst.failed or not self.session_portals):
             self._finish(inst)
 
-    def _launch(self, app_id, meta):
+    def _launch(self, app_id, meta, owner=None):
         name = meta.get("name", "Linux application")
         portal = self.support / str(app_id)
         if portal.exists() or portal.is_symlink():
             safe_rmtree(portal)
         portal.mkdir(mode=0o755)
         portal.chmod(0o755)
-        # Keep portal files read-only to the guest. Only the input folder is
-        # guest-owned so SurfaceHost can queue keyboard and mouse events.
+        # Keep producer files read-only. The guest can write only to input
+        # and its optional private playback endpoint.
         input_dir = portal / "input"
         input_dir.mkdir(mode=0o700, exist_ok=True)
         input_dir.chmod(0o700)
@@ -2083,6 +2083,7 @@ class Manager:
         app_rt = self.runtime_root / f"app-{app_id}"
         inst = Instance(app_id, meta, portal, comp_rt, app_rt)
         self.instances[app_id] = inst
+        self.services.window(inst,owner)
         try:
             comp_rt.mkdir(mode=0o700)
             app_rt.mkdir(mode=0o700)
@@ -2376,11 +2377,10 @@ class Manager:
                 self._finish(previous)
                 previous = None
             if previous:
+                self.services.window(previous,owner)
                 self._raise(previous)
             else:
-                self._launch(key, meta)
-            if owner and key in self.instances:
-                self.instances[key].host_pid = owner
+                self._launch(key, meta, owner)
         for ident, path in sorted(stops):
             try:
                 owner = self._request_pid(path)

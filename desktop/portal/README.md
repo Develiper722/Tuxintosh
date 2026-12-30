@@ -53,7 +53,7 @@ The [frame scheduling check](tests/frame-coalescing.m) holds a simulated Metal c
 ```sh
 clang -fobjc-arc -fblocks -fno-modules tests/frame-coalescing.m -o frame-check \
   -framework AppKit -framework Foundation -framework CoreFoundation -framework ImageIO \
-  -framework QuartzCore -framework Metal -framework CoreGraphics
+  -framework QuartzCore -framework Metal -framework CoreGraphics -framework CoreAudio
 ./frame-check
 ```
 
@@ -62,11 +62,17 @@ The [shared-memory upload check](tests/shm-staging.m) simulates Metal storage an
 ```sh
 clang -fobjc-arc -fblocks -fno-modules tests/shm-staging.m -o shm-check \
   -framework AppKit -framework Foundation -framework CoreFoundation -framework ImageIO \
-  -framework QuartzCore -framework Metal -framework CoreGraphics
+  -framework QuartzCore -framework Metal -framework CoreGraphics -framework CoreAudio
 ./shm-check
 ```
 
 ## Audio and screen sharing
+
+When the launcher offers an app-specific output, the process that owns the Mac windows plays that app's audio through Tuxintosh Speakers. All windows of one application share its audio. Closing the last window of a tray application keeps that output alive. The shared dialogs process never opens it. TuxBridge continues to observe master volume and handle the shared route. Older launchers can omit the app output.
+
+The launcher must create a fresh private `audio/` directory under the app's portal for each new owner. Use mode 0700 and guest owner 501 for the directory, a single-link 0600 `playback` FIFO and a single-link 0600 regular `active` file owned by guest 501. Publish `active` last with the exact Mac PID and newline sent in the start request. Wait for the atomically published 0600 file `playback-ready` containing `v1` and a newline before sending interleaved 48 kHz stereo float PCM. Select only one output route. If readiness fails, retain the existing fallback.
+
+The reader checks the directory, request, FIFO and default speaker while active. On normal quit it withdraws its readiness, stops playback and closes its descriptors off the UI thread. An unresponsive audio service gets a bounded grace period. If the owner changes or crashes, the launcher must stop the writer, retire the entire directory including its readiness file and never hand the old FIFO to another process. The [mock playback test](../tests/playback.c) exercises this protocol without connecting to an audio service.
 
 The app launcher keeps each private Wayland display and looks up the user's existing PulseAudio and PipeWire sockets directly. This avoids passing a symlink as the PulseAudio runtime directory. Explicit server settings take priority. The application and the Linux desktop picker still control access to the selected audio and video sources.
 

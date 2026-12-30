@@ -73,8 +73,8 @@ read -r -a gpulibs <<<"$(pkg-config --libs vulkan)"
     -c "$src/mac/SurfaceHost.m" -o "$obj/SurfaceHost.o"
 "$ld" -arch x86_64 -platform_version macos 12.0 "$sdk_version" -syslibroot "$sdk" \
     -adhoc_codesign -no_fixup_chains -o "$stage/SurfaceHost" "$obj/SurfaceHost.o" \
-    -lSystem -lobjc -framework AppKit -framework Foundation -framework QuartzCore \
-    -framework CoreGraphics -framework Metal -framework CoreFoundation -framework ImageIO
+    -lSystem -lobjc -framework AppKit -framework Foundation -framework CoreGraphics \
+    -framework ImageIO -framework CoreFoundation -framework CoreAudio -framework QuartzCore -framework Metal
 
 # Stable archive digest and Cargo.lock keep the X11 helper in sync with our patch.
 version=0.8.2

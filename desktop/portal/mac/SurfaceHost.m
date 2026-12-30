@@ -18,6 +18,9 @@
 #include <string.h>
 #include <math.h>
 #include <dispatch/dispatch.h>
+#include "../../guest/Speaker.h"
+#include "../../guest/Playback.inc"
+#include "AppPlayback.h"
 
 static int blur;
 static uint32_t portalID;
@@ -27,6 +30,15 @@ static NSString *name, *fixedTitle;
 static NSNumber *left, *top;
 static BOOL foreground=YES;
 static BOOL sessionWindows=NO;
+static BOOL appPlayback=NO;
+static double nextAudioCheck;
+static void checkAppAudio(void){
+    if(!appPlayback || atomic_load(&txAppPlaying))return;
+    double now=CACurrentMediaTime();
+    if(now<nextAudioCheck)return;
+    nextAudioCheck=now+2;
+    txAppStartPlayback(root.fileSystemRepresentation);
+}
 
 // Bridge paths are macOS paths, not paths in the outer Linux mount namespace.
 // An invalid explicit path must never connect this app to the default bridge.
@@ -1047,6 +1059,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         }
     }
     if(files) {
+        if(appPlayback && [files containsObject:@"audio"])checkAppAudio();
         NSMutableSet *gone=[NSMutableSet setWithArray:windows.allKeys];
         for(NSString *file in files) @autoreleasepool {
             if(![file hasPrefix:@"win-"]||![file hasSuffix:@".json"])continue;
@@ -1204,8 +1217,11 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     // what starts the Linux app; a later failure must not hide that work.
     if(!postRequest("start"))
         surfaceLog("could not write start request to %s\n",requestDir.UTF8String ?: "(null)");
-    else
+    else {
         surfaceLog("started app=%s id=%u\n",name.UTF8String,portalID);
+        appPlayback=!sessionWindows && portalID && portalID!=2147483646 && geteuid()==501;
+        checkAppAudio();
+    }
     // Let AppKit and IconServices display the bundle as Finder does, with
     // the system mask, sizing and any custom Finder icon. Assigning the raw
     // Linux artwork to applicationIconImage overrides that representation.
@@ -1265,7 +1281,23 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         else if(!v.subsurface)[v windowDidResignKey:note];
     }
 }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+    txAppStopPlayback();
+    if(!atomic_load(&txAppPlaying))return NSTerminateNow;
+    // Let the worker release the FIFO and IOProc. A stalled HAL must never
+    // block AppKit or prevent the app from exiting.
+    double deadline=CACurrentMediaTime()+0.75;
+    NSTimer *check=[NSTimer timerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) {
+        if(atomic_load(&txAppPlaying) && CACurrentMediaTime()<deadline)return;
+        [t invalidate];
+        [app replyToApplicationShouldTerminate:YES];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:check forMode:NSRunLoopCommonModes];
+    [[NSRunLoop mainRunLoop] addTimer:check forMode:NSModalPanelRunLoopMode];
+    return NSTerminateLater;
+}
 - (void)applicationWillTerminate:(NSNotification *)note {
+    txAppStopPlayback();
     [self releasePointer];
     (void)note;endCopy();[timer invalidate];[self stopWatching];
     if(!linuxExited){

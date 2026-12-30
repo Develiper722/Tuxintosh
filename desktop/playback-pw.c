@@ -196,7 +196,10 @@ int main(int argc,char **argv) {
         "node.always-process","false",
         "node.pause-on-idle","true",NULL);
     s.stream=pw_stream_new_simple(loop,name,props,&events,&s);
-    if(!s.stream || !pw_loop_add_io(loop,0,SPA_IO_IN|SPA_IO_ERR|SPA_IO_HUP,false,done,&s))return 1;
+    // A window can exit while its app is silent. No write means no EPIPE.
+    // Watch for reader loss without waking on a continuously writable pipe.
+    if(!s.stream || !pw_loop_add_io(loop,0,SPA_IO_IN|SPA_IO_ERR|SPA_IO_HUP,false,done,&s) ||
+            !pw_loop_add_io(loop,s.pipe,SPA_IO_ERR|SPA_IO_HUP,false,done,&s))return 1;
     uint8_t scratch[1024];
     struct spa_pod_builder b=SPA_POD_BUILDER_INIT(scratch,sizeof scratch);
     struct spa_audio_info_raw raw={
