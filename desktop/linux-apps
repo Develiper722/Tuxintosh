@@ -130,13 +130,6 @@ REMOVE_ENV = (
     "VK_LAYER_PATH", "VK_INSTANCE_LAYERS", "TUXINTOSH_WIDTH", "TUXINTOSH_HEIGHT",
     "TUXINTOSH_SCREEN_WIDTH", "TUXINTOSH_SCREEN_HEIGHT", "TUXINTOSH_HZ", "TUXINTOSH_LAYOUT",
 )
-NVIDIA_ENV = {
-    "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/nvidia_icd.json",
-    "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
-    "__GL_SHADER_DISK_CACHE": "0",
-}
-if os.environ.get("TUXINTOSH_RENDER_NODE"):
-    NVIDIA_ENV["TUXINTOSH_RENDER_NODE"] = os.environ["TUXINTOSH_RENDER_NODE"]
 WAYLAND_ENV = {
     "WAYLAND_DISPLAY": "tuxintosh-0",
     "XDG_SESSION_TYPE": "wayland",
@@ -1969,6 +1962,16 @@ class Manager:
         env = os.environ.copy()
         for key in REMOVE_ENV:
             env.pop(key, None)
+        # The launcher selects the render node and clears conflicting offload
+        # settings. The broker, compositor and clients must use the same ICD.
+        icd = env.get("TUX_GPU_ICD")
+        if env.get("TUX_GPU_VENDOR", "nvidia") == "nvidia":
+            # Also support older NVIDIA-only launchers.
+            icd = icd or "/usr/share/vulkan/icd.d/nvidia_icd.json"
+            env.update(__EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
+                       __GL_SHADER_DISK_CACHE="0")
+        if icd:
+            env.update(VK_DRIVER_FILES=icd, VK_ICD_FILENAMES=icd)
         return env
 
     def _has_window(self, portal):
@@ -2105,7 +2108,6 @@ class Manager:
         comp_env = dict(base_env)
         comp_env["TUX_MAC_ROOT"]=str(self.root)
         comp_env["TUX_LINUX_MOUNT"]=os.getenv("TUX_LINUX_MOUNT","")
-        comp_env.update(NVIDIA_ENV)
         comp_env["TUXINTOSH_PORTAL_DIRECT"]=os.getenv("TUX_DIRECT","1")
         if os.environ.get("TUX_SESSION_DIR"):comp_env["TUX_SESSION_DIR"]=os.environ["TUX_SESSION_DIR"]
         key=meta.get("_original",meta.get("desktop_id","")).casefold()
@@ -2202,7 +2204,6 @@ class Manager:
             self._fail(inst, f"Could not prepare the Wayland runtime: {exc}")
             return
         app_env = dict(base_env)
-        app_env.update(NVIDIA_ENV)
         app_env.update(WAYLAND_ENV)
         app_env["XDG_RUNTIME_DIR"] = str(app_rt)
         configure_media_runtime(app_env, real_rt)
