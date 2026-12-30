@@ -262,15 +262,21 @@ static ssize_t readRows(int fd,void *dst,NSUInteger w,NSUInteger h,NSUInteger do
         rows[count++]=(struct iovec){(char*)dst+y*pitch+x,bytes-x};
     return readv(fd,rows,count);
 }
+// A producer can replace the pixels before publishing their description.
+// Older publishers have no token. Compare a supplied token losslessly.
+static BOOL matchesInode(id token,ino_t inode) {
+    return !token || ([token isKindOfClass:NSString.class] &&
+        [token isEqualToString:[NSString stringWithFormat:@"%llu",(unsigned long long)inode]]);
+}
 // Set width only for a packed BGRA file of exactly limit bytes. An upload
 // borrowed from Metal includes the row padding in the returned byte length.
-static NSData *loadFile(NSString *path, NSUInteger limit, id<MTLBuffer> storage, NSUInteger width) {
+static NSData *loadFile(NSString *path, NSUInteger limit, id<MTLBuffer> storage, NSUInteger width, id inode) {
     if(width && (width>4096 || limit%(4*width) || limit/(4*width)>4096))return nil;
     int fd=open(path.fileSystemRepresentation,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if(fd<0)return nil;
     struct stat st;
     if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<=0||(NSUInteger)st.st_size>limit){close(fd);return nil;}
-    if(width && (NSUInteger)st.st_size!=limit){close(fd);return nil;}
+    if(width && ((NSUInteger)st.st_size!=limit || !matchesInode(inode,st.st_ino))){close(fd);return nil;}
     NSUInteger height=width ? limit/(4*width) : 0;
     NSUInteger span=uploadPitch(width)*height;
     if(storage && (!width || storage.length<span)){close(fd);return nil;}
@@ -285,7 +291,7 @@ static NSData *loadFile(NSString *path, NSUInteger limit, id<MTLBuffer> storage,
         // A driver may support CPU writes but reject a read into mapped pages.
         if(k<0 && storage && (errno==EFAULT || (padded &&
             (errno==EINVAL || errno==ENOSYS || errno==ENOTSUP)))){
-            close(fd);return loadFile(path,limit,nil,width);
+            close(fd);return loadFile(path,limit,nil,width,inode);
         }
         if(k<=0){close(fd);return nil;}
         n+=k;
@@ -298,7 +304,7 @@ static NSData *loadFile(NSString *path, NSUInteger limit, id<MTLBuffer> storage,
     }];
 }
 static NSData *load(NSString *path, NSUInteger limit) {
-    return loadFile(path,limit,nil,0);
+    return loadFile(path,limit,nil,0,nil);
 }
 static NSSize logicalSize(NSDictionary *d){
     CGFloat scale=MAX(1,[d[@"scale"] integerValue]);
@@ -1080,7 +1086,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             NSSize size=NSMakeSize(w,h);
             BOOL dma=[d[@"transport"] isEqual:@"dma"];
             NSData *pixels=dma ? nil : loadFile([path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bgra"],
-                                                 4UL*w*h,[view packedStorage:size],w);
+                                                 4UL*w*h,[view packedStorage:size],w,d[@"shm_inode"]);
             if((!dma && !pixels) || ![json isEqualToData:load(path,16384)]){retry=YES;continue;}
             if(!view) {
                 if(windows.count>=64)continue;

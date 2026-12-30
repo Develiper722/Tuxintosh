@@ -35,7 +35,9 @@ with tempfile.TemporaryDirectory(prefix="portal-test-") as tmp:
         assert a['width']==b['width']==180 and a['height']==b['height']==110
         for index, area in enumerate((180*110,180*110,60*40,180*110)):
             pixel=bytes((0x22,0x11,index*0x20,0xff if index&1 else 0x80))
-            assert (base/f'win-{index+1}.bgra').read_bytes()==pixel*area, index
+            with (base/f'win-{index+1}.bgra').open('rb') as image:
+                assert info(index+1)['shm_inode']==str(os.fstat(image.fileno()).st_ino), index
+                assert image.read()==pixel*area, index
         print('PASS exact SHM colour, alpha and row packing in four layouts')
         sub=info(4)
         assert sub['parent']==2 and sub['subsurface'] and (sub['x'],sub['y'])==(13,17), sub
@@ -61,6 +63,7 @@ with tempfile.TemporaryDirectory(prefix="portal-test-") as tmp:
             state = json.loads(cursor.read_bytes())
             assert (state['mode'], state['session'], state['id']) == ('camera', a['session'], 1), state
             assert info(1)['seq']==1,info(1)
+            assert info(1)['shm_inode']==a['shm_inode']
             pipe.write(b'1 scroll 1 0 20 22\n1 scroll 0 -1 20 22\n')
             pipe.write(b'1 scroll120 30 -90 20 22\n1 scroll120 0 1 20 22\n')
             # Wait for the client before cancelling on the independent control socket.

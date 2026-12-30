@@ -77,7 +77,7 @@ static int eventPipe(int dir) {
     if(fchmod(fd,0622)){close(fd);return -1;}
     return fd;
 }
-static bool publish(int dir,const QByteArray& name,const QByteArray& bytes) {
+static bool publish(int dir,const QByteArray& name,const QByteArray& bytes,ino_t* inode=nullptr) {
     const QByteArray tmp="."+name+"-"+QByteArray::number(getpid());
     int fd=openat(dir,tmp.constData(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
     if(fd<0)return false;
@@ -88,9 +88,15 @@ static bool publish(int dir,const QByteArray& name,const QByteArray& bytes) {
         if(n<=0)break;
         off+=n;
     }
-    const bool readable=fchmod(fd,0644)==0;
+    // The pixels and description are separate renames. Identify the exact
+    // open file being published, never a later path lookup.
+    struct stat st{};
+    const bool readable=fchmod(fd,0644)==0 && (!inode || !fstat(fd,&st));
     int r=close(fd);
-    if(readable && !r && off==bytes.size() && !renameat(dir,tmp.constData(),dir,name.constData()))return true;
+    if(readable && !r && off==bytes.size() && !renameat(dir,tmp.constData(),dir,name.constData())){
+        if(inode)*inode=st.st_ino;
+        return true;
+    }
     unlinkat(dir,tmp.constData(),0);
     return false;
 }
@@ -124,6 +130,7 @@ struct Window {
     QRectF source;
     bool opaque=false;
     QByteArray prefix;
+    ino_t shmInode=0;
     bool metadata=true, published=false, dma=false, retry=false;
     bool redrawQueued=false, sentOnCommit=false, dismissed=false, popupGrab=false;
     qint64 seq=0,sent=0;
@@ -859,7 +866,7 @@ struct Portal : QObject {
                 if(!opaque && stride==width*4){
                     // publish() is synchronous. Keep the SHM access guard in
                     // force until the last byte is written, retaining no view.
-                    ok=publish(bridge,w.prefix+".bgra",QByteArray::fromRawData(bits,width*height*4));
+                    ok=publish(bridge,w.prefix+".bgra",QByteArray::fromRawData(bits,width*height*4),&w.shmInode);
                 }else{
                     QByteArray image(width*height*4,Qt::Uninitialized);
                     for(int y=0;y<height;++y){
@@ -875,7 +882,7 @@ struct Portal : QObject {
                             memcpy(dst+x*4,&pixel,4);
                         }
                     }
-                    ok=publish(bridge,w.prefix+".bgra",image);
+                    ok=publish(bridge,w.prefix+".bgra",image,&w.shmInode);
                 }
                 wl_shm_buffer_end_access(shm);
                 if(!ok){stopping=2;return;}
@@ -901,6 +908,8 @@ struct Portal : QObject {
                         {"source_width",w.source.width()},{"source_height",w.source.height()},
                         {"app_id",w.top?w.top->appId().left(255):QString()},{"title",w.top?w.top->title().left(1024):QString()},
                         {"width",w.size.width()},{"height",w.size.height()},{"seq",w.seq},{"transport",w.dma?"dma":"shm"}};
+        // Preserve all 64 bits through JSON, including metadata-only updates.
+        if(!w.dma)obj["shm_inode"]=QString::number(qulonglong(w.shmInode));
         if(w.container){
             obj["subsurface"]=true;obj["x"]=w.position.x();obj["y"]=w.position.y();
             obj["sibling"]=w.sibling;obj["above"]=w.above;obj["stack_revision"]=w.stackRevision;

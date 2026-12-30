@@ -9,7 +9,7 @@
 #import <stdio.h>
 #import <sys/uio.h>
 
-enum Failure { Normal, Interrupt, Short, EarlyEOF, BadMap, Stale, IOError, Unsupported, BadAfterPartial };
+enum Failure { Normal, Interrupt, Short, EarlyEOF, BadMap, Stale, IOError, Unsupported, BadAfterPartial, ReplaceOnFallback };
 static enum Failure failure;
 static unsigned directReads, vectorReads, submitted;
 static unsigned char *region;
@@ -25,7 +25,7 @@ static ssize_t probeRead(int fd,void *dst,size_t count) {
         case Short:failure=Normal;return read(fd,dst,13);
         case EarlyEOF:return read(fd,dst,13);
         case Stale:failure=Normal;assert(!rename(replacement,json));break;
-        case Unsupported:case BadAfterPartial:assert(0);break;
+        case Unsupported:case BadAfterPartial:case ReplaceOnFallback:assert(0);break;
         case Normal:break;
     }
     return read(fd,dst,count);
@@ -42,6 +42,8 @@ static ssize_t probeReadv(int fd,const struct iovec *rows,int count) {
         case Interrupt:failure=Normal;errno=EINTR;return -1;
         case BadMap:failure=Normal;errno=EFAULT;return -1;
         case Unsupported:failure=Normal;errno=EINVAL;return -1;
+        case ReplaceOnFallback:
+            failure=Normal;assert(!rename(replacement,bgra));errno=EFAULT;return -1;
         case IOError:failure=Normal;errno=EIO;return -1;
         case Stale:failure=Normal;assert(!rename(replacement,json));break;
         case Short:case EarlyEOF:case BadAfterPartial:{
@@ -114,6 +116,14 @@ static void put(const char *path,NSData *data) {
 static void meta(const char *path,unsigned seq,unsigned w){
     NSDictionary *d=@{@"id":@42,@"session":@53,@"transport":@"shm",@"seq":@(seq),@"height":@4,@"width":@(w)};
     put(path,[NSJSONSerialization dataWithJSONObject:d options:0 error:nil]);
+}
+static void paired(unsigned seq,unsigned w) {
+    struct stat st;
+    assert(!stat(bgra,&st));
+    NSString *inode=[NSString stringWithFormat:@"%llu",(unsigned long long)st.st_ino];
+    NSDictionary *d=@{@"id":@42,@"session":@53,@"transport":@"shm",@"seq":@(seq),
+                      @"height":@4,@"width":@(w),@"shm_inode":inode};
+    put(json,[NSJSONSerialization dataWithJSONObject:d options:0 error:nil]);
 }
 static NSData *pattern(unsigned seq,unsigned w) {
     NSMutableData *data=[NSMutableData dataWithLength:w*4*4];
@@ -201,10 +211,37 @@ int main(void) {
             for(unsigned i=421*4;i<1792;++i)assert(region[y*1792+i]==0x7b);
         for(unsigned i=4*1792;i<8192;++i)assert(region[i]==0x7b);
         puts("PASS padded vector reads, short row, interrupted, stale, pending, errors, fallback and untouched padding");
+        assert(matchesInode(nil,1) && matchesInode(@"18446744073709551615",UINT64_MAX));
+        assert(!matchesInode(@"18446744073709551614",UINT64_MAX));
+        assert(!matchesInode(@1,1) && !matchesInode(NSNull.null,1) && !matchesInode(@"01",1));
+        // Freeze the producer between its two renames. The JSON is still
+        // identical and the replacement pixels have the same byte count.
+        paired(7,421);
+        expected=pattern(8,421);
+        put(replacement,expected);assert(!rename(replacement,bgra));
+        [host tick:nil];assert(submitted==12 && vectorReads==13);
+        paired(8,421);borrowed=YES;
+        [host tick:nil];assert(submitted==13 && vectorReads==14);
+        // If the map fails after opening the right inode, the fallback must
+        // recheck the new fd rather than consuming the next frame's pixels.
+        paired(9,421);expected=pattern(10,421);put(replacement,expected);
+        failure=ReplaceOnFallback;[host tick:nil];
+        assert(submitted==13 && vectorReads==15 && failure==Normal);
+        paired(10,421);borrowed=NO;
+        failure=BadMap;[host tick:nil];assert(submitted==14 && vectorReads==16);
+        // Same-sized replacement is also rejected on the packed fast path.
+        put(bgra,pattern(11,128));paired(11,128);
+        [surface stage:buffer size:size];
+        expected=pattern(12,128);put(replacement,expected);assert(!rename(replacement,bgra));
+        [host tick:nil];assert(submitted==14 && directReads==8);
+        paired(12,128);borrowed=YES;
+        [host tick:nil];assert(submitted==15 && directReads==9);
+        puts("PASS exact inode pairing, equal-size replacement, fallback reopen and recovery");
+        [surface stage:buffer size:NSMakeSize(421,4)];
         buffer.data.length=421*4*4;
         assert(![surface packedStorage:NSMakeSize(421,4)]);
         assert(!rename(bgra,replacement) && !symlink(replacement,bgra));[host tick:nil];
-        assert(submitted==12 && !unlink(bgra) && !unlink(replacement) && !unlink(json) && !rmdir(folder));
+        assert(submitted==15 && !unlink(bgra) && !unlink(replacement) && !unlink(json) && !rmdir(folder));
         puts("PASS first-use, resized and undersized storage fallbacks, symlink refusal");
         puts("probe passed");
     }

@@ -46,6 +46,8 @@ For shared-memory windows, the reader can fill an existing shared Metal buffer d
 
 A new pointer constraint is checked after the current group of Wayland requests. A short series of retries allows for capture negotiation before returning to the normal heartbeat. Movement after an idle period can wake a pending request. Input still requires host confirmation for the focused surface.
 
+On a shared local filesystem, the compositor records the regular file’s inode as a decimal string in the optional `shm_inode` field. The Mac reader checks the open descriptor before reading pixels, including on a fallback reopen. If a newer pixel file has already arrived but its description is still pending, the reader waits for a matching pair. Older publishers without this field retain the previous checks. The token assumes atomic replacement of files in the same directory. It does not identify copies on other filesystems.
+
 The [frame scheduling check](tests/frame-coalescing.m) holds a simulated Metal command until the main queue responds. It checks frame replacement, failure recovery and a late completion after the window has closed. Build it on macOS from this directory with the same SDK as SurfaceHost.
 
 ```sh
