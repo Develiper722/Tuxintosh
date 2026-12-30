@@ -405,10 +405,10 @@ struct Portal : QObject {
     QSocketNotifier* frameNotifier=nullptr;
     xkb_state* state=nullptr;
     Portal(int b,int in,QSize wh,QSize screen,int hz):bridge(b),input(in),target(wh) {
-        comp.setSocketName("apfelkern-0");
+        comp.setSocketName("tuxintosh-0");
         comp.setUseHardwareIntegrationExtension(false);
         comp.create();
-        if(!comp.isCreated() || comp.socketName()!="apfelkern-0")qFatal("Wayland server unavailable");
+        if(!comp.isCreated() || comp.socketName()!="tuxintosh-0")qFatal("Wayland server unavailable");
         gpu.initialize(comp);
         if(gpu.readySocket()>=0){
             auto* n=new QSocketNotifier(gpu.readySocket(),QSocketNotifier::Read,this);
@@ -427,7 +427,7 @@ struct Portal : QObject {
         });
         // The compositor is offscreen. There is no parent QPA keyboard event
         // loop to update the modifier state when an evdev event is injected.
-        const auto layout=qgetenv("APFELKERN_LAYOUT").isEmpty()?QByteArray("us"):qgetenv("APFELKERN_LAYOUT");
+        const auto layout=qgetenv("TUXINTOSH_LAYOUT").isEmpty()?QByteArray("us"):qgetenv("TUXINTOSH_LAYOUT");
         seat->keymap()->setLayout(QString::fromLatin1(layout));
         xkb_rule_names names{};
         names.layout=layout.constData();
@@ -447,7 +447,7 @@ struct Portal : QObject {
         deco->setPreferredMode(Top::ServerSideDecoration);
         if(!deco->isInitialized())deco->initialize();
         output=new QWaylandOutput(&comp,nullptr);
-        output->setManufacturer("Apfelkern");
+        output->setManufacturer("Tuxintosh");
         output->setModel("Application output");
         output->setSizeFollowsWindow(false);
         screen=screen.expandedTo(target);screenSize=screen;
@@ -889,9 +889,9 @@ struct Portal : QObject {
         if(w.size.isEmpty() || (!w.top && !w.popup && !w.container))return;
         const int owner=parent(w);
         const auto geom=w.xdg?w.xdg->windowGeometry():QRect();
-        const bool custom=qgetenv("APFELKERN_DECORATIONS")=="client" ||
+        const bool custom=qgetenv("TUXINTOSH_DECORATIONS")=="client" ||
             (w.top && w.top->decorationMode()==Top::ClientSideDecoration &&
-              !geom.isEmpty() && (geom.x()>0 || geom.y()>0) && qgetenv("APFELKERN_DECORATIONS")!="native");
+              !geom.isEmpty() && (geom.x()>0 || geom.y()>0) && qgetenv("TUXINTOSH_DECORATIONS")!="native");
         QJsonObject obj{{"session",qint64(gpu.session)},{"id",w.id},{"parent",owner},
                         {"popup",!w.popup.isNull()},{"client_frame",custom},{"fullscreen",w.full},{"maximized",w.maximized},
                         {"mode_revision",w.modeRevision},{"raise",w.raised},{"minimize",w.minimize},{"move",w.drag},{"resize",w.adjust},{"edges",w.edges},
@@ -1157,7 +1157,7 @@ int main(int argc,char**argv){
     if(dir<0)return 65;
     struct stat st{};
     if(fstat(dir,&st) || (st.st_mode&0777)!=0700 ||
-       !fstatat(dir,"apfelkern-0",&st,AT_SYMLINK_NOFOLLOW) || errno!=ENOENT)return 66;
+       !fstatat(dir,"tuxintosh-0",&st,AT_SYMLINK_NOFOLLOW) || errno!=ENOENT)return 66;
     close(dir);
     int bridge=directory(argv[1]);if(bridge<0)return 67;
     if(mkdirat(bridge,"input",0700) && errno!=EEXIST)return 68;
@@ -1168,15 +1168,15 @@ int main(int argc,char**argv){
     qputenv("QT_WAYLAND_IGNORE_BIND_DISPLAY","1");
     QGuiApplication app(argc,argv);
     signal(SIGPIPE,SIG_IGN);signal(SIGINT,stop);signal(SIGTERM,stop);
-    const int w=std::clamp(qEnvironmentVariableIntValue("APFELKERN_WIDTH")?:840,64,4096);
-    const int h=std::clamp(qEnvironmentVariableIntValue("APFELKERN_HEIGHT")?:430,32,4096);
-    const int sw=std::clamp(qEnvironmentVariableIntValue("APFELKERN_SCREEN_WIDTH")?:1184,64,16384);
-    const int sh=std::clamp(qEnvironmentVariableIntValue("APFELKERN_SCREEN_HEIGHT")?:720,32,16384);
-    const int hz=std::clamp(qEnvironmentVariableIntValue("APFELKERN_HZ")?:72,10,240);
+    const int w=std::clamp(qEnvironmentVariableIntValue("TUXINTOSH_WIDTH")?:840,64,4096);
+    const int h=std::clamp(qEnvironmentVariableIntValue("TUXINTOSH_HEIGHT")?:430,32,4096);
+    const int sw=std::clamp(qEnvironmentVariableIntValue("TUXINTOSH_SCREEN_WIDTH")?:1184,64,16384);
+    const int sh=std::clamp(qEnvironmentVariableIntValue("TUXINTOSH_SCREEN_HEIGHT")?:720,32,16384);
+    const int hz=std::clamp(qEnvironmentVariableIntValue("TUXINTOSH_HZ")?:72,10,240);
     int code;
     {
         Portal portal(bridge,in,{w,h},{sw,sh},hz);
-        fprintf(stderr,"wayland ready apfelkern-0\n");
+        fprintf(stderr,"wayland ready tuxintosh-0\n");
         code=app.exec();
     }
     close(in);close(bridge);return code;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The panel link: the messages between ikernel and the program that shows the screen.
-// The protocol is iDroid's and is documented in iDroid's kernel/hostlink.h. Apfelkern adds
+// The protocol is iDroid's and is documented in iDroid's kernel/hostlink.h. Tuxintosh adds
 // 'IDPR' for the mouse and 'IDBX' for optional updates in the Intel framebuffer's pixel format.
 //
 // A TCP socket on the loopback interface (default port 27042). All values little-endian.

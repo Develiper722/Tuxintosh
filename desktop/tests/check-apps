@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory(dir=here) as tmp:
         p.write_text("[Desktop Entry]\nType=Application\nName="+name+"\nExec=/usr/bin/true argument-to-never-index %U\n"+extra+"\n")
         return p
     put("kitty","Kitty","GenericName=Terminal Emulator\nKeywords=Console;Terminal;\nTryExec=true\nCategories=System;TerminalEmulator;")
-    put("apfelkern","Launcher")
+    put("tuxintosh","Launcher")
     put("hidden","System hidden")
     put("hidden","Masked","Hidden=true",apps)
     put("nodisplay","No Display","NoDisplay=true")
@@ -93,7 +93,9 @@ with tempfile.TemporaryDirectory(dir=here) as tmp:
     assert first["created"]==len(cat)
     base=guest/"Applications"
     info=read_info(base/"Kitty.app")
-    assert info["TuxintoshApplication"] and info["ApfelkernTerminal"]
+    assert info["TuxintoshApplication"] and info["TuxintoshTerminal"]
+    for key in ("AppID","Terminal","ClientIndex","SurfaceDirectory","RequestDirectory"):
+        assert info["Tuxintosh"+key]==info["Apfelkern"+key]
     assert {"Kitty","Linux","Console","Terminal Emulator"} <= set(info["TuxintoshSearchTerms"]) or {"kitty","Linux","Console","Terminal Emulator"} <= set(info["TuxintoshSearchTerms"])
     assert "argument-to-never-index" not in str(info)
     assert "LSUIElement" not in info and info["CFBundleExecutable"]=="SurfaceHost"

@@ -31,11 +31,11 @@ bool use_record(const char* host_path);
 bool use_host(const char* socket_path);
 // Whether there is a device: the registry has the accelerator only then.
 bool present();
-// Apfelkern: a live display client for Intel WindowServer, opt-in during boot.
+// Tuxintosh: a live display client for Intel WindowServer, opt-in during boot.
 void enable_glass();
 bool compositor();
 bool glass();
-// Apfelkern: the active Vulkan device's reporting name and discrete memory.
+// Tuxintosh: the active Vulkan device's reporting name and discrete memory.
 // Empty/zero if unavailable. The Metal device's compatibility name stays intact.
 std::string display_model(uint32_t& vram_mib);
 // --gpu-not NAME: a program (its file's name) that finds no accelerator, so Metal gives it no
@@ -103,18 +103,18 @@ bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns
 // host's device keeps a copy of the surface in the GPU's memory, which meets the pages at a
 // CPU's lock of the surface.
 //
-// Apfelkern: the surface RAM's size and, if fd is not null, an identity-checked
+// Tuxintosh: the surface RAM's size and, if fd is not null, an identity-checked
 // duplicate. The caller closes it after mmap or fallocate, including on failure.
 bool surface_ram(int* fd, uint64_t* size);
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);
-// Apfelkern: do not show an unconfirmed readback.
+// Tuxintosh: do not show an unconfirmed readback.
 bool scanout_read(uint32_t id, unsigned head = 0);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);
-// Apfelkern: short, conservative check for an already quarantined range.
+// Tuxintosh: short, conservative check for an already quarantined range.
 bool surface_retired(uint32_t id);
 // The bytes IOSurface aligns the bytes per row and the plane offsets it works out to, so that the
 // host's GPU can lie a linear image over a surface's pages in place (kernel/iosurface.cpp). It is

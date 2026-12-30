@@ -4,7 +4,7 @@
 // Mach-O's embedded signature (LC_CODE_SIGNATURE superblob), for csops. Nothing is
 // verified here. A bundle on a writable volume is not a platform binary.
 #include <fcntl.h>
-#include <sys/stat.h>  // Apfelkern: image measurement
+#include <sys/stat.h>  // Tuxintosh: image measurement
 #include <unistd.h>
 
 #include <cstdio>
@@ -301,7 +301,7 @@ void capture_signature(int fd, const struct stat& file, const char* path) {
   proc::publish_signature(g_current.image);
 }
 
-// Apfelkern: pin the complete login executable from the prepared Intel
+// Tuxintosh: pin the complete login executable from the prepared Intel
 // firmware. Unknown revisions are ineligible until verified independently.
 bool measured_login(int fd) {
   static constexpr uint8_t expected[32] = {

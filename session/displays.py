@@ -88,7 +88,8 @@ def render(screens):
                  f'position="{index * output.width}x0", scale=1}})\n')
         if index == 0:
             text += f'hl.config({{cursor={{default_monitor="{output.name}"}}}})\n'
-        title = "Apfelkern" if index == 0 else "Apfelkern — Display 2"
+        # Keep previous releases on the same monitors during recovery.
+        title = "(Tuxintosh|Apfelkern)" + ("" if index == 0 else " — Display 2")
         text += (f'hl.workspace_rule({{workspace="{index+1}", monitor="{output.name}", default=true}})\n'
                  f'hl.window_rule({{name="tuxintosh-{index+1}", match={{initial_title="^{title}$"}}, '
                  f'monitor="{output.name}", fullscreen=true}})\n')

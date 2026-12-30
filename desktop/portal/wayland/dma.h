@@ -188,8 +188,8 @@ public:
         (void)::send(socket,&f,sizeof f,MSG_DONTWAIT|MSG_NOSIGNAL);
     }
     void initialize(QWaylandCompositor& comp) {
-        if(qEnvironmentVariableIsSet("APFELKERN_SHM_ONLY"))return;
-        const auto path=qgetenv("APFELKERN_GPU_SOCKET");
+        if(qEnvironmentVariableIsSet("TUXINTOSH_SHM_ONLY"))return;
+        const auto path=qgetenv("TUXINTOSH_GPU_SOCKET");
         if(path.isEmpty())return;
         sockaddr_un sa{};sa.sun_family=AF_UNIX;
         if(!path.startsWith('/') || path.size()>=qsizetype(sizeof sa.sun_path))qFatal("dma: bad socket path");

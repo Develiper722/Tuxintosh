@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: the type 4 IOAccelDisplayPipe client of Intel WindowServer.
+// Tuxintosh: the type 4 IOAccelDisplayPipe client of Intel WindowServer.
 // Included in iokit.cpp's private namespace next to the IOSurface scanout.
 // The selector numbers, transaction offsets and notification words follow
 // Reims' RgfxDisplayPipeUserClient.cpp and RgfxPipe{Notifications,Transactions}.hpp.
@@ -62,7 +62,7 @@ void after_fork() {
   new (&progress) std::condition_variable();
   for (auto& wake : frames_ready) new (&wake) std::condition_variable();
   reader_started[0] = reader_started[1] = false;
-  // Apfelkern: most processes never open a display pipe. Leave their
+  // Tuxintosh: most processes never open a display pipe. Leave their
   // demand-zero pages untouched. Compare the entire record since a child
   // can inherit a partially closed or not-yet-active pipe.
   static constexpr Pipe empty{};
@@ -197,7 +197,7 @@ void* read_frames(void* arg) {
       // This can wait for the command queue. Do not hold the pipe mutex over
       // a GPU wait. The panel takes a separate reference when it reads a frame.
       const uint64_t start_ns = frames_now_ns();
-      // Apfelkern: retire a missed transaction as for a missing surface,
+      // Tuxintosh: retire a missed transaction as for a missing surface,
       // without switching the front buffer to unconfirmed pixels.
       const bool ready = t.surface && iosurface::cpu_reads(t.surface, head);
       guard.lock();

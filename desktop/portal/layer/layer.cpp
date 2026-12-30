@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Per-process explicit Vulkan layer for the isolated Apfelkern portal.
+// Per-process explicit Vulkan layer for the isolated Tuxintosh portal.
 // All other operations are passed down the loader chain without modification.
 #include "portal_layer.h"
 #include <vulkan/vk_layer.h>
@@ -98,7 +98,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createInstance(const VkInstanceCreateInfo* info,
     auto status=next(info,alloc,out);
     if (status!=VK_SUCCESS) return status;
     Instance data{*out,gip,phys,reinterpret_cast<PFN_vkDestroyInstance>(gip(*out,"vkDestroyInstance")),
-                  flag("APFELKERN_PORTAL_LAYER"),flag("APFELKERN_PORTAL_TRACE"),
+                  flag("TUXINTOSH_PORTAL_LAYER"),flag("TUXINTOSH_PORTAL_TRACE"),
                   info->pApplicationInfo?info->pApplicationInfo->apiVersion:VK_API_VERSION_1_0};
     if (data.trace) std::fprintf(stderr,"portal-layer: instance enabled=%u\n",unsigned(data.enabled));
     { std::lock_guard hold(lock); instances[key(*out)]=data; }
@@ -125,7 +125,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical,
     // Never require optional extensions on unrelated Vulkan devices.
     VkDeviceCreateInfo adjusted=*info;
     std::vector<const char*> extensions;
-    bool direct=parent.enabled && flag("APFELKERN_PORTAL_DIRECT") && parent.api>=VK_API_VERSION_1_1;
+    bool direct=parent.enabled && flag("TUXINTOSH_PORTAL_DIRECT") && parent.api>=VK_API_VERSION_1_1;
     if(direct){
         auto enumerate=reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(gip(parent.handle,"vkEnumerateDeviceExtensionProperties"));
         uint32_t n=0;

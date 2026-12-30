@@ -10,6 +10,11 @@
 #include "PanelView.h"
 
 namespace {
+// Old launcher overrides remain valid until explicitly replaced, even by 0.
+bool rendererOption(const char* name, const char* previous) {
+  return qEnvironmentVariableIntValue(qEnvironmentVariableIsSet(name) ? name : previous) != 0;
+}
+
 constexpr auto vertex = R"(#version 330 core
 out vec2 uv;
 void main() {
@@ -29,7 +34,7 @@ void main() {
 }
 
 GpuPanel* GpuPanel::create(PanelView* view) {
-  if (qEnvironmentVariableIntValue("APFELKERN_SOFTWARE") ||
+  if (rendererOption("TUXINTOSH_SOFTWARE", "APFELKERN_SOFTWARE") ||
       QGuiApplication::platformName() == "offscreen" || QGuiApplication::platformName() == "minimal")
     return nullptr;
   QSurfaceFormat format;
@@ -48,7 +53,7 @@ GpuPanel* GpuPanel::create(PanelView* view) {
   probe.doneCurrent();
   const bool software = name.contains("llvmpipe") || name.contains("softpipe") ||
                         name.contains("Software Rasterizer");
-  if (name.isEmpty() || (software && !qEnvironmentVariableIntValue("APFELKERN_ALLOW_SOFTWARE_GL")))
+  if (name.isEmpty() || (software && !rendererOption("TUXINTOSH_ALLOW_SOFTWARE_GL", "APFELKERN_ALLOW_SOFTWARE_GL")))
     return nullptr;
   return new GpuPanel(view, format);
 }
@@ -106,7 +111,7 @@ void GpuPanel::initializeGL() {
   if (!program_->addShaderFromSourceCode(QOpenGLShader::Vertex, vertex) ||
       !program_->addShaderFromSourceCode(QOpenGLShader::Fragment, fragment) ||
       !program_->link() || !vao_.create()) {
-    qWarning() << "Apfelkern display shader failed" << program_->log();
+    qWarning() << "Tuxintosh display shader failed" << program_->log();
     emit failed();
     return;
   }
@@ -193,8 +198,8 @@ void GpuPanel::paintGL() {
   if (!reported_) {
     reported_ = true;
     const auto name = QString::fromLatin1(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
-    qInfo().noquote() << "Apfelkern OpenGL display" << name << image.size();
-    qInfo() << "Apfelkern swap interval requested" << (view_->unpaced_ ? 0 : 1)
+    qInfo().noquote() << "Tuxintosh OpenGL display" << name << image.size();
+    qInfo() << "Tuxintosh swap interval requested" << (view_->unpaced_ ? 0 : 1)
             << "context" << context()->format().swapInterval()
             << "Qt default" << QSurfaceFormat::defaultFormat().swapInterval();
     emit renderer(name);

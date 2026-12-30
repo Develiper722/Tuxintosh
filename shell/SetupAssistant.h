@@ -28,7 +28,7 @@ struct SetupSource {
   QString url;         // the address of the package
   qint64 size = 0;     // its size in bytes; 0: not known before the download
   QString fwprep;      // the firmware tool
-  QString session;     // the session program (apfelkern-session)
+  QString session;     // the session program (tuxintosh-session)
   QString folder;      // the default folder for the package and the root
 
   // The package that fwprep is tested with: macOS 26.7.3 (25G342), from the software update

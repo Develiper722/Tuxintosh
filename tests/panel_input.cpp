@@ -259,7 +259,7 @@ class PanelInputTest : public QObject {
 
 int main(int argc, char** argv) {
   qputenv("QT_QPA_PLATFORM", "offscreen");
-  qputenv("APFELKERN_SOFTWARE", "1");
+  qputenv("TUXINTOSH_SOFTWARE", "1");
   QApplication app(argc, argv);
   if (QGuiApplication::platformName() != QStringLiteral("offscreen")) return 2;
   PanelInputTest test;

@@ -140,7 +140,7 @@ int network_menu(void) {
   void* timer = create(0, now() + 2, 2, 0, 0, update, 0);
   if (!timer) return 1;
   add(loop(), timer, *modes);
-  dprintf(2, "apfelkern-session: network: Linux connections menu ready\n");
+  dprintf(2, "tuxintosh-session: network: Linux connections menu ready\n");
   ((void (*)(id, id))message)(app, sel("run"));
   pool_pop(pool);
   return 0;

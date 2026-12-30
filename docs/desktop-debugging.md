@@ -6,7 +6,7 @@ The findings name functions of the firmware by their symbol names. The repositor
 
 ## Rules for a debug session
 
-The window `build/bin/apfelkern` and `scripts/boot.sh` use the same root and the same scratch folder `work/boot`.
+The window `build/bin/tuxintosh` and `scripts/boot.sh` use the same root and the same scratch folder `work/boot`.
 Run only one of them at a time. Run `scripts/boot.sh stop` before each new boot.
 
 Do not start a second `ikernel` with `--scratch work/boot` to run a program inside a booted system.
@@ -26,7 +26,7 @@ Use these methods to find what a guest program does:
 2. Read the stacks of one program. Find its host process with `scripts/boot.sh ps`, and send `kill -30 HOSTPID`. Wait 10 seconds. Then run `scripts/dev/stacks.py work/boot/boot.log scripts/sym.py NAME 16`. A dump shows one moment only, so a wait in it can be normal.
 3. Name one address with `scripts/sym.py 0x7ff8...`.
 4. Read the service lookups. `work/root-intel/private/var/log/com.apple.xpc.launchd/launchd.log` has a line `failed lookup: name = ..., requestor = ...` for each service that does not exist. Empty the file before a boot to see one boot only.
-5. Read the session report. Boot with `--log trap --only loginwindow`. `grep -a 'apfelkern-session:' work/boot/boot.log` then prints the display, the spaces and each window 30 and 60 seconds after the login.
+5. Read the session report. Boot with `--log trap --only loginwindow`. `grep -a 'tuxintosh-session:' work/boot/boot.log` then prints the display, the spaces and each window 30 and 60 seconds after the login.
 6. Read a guest global through `/proc/HOSTPID/mem`. A guest process is a Linux process, and the addresses are those of the shared cache.
 7. Stop at an address. `--probe ADDR:HITS` with `--only NAME` sets a breakpoint that logs the registers.
 8. Take a picture. `scripts/dev/grab.py OUT.png` saves one frame from the panel link (port 27042) while a boot runs.
@@ -60,7 +60,7 @@ The session program `guest/session/session.c` does these steps, in this order:
 4. It sets its real and its effective user ID to the user. SkyLight sends the next message to the `launchd` domain of the effective user ID.
 5. It checks in as an application, with `_RegisterApplication` of HIServices, while its effective user ID is 0. `WindowServer` takes its LaunchServices session from this check-in (`_CGXCreateApplication`). `WindowServer` accepts the first check-in of a root process from the program name `loginwindow`. `fwprep` installs the session program under this name for that reason. Without the check-in, `WindowServer` logs `no valid LS session yet` and `WSOrderWinsAndPanels: error retrieving front process`. Each window of the normal level and the menu bar then stay hidden.
 6. It calls `SLSPersistenceWillLaunchASNsWithCompletionHandler` with an empty list. Without this call, `talagentd` logs `Blocking app contact` and each AppKit application waits in `finishLaunching`.
-7. It opens the login keychain of the user with `SecKeychainLogin` of the Security framework, as the user. The call makes `Library/Keychains/login.keychain-db` if the user has none, makes it the default keychain and unlocks it. The password is the one that `fwprep` gives the user, which is the same as the name. Without this step the user has no keychain, and a program that stores a password or a bookmark shows the dialog "Keychain Not Found". The log line is `apfelkern-session: the login keychain is open`.
+7. It opens the login keychain of the user with `SecKeychainLogin` of the Security framework, as the user. The call makes `Library/Keychains/login.keychain-db` if the user has none, makes it the default keychain and unlocks it. The password is the one that `fwprep` gives the user, which is the same as the name. Without this step the user has no keychain, and a program that stores a password or a bookmark shows the dialog "Keychain Not Found". The log line is `tuxintosh-session: the login keychain is open`.
 8. It starts the Dock, the Finder and the wallpaper agent with a kickstart.
 9. It puts the Finder in front with `SLPSSetFrontProcess`. It finds the Finder as the owner of the window with the desktop icons (level -2147483603). Without this step, `WindowServer` has no front application at the login and gives the place to the first agent that asks (`TextInputMenuAgent`). The Finder then has no menu bar, its windows stay inactive, and the keys do not reach it. The session report prints the front application.
 
@@ -87,7 +87,7 @@ A name resolves only after `configd` has a network service with DNS servers. Not
 - `kernel/arch/x86_64/hostnet.cpp` writes the address, the mask, the router and the DNS servers of the host to `Library/Application Support/Apfelkern/host-network` of the root when `ikernel` starts. It leaves out a server on a loopback address, which is the resolver of the host itself (`127.0.0.53` of systemd-resolved), and takes the servers of `/run/systemd/resolve/resolv.conf`. The file is not in `/var/run`, because macOS empties that folder at boot.
 - `guest/session/network.c` gives these values to `configd` as the keys `State:/Network/Service/dev.apfelkern.en0/IPv4` and `.../DNS`. The session program calls it once at the login, while it is root.
 
-To make sure that it works, read the session log (`apfelkern-session: network: en0 has the address of the host and 2 DNS servers`), look at `private/var/run/resolv.conf` of the root, which `configd` writes with the servers, and run `curl -I https://example.com` in Terminal of the guest.
+To make sure that it works, read the session log (`tuxintosh-session: network: en0 has the address of the host and 2 DNS servers`), look at `private/var/run/resolv.conf` of the root, which `configd` writes with the servers, and run `curl -I https://example.com` in Terminal of the guest.
 
 Limits: the file is written once at the start of the kernel, so a change of the network of the host needs a new boot. Only IPv4 servers are taken. `ping` fails with `socket: Protocol not supported`, because the kernel has no ICMP socket.
 
@@ -100,7 +100,7 @@ The two sides use two files in `Users/darwin/Library/Caches/Apfelkern` of the ro
 
 To test the guest side with `scripts/boot.sh` and no window:
 
-1. Boot with `--log trap --only loginwindow`. The log has the line `apfelkern-session: clipboard: sharing through ...`.
+1. Boot with `--log trap --only loginwindow`. The log has the line `tuxintosh-session: clipboard: sharing through ...`.
 2. Write a text to `to-guest.part` in that folder of the root and rename it to `to-guest`. The guest deletes the file in less than one second.
 3. Run `pbpaste` in Terminal of the guest. It prints the text.
 4. Run `echo text | pbcopy` in Terminal of the guest. The file `to-host` appears in the folder with that text.

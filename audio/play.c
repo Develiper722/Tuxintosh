@@ -34,7 +34,7 @@ static void play(int fd) {
   size_t tail = 0;
   struct pollfd p = {fd, POLLIN, 0};
   int err = 0;
-  fprintf(stderr, "Apfelkern audio connected (48 kHz, stereo, %s)\n",
+  fprintf(stderr, "Tuxintosh audio connected (48 kHz, stereo, %s)\n",
           format[3] == 32 ? "float32" : "PCM16");
   for (;;) {
     int n = poll(&p, 1, stream ? 2000 : -1);
@@ -60,17 +60,17 @@ static void play(int fd) {
         memmove(pcm, pcm + bytes, tail);
         continue;
       }
-      stream = pa_simple_new(NULL, "Apfelkern", PA_STREAM_PLAYBACK, NULL,
+      stream = pa_simple_new(NULL, "Tuxintosh", PA_STREAM_PLAYBACK, NULL,
                              "macOS", &spec, NULL, &attr, &err);
       if (!stream) {
-        fprintf(stderr, "Apfelkern audio output failed: %s\n", pa_strerror(err));
+        fprintf(stderr, "Tuxintosh audio output failed: %s\n", pa_strerror(err));
         sleep(2);
         break;
       }
-      fprintf(stderr, "Apfelkern audio playback started\n");
+      fprintf(stderr, "Tuxintosh audio playback started\n");
     }
     if (pa_simple_write(stream, pcm, bytes, &err) < 0) {
-      fprintf(stderr, "Apfelkern audio write failed: %s\n", pa_strerror(err));
+      fprintf(stderr, "Tuxintosh audio write failed: %s\n", pa_strerror(err));
       break;
     }
     memmove(pcm, pcm + bytes, tail);
@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
   long port = argc == 2 && !path ? strtol(argv[1], &end, 10) : 27042;
   if (argc > 2 || (path && (strlen(path) >= sizeof local.sun_path || !strrchr(path, '/')[1])) ||
       (end && *end) || port < 1 || port >= 65535) {
-    fprintf(stderr, "usage: apfelkern-audio [/absolute/speaker.sock | panel-port]\n");
+    fprintf(stderr, "usage: tuxintosh-audio [/absolute/speaker.sock | panel-port]\n");
     return 2;
   }
   if (path) memcpy(local.sun_path, path, strlen(path) + 1);

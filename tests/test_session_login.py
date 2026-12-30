@@ -43,7 +43,7 @@ class Cases(unittest.TestCase):
 
     def build(self, name):
         root = self.base / name
-        for item in ("scripts/tuxintosh-launch", "build/runtime/bin/apfelkern",
+        for item in ("scripts/tuxintosh-launch", "build/runtime/bin/tuxintosh",
                      "build/runtime/kernel/ikernel", "build/metal/kernel/ikernel",
                      "build/metal/kernel/ikernel-dual", "build/metal/kernel/loginwindow-dual"):
             path = root / item

@@ -39,7 +39,7 @@ def stop(proc, grace=1):
 def run(out, fixture, base, host):
     env = dict(PATH='/usr/bin:/bin', HOME=str(base), XDG_RUNTIME_DIR=str(base),
                TUX_SESSION_DIR=str(base), QT_QPA_PLATFORM='offscreen',
-               APFELKERN_SHM_ONLY='1', __GL_SHADER_DISK_CACHE='0',
+               TUXINTOSH_SHM_ONLY='1', __GL_SHADER_DISK_CACHE='0',
                LIBGL_ALWAYS_SOFTWARE='1', MESA_SHADER_CACHE_DISABLE='true')
     host.bind(str(base / 'capture.sock'))
     host.settimeout(.35)
@@ -61,8 +61,8 @@ def run(out, fixture, base, host):
         raise AssertionError((detail, lines()))
 
     try:
-        server = subprocess.Popen([out / 'apfelkern-wayland', base], env=env)
-        wait(lambda: (base / 'apfelkern-0').is_socket(), 'private Wayland socket')
+        server = subprocess.Popen([out / 'tuxintosh-wayland', base], env=env)
+        wait(lambda: (base / 'tuxintosh-0').is_socket(), 'private Wayland socket')
         satellite = Satellite(out / 'xwayland-satellite', env)
         assert satellite.listener and int(satellite.display[1:]) >= 10000
         with events.open('wb') as log:

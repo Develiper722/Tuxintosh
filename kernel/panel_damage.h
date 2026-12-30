@@ -9,7 +9,7 @@
 
 namespace idroid::hostlink {
 
-// Apfelkern: one connection's last BGRX picture. A scan retains exactly the bytes
+// Tuxintosh: one connection's last BGRX picture. A scan retains exactly the bytes
 // it sends. The guest may draw again while the client is reading the previous update.
 class PanelDamage {
  public:

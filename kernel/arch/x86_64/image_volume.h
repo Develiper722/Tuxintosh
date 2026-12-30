@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-// Apfelkern: the only mountable image here is an actual read-only FUSE mount
+// Tuxintosh: the only mountable image here is an actual read-only FUSE mount
 // from fwprep. Host and guest paths are never interchangeable. Keep the state
 // per lookup so a detach in another process cannot leave a stale mount cache.
 #include <cstdint>
@@ -14,7 +14,7 @@
 #include <unistd.h>
 #include "path.h"
 
-namespace apfelkern::disk {
+namespace tuxintosh::disk {
 inline bool enabled = false;
 inline constexpr const char* helper = "/usr/libexec/apfelkern-disk";
 inline bool handles(const char* exe, int argc, char* const* argv) {
@@ -129,4 +129,4 @@ inline bool eject(const Volume& volume, bool force) {
   Volume after;
   return success && (!after.match(volume.on) || after.fsid!=volume.fsid);
 }
-} // namespace apfelkern::disk
+} // namespace tuxintosh::disk

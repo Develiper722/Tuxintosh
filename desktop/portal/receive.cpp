@@ -26,7 +26,7 @@ bool request(unsigned app, uint32_t session, uint32_t id, uint32_t seq, Response
     if(sock.fd<0){
     char built[sizeof(sockaddr_un::sun_path)]{};
     const char *path=nullptr;
-    const char *dir=getenv("APFELKERN_PORTAL_DIR");
+    const char *dir=getenv("TUXINTOSH_PORTAL_DIR");
     if(dir && *dir) {
         struct stat st{};
         if(lstat(dir,&st) || !S_ISDIR(st.st_mode) || st.st_uid!=getuid() || (st.st_mode&077)) return false;
@@ -34,7 +34,7 @@ bool request(unsigned app, uint32_t session, uint32_t id, uint32_t seq, Response
         if(n<=0 || n>=(int)sizeof built) return false;
         path=built;
     } else if(app==1 || app==2) {
-        path=getenv(app==1?"APFELKERN_PORTAL_1":"APFELKERN_PORTAL_2");
+        path=getenv(app==1?"TUXINTOSH_PORTAL_1":"TUXINTOSH_PORTAL_2");
     }
     sockaddr_un addr{};
     if(!path || !*path || strlen(path)>=sizeof(addr.sun_path)) return false;

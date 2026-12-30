@@ -35,7 +35,7 @@ actions = runpy.run_path(str(HERE/"file_actions.py"))
 GUEST_APPS = "/Applications"
 GUEST_SUPPORT = "/Library/Application Support/Apfelkern"
 GUEST_LINUX = GUEST_SUPPORT + "/LinuxApps"
-GUEST_LOG_DIR = "/Users/darwin/Library/Logs/Apfelkern/LinuxApps"
+GUEST_LOG_DIR = "/Users/darwin/Library/Logs/Tuxintosh/LinuxApps"
 GUEST_SETUP = GUEST_SUPPORT + "/linux-apps-setup.sh"
 SURFACE_BINARY = "SurfaceHost"
 DIALOG_ID = "2147483646"
@@ -48,6 +48,17 @@ def session_enabled():
             and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
             and bool(os.environ.get("WAYLAND_DISPLAY"))
             and os.environ.get("DBUS_SESSION_BUS_ADDRESS","").startswith("unix:path=/tmp/dbus-"))
+
+def portable_fields(info):
+    # A previous desktop can open the same managed wrappers on rollback.
+    # Only mirror the fields used by its SurfaceHost and bundle validator.
+    for field in ("AppID", "ClientIndex", "DisplayName", "Terminal", "BackgroundBlur",
+                  "RequestDirectory", "SurfaceDirectory"):
+        key = "Tuxintosh" + field
+        if key in info:
+            info["Apfelkern" + field] = info[key]
+    return info
+
 
 def provision_dialogs(root, surface):
     # This accessory never appears as a launchable Linux desktop entry.
@@ -70,9 +81,9 @@ def provision_dialogs(root, surface):
     info=dict(CFBundleIdentifier="org.tuxintosh.SessionDialogs", CFBundleExecutable=SURFACE_BINARY,
               CFBundleVersion="1", CFBundlePackageType="APPL", CFBundleName="Linux Dialogs",
               LSUIElement=True, NSHighResolutionCapable=True, NSPrincipalClass="NSApplication",
-              ApfelkernAppID="session-dialogs", ApfelkernClientIndex=int(DIALOG_ID), TuxintoshSessionWindows=True,
-              ApfelkernRequestDirectory=GUEST_LINUX, ApfelkernSurfaceDirectory=GUEST_LINUX+"/"+DIALOG_ID)
-    for path, data, mode in ((app/"Contents/Info.plist",plistlib.dumps(info),0o644),
+              TuxintoshAppID="session-dialogs", TuxintoshClientIndex=int(DIALOG_ID), TuxintoshSessionWindows=True,
+              TuxintoshRequestDirectory=GUEST_LINUX, TuxintoshSurfaceDirectory=GUEST_LINUX+"/"+DIALOG_ID)
+    for path, data, mode in ((app/"Contents/Info.plist",plistlib.dumps(portable_fields(info)),0o644),
                              (app/"Contents/MacOS"/SURFACE_BINARY,surface,0o755)):
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise ValueError("unsafe session accessory contents")
@@ -114,20 +125,20 @@ REMOVE_ENV = (
     "LIBGL_ALWAYS_SOFTWARE", "GALLIUM_DRIVER", "LP_NUM_THREADS", "QT_QPA_PLATFORM",
     "QT_QPA_PLATFORMTHEME", "GDK_BACKEND", "GTK_CSD", "QT_WAYLAND_DISABLE_WINDOWDECORATION",
     "SDL_VIDEODRIVER", "MOZ_ENABLE_WAYLAND", "ELECTRON_OZONE_PLATFORM_HINT",
-    "TUX_LINUX_MOUNT","TUX_SESSION_DIR","XAUTHORITY","GSK_RENDERER", "XDG_SESSION_TYPE", "APFELKERN_GPU_SOCKET", "APFELKERN_PORTAL_LAYER",
-    "APFELKERN_PORTAL_DIR", "APFELKERN_PORTAL_TRACE", "APFELKERN_SHM_ONLY",
-    "VK_LAYER_PATH", "VK_INSTANCE_LAYERS", "APFELKERN_WIDTH", "APFELKERN_HEIGHT",
-    "APFELKERN_SCREEN_WIDTH", "APFELKERN_SCREEN_HEIGHT", "APFELKERN_HZ", "APFELKERN_LAYOUT",
+    "TUX_LINUX_MOUNT","TUX_SESSION_DIR","XAUTHORITY","GSK_RENDERER", "XDG_SESSION_TYPE", "TUXINTOSH_GPU_SOCKET", "TUXINTOSH_PORTAL_LAYER",
+    "TUXINTOSH_PORTAL_DIR", "TUXINTOSH_PORTAL_TRACE", "TUXINTOSH_SHM_ONLY",
+    "VK_LAYER_PATH", "VK_INSTANCE_LAYERS", "TUXINTOSH_WIDTH", "TUXINTOSH_HEIGHT",
+    "TUXINTOSH_SCREEN_WIDTH", "TUXINTOSH_SCREEN_HEIGHT", "TUXINTOSH_HZ", "TUXINTOSH_LAYOUT",
 )
 NVIDIA_ENV = {
     "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/nvidia_icd.json",
     "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
     "__GL_SHADER_DISK_CACHE": "0",
 }
-if os.environ.get("APFELKERN_RENDER_NODE"):
-    NVIDIA_ENV["APFELKERN_RENDER_NODE"] = os.environ["APFELKERN_RENDER_NODE"]
+if os.environ.get("TUXINTOSH_RENDER_NODE"):
+    NVIDIA_ENV["TUXINTOSH_RENDER_NODE"] = os.environ["TUXINTOSH_RENDER_NODE"]
 WAYLAND_ENV = {
-    "WAYLAND_DISPLAY": "apfelkern-0",
+    "WAYLAND_DISPLAY": "tuxintosh-0",
     "XDG_SESSION_TYPE": "wayland",
     "GDK_BACKEND": "wayland",
     "QT_QPA_PLATFORM": "wayland",
@@ -553,7 +564,7 @@ def desktop_snapshot():
                 if key in seen or any(unicodedata.category(c) in ("Cc","Cs") for c in key):
                     continue
                 seen.add(key)
-                if key.casefold() in ("apfelkern","macos"):
+                if key.casefold() in ("tuxintosh","apfelkern","macos"):
                     continue
                 p = Path(base)/name
                 try:
@@ -975,6 +986,7 @@ def client_id_for(desktop_id):
 
 
 def bundle_identifier(desktop_id):
+    # Stable LaunchServices identities keep existing Dock pins and permissions.
     suffix = re.sub("[^A-Za-z0-9-]+", "-", desktop_id).strip("-").lower() or "app"
     return "org.apfelkern.portal." + suffix[:80] + "-" + hashlib.sha256(desktop_id.encode("utf-8")).hexdigest()[:10]
 
@@ -1068,7 +1080,7 @@ def kitty_blur():
 def info_plist(item, app_id_value, bundle_name):
     bundle_id = bundle_identifier(item["desktop_id"])
     display = bundle_name.removesuffix(".app")
-    return plistlib.dumps({
+    return plistlib.dumps(portable_fields({
         "CFBundleDevelopmentRegion": "en",
         "CFBundleDisplayName": display,
         "CFBundleExecutable": SURFACE_BINARY,
@@ -1085,14 +1097,14 @@ def info_plist(item, app_id_value, bundle_name):
         "TuxintoshSearchTerms": search_terms(item),
         "NSHighResolutionCapable": True,
         "NSPrincipalClass": "NSApplication",
-        "ApfelkernAppID": item["desktop_id"],
-        "ApfelkernClientIndex": app_id_value,
-        "ApfelkernDisplayName": item["name"],
-        "ApfelkernTerminal": bool(item.get("terminal") or item["name"].casefold()=="kitty"),
-        "ApfelkernBackgroundBlur": kitty_blur() if item["name"].casefold()=="kitty" else 0,
-        "ApfelkernRequestDirectory": GUEST_LINUX,
-        "ApfelkernSurfaceDirectory": f"{GUEST_LINUX}/{app_id_value}",
-    }, fmt=plistlib.FMT_XML, sort_keys=True)
+        "TuxintoshAppID": item["desktop_id"],
+        "TuxintoshClientIndex": app_id_value,
+        "TuxintoshDisplayName": item["name"],
+        "TuxintoshTerminal": bool(item.get("terminal") or item["name"].casefold()=="kitty"),
+        "TuxintoshBackgroundBlur": kitty_blur() if item["name"].casefold()=="kitty" else 0,
+        "TuxintoshRequestDirectory": GUEST_LINUX,
+        "TuxintoshSurfaceDirectory": f"{GUEST_LINUX}/{app_id_value}",
+    }), fmt=plistlib.FMT_XML, sort_keys=True)
 
 
 def write_bundle(bundle_dir, item, client_id, surface_bytes, icon_bytes):
@@ -1241,7 +1253,7 @@ def write_setup_script(root, bundles):
     # of the filesystem metadata service's availability.
     # Static content is intentional. No app-supplied text becomes shell code.
     script = b"""#!/bin/sh
-# Generated by Apfelkern. Run only inside the logged-in Mac session.
+# Generated by Tuxintosh. Run only inside the logged-in Mac session.
 export PATH=/bin:/usr/bin:/usr/sbin:/sbin HOME=/Users/darwin USER=darwin LOGNAME=darwin
 test "$(id -u)" = 501 || exit 1
 LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
@@ -1862,7 +1874,7 @@ class Manager:
         self.apps = {k:row for k,row in rows.items() if isinstance(row,dict) and
                      row.get("desktop_id")==k and safe_bundle_name(row.get("bundle")) and
                      type(row.get("id")) is int and 0<row["id"]<=0x7fffffff} if isinstance(rows,dict) else {}
-        for name in ("apfelkern-wayland", "linux-portal-broker", SURFACE_BINARY):
+        for name in ("tuxintosh-wayland", "linux-portal-broker", SURFACE_BINARY):
             if not (PORTAL / name).is_file():
                 raise ValueError(f"{name} is missing from {PORTAL}")
         self.instances = {}
@@ -2038,7 +2050,7 @@ class Manager:
 
     def _fail_short(self, inst, detail, log_name):
         name = inst.meta.get("name", "Linux application")
-        message = f"{detail}\n\nSee /Users/darwin/Library/Logs/Apfelkern/LinuxApps/{log_name}"
+        message = f"{detail}\n\nSee /Users/darwin/Library/Logs/Tuxintosh/LinuxApps/{log_name}"
         self._fail(inst, message)
 
     def _session_display(self, now):
@@ -2094,21 +2106,21 @@ class Manager:
         comp_env["TUX_MAC_ROOT"]=str(self.root)
         comp_env["TUX_LINUX_MOUNT"]=os.getenv("TUX_LINUX_MOUNT","")
         comp_env.update(NVIDIA_ENV)
-        comp_env["APFELKERN_PORTAL_DIRECT"]=os.getenv("TUX_DIRECT","1")
+        comp_env["TUXINTOSH_PORTAL_DIRECT"]=os.getenv("TUX_DIRECT","1")
         if os.environ.get("TUX_SESSION_DIR"):comp_env["TUX_SESSION_DIR"]=os.environ["TUX_SESSION_DIR"]
         key=meta.get("_original",meta.get("desktop_id","")).casefold()
         # Only applications with an inseparable header retain their client frame.
         if key in {"org.gnome.nautilus","org.gnome.texteditor","org.gnome.calculator","com.system76.cosmicstore","org.gnome.settings","org.gnome.loupe"}:
-            comp_env["APFELKERN_DECORATIONS"]="client"
+            comp_env["TUXINTOSH_DECORATIONS"]="client"
         comp_env.update({
             "XDG_RUNTIME_DIR": str(comp_rt),
-            "APFELKERN_GPU_SOCKET": str(sock),
-            "APFELKERN_WIDTH": str(target_w),
-            "APFELKERN_HEIGHT": str(target_h),
-            "APFELKERN_SCREEN_WIDTH": str(panel_w),
-            "APFELKERN_SCREEN_HEIGHT": str(panel_h),
-            "APFELKERN_HZ": str(min(240, max(10, self.rate))),
-            "APFELKERN_LAYOUT": os.environ.get("XKB_DEFAULT_LAYOUT", "us"),
+            "TUXINTOSH_GPU_SOCKET": str(sock),
+            "TUXINTOSH_WIDTH": str(target_w),
+            "TUXINTOSH_HEIGHT": str(target_h),
+            "TUXINTOSH_SCREEN_WIDTH": str(panel_w),
+            "TUXINTOSH_SCREEN_HEIGHT": str(panel_h),
+            "TUXINTOSH_HZ": str(min(240, max(10, self.rate))),
+            "TUXINTOSH_LAYOUT": os.environ.get("XKB_DEFAULT_LAYOUT", "us"),
         })
         broker_log = self._open_log(f"{app_id}-broker.log")
         display_log = self._open_log(f"{app_id}-display.log")
@@ -2145,7 +2157,7 @@ class Manager:
             return
         try:
             compositor = subprocess.Popen(
-                [str(PORTAL / "apfelkern-wayland"), str(portal)], stdin=subprocess.DEVNULL,
+                [str(PORTAL / "tuxintosh-wayland"), str(portal)], stdin=subprocess.DEVNULL,
                 stdout=display_log, stderr=subprocess.STDOUT, env=comp_env,
                 cwd=str(self.package), start_new_session=True, close_fds=True)
         except OSError as exc:
@@ -2160,7 +2172,7 @@ class Manager:
             if compositor.poll() is not None:
                 break
             try:
-                st = (comp_rt / "apfelkern-0").lstat()
+                st = (comp_rt / "tuxintosh-0").lstat()
                 if stat.S_ISSOCK(st.st_mode):
                     display_ready = True
                     break
@@ -2172,11 +2184,11 @@ class Manager:
             self._fail(inst, f"The Wayland display did not start.\n{tail}".strip())
             return
         try:
-            os.symlink(str(comp_rt / "apfelkern-0"), str(app_rt / "apfelkern-0"))
+            os.symlink(str(comp_rt / "tuxintosh-0"), str(app_rt / "tuxintosh-0"))
             real_rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
             if real_rt.is_dir():
                 for entry in sorted(real_rt.iterdir(), key=lambda p: p.name):
-                    if entry.name.startswith(("tux-","apf-",".")) or entry.name.startswith("wayland") or entry.name.startswith("apfelkern-"):
+                    if entry.name.startswith(("tux-","apf-",".")) or entry.name.startswith("wayland") or entry.name.startswith(("tuxintosh-","apfelkern-")):
                         continue
                     try:
                         link = entry
@@ -2206,7 +2218,7 @@ class Manager:
             backend=runpy.run_path(str(HERE/"session-portals.py"))["SessionPortals"]
             run=self.runtime_root/"dialogs"
             run.mkdir(mode=0o700,exist_ok=True)
-            nested=dict(app_env,XDG_RUNTIME_DIR=str(real_rt),WAYLAND_DISPLAY=str(comp_rt/"apfelkern-0"))
+            nested=dict(app_env,XDG_RUNTIME_DIR=str(real_rt),WAYLAND_DISPLAY=str(comp_rt/"tuxintosh-0"))
             service=backend(os.environ.copy(),nested,run)
             self.session_portals=service
             if not service.start():
@@ -2245,7 +2257,7 @@ class Manager:
         if is_flatpak or self.session_portals:
             # Flatpak remaps this exact socket inside the sandbox. Never leave
             # it searching the login runtime for the outer desktop display.
-            app_env["WAYLAND_DISPLAY"] = str(comp_rt / "apfelkern-0")
+            app_env["WAYLAND_DISPLAY"] = str(comp_rt / "tuxintosh-0")
         if self.session_portals:
             # Match the app's service address to its runtime socket and picker.
             # Never proxy credentials or override XDG config/data/profile paths.

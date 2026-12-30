@@ -4,7 +4,7 @@
 #include "iokit.h"
 #include "mac_context.h"
 #ifdef __x86_64__
-#include "pc_hardware.h"  // Apfelkern: validated physical monitor dimensions.
+#include "pc_hardware.h"  // Tuxintosh: validated physical monitor dimensions.
 #endif
 
 #include <sys/mman.h>
@@ -503,7 +503,7 @@ int add_node(const Value& v, int parent) {
 
 void add_virtual_services() {
   int platform = -1;
-  // Apfelkern: the prepared Intel registry uses the PCI display as the provider.
+  // Tuxintosh: the prepared Intel registry uses the PCI display as the provider.
   // Unlike the phone device tree, it has neither AppleARMPE nor a mobile HID root.
   int display = -1;
   uint64_t top = 0;
@@ -557,7 +557,7 @@ void add_virtual_services() {
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")}};
   if (intel) {
-    // Apfelkern: intel_display::attach can publish a second display port.
+    // Tuxintosh: intel_display::attach can publish a second display port.
     Value ports;
     ports.t = Value::kNumber;
     ports.num = 1;
@@ -691,7 +691,7 @@ void add_network_stack() {
 // index is out of range, so without the service it never stops. Nothing here models the SMC's
 // keys: the endpoint has none (its client's selector 2). It hangs below IOResources, in the
 // IOService plane: the device tree's "smc" node is in IODeviceTree's alone.
-// Apfelkern: registry entry from tiann/iDroid 0318f3a5ea84.
+// Tuxintosh: registry entry from tiann/iDroid 0318f3a5ea84.
 // fwprep creates a password-backed local Mac account, independently of
 // the phone passcode model. Inspect only the directory service's authority
 // metadata. Do not parse, cache or log credential material.
@@ -827,7 +827,7 @@ void set_prop(Value& dict, const char* key, Value val) {
   dict.dict.emplace_back(key, std::move(val));
 }
 
-// Apfelkern: the optional Intel GPU control service and display pipe registry.
+// Tuxintosh: the optional Intel GPU control service and display pipe registry.
 #include "intel_display.h"
 #include "intel_timing.h"
 
@@ -943,7 +943,7 @@ void load() {
   add_smc();
   add_haptics();
   if (identity::mac()) add_credential_manager();
-  intel_display::attach();  // Apfelkern: after all permanent registry IDs have been assigned.
+  intel_display::attach();  // Tuxintosh: after all permanent registry IDs have been assigned.
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -1003,7 +1003,7 @@ void read_battery(Value& props) {
 
 const Value& node_properties(int node, Value& snapshot) {
   const Value& props = g_nodes[node].props;
-  // Apfelkern: the GPU wrangler's last AGDC initialization request.
+  // Tuxintosh: the GPU wrangler's last AGDC initialization request.
   if (node == intel_display::display.control && intel_display::active()) {
     snapshot = props;
     set_prop(snapshot, "RgfxInitFlags", make_num(intel_display::shared->init_flags.load(), 32));
@@ -1345,7 +1345,7 @@ bool front_lock(hostlink::Picture* out, unsigned head) {
     if (!id || !iosurface::hold(id, &lay, &base)) return false;
     *out = front.picture;
   }
-  // Apfelkern: the panel skips this frame on failure and will not unlock it.
+  // Tuxintosh: the panel skips this frame on failure and will not unlock it.
   if (!iosurface::cpu_reads(id, head)) {
     iosurface::unhold(id);
     return false;
@@ -1361,7 +1361,7 @@ void front_unlock() {
 // Whether the last swap went to the screen as the GPU's own picture (the host's display link),
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
-// Apfelkern: a committed GPU frame wakes the panel itself. Avoid rereading
+// Tuxintosh: a committed GPU frame wakes the panel itself. Avoid rereading
 // the same 8 MiB IOSurface each tick while the desktop is stationary.
 std::atomic<bool> g_intel_scanout[2]{};
 
@@ -1406,7 +1406,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       front.id = surface_id;
       front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
     }
-    // Apfelkern: Intel presents under the pipe mutex. The final release can
+    // Tuxintosh: Intel presents under the pipe mutex. The final release can
     // wait on the GPU. Transfer the old front-buffer hold to the worker.
     if (deferred_front) *deferred_front = old;
     else if (old) iosurface::unhold(old);
@@ -1555,7 +1555,7 @@ uint64_t swap_event_name(uint32_t port) {
   return data & ~gpu::kEventPortTag;
 }
 
-// Apfelkern: display-pipe transactions from Intel macOS.
+// Tuxintosh: display-pipe transactions from Intel macOS.
 #include "intel_display_pipe.h"
 
 void swap_end(Swap swap) {
@@ -2186,7 +2186,7 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   hid_enqueue(d, &q, sizeof q);
 }
 
-// Apfelkern: absolute positions for normal input, relative counts when the host has
+// Tuxintosh: absolute positions for normal input, relative counts when the host has
 // captured the mouse. Both paths share button history and real HID button children.
 void mouse_from_host(HidService& d, float x, float y, uint32_t button_mask, uint64_t time_ns,
                      bool relative, bool host_scaled = false) {
@@ -2380,7 +2380,7 @@ void input_from_host(const hostlink::Input& in) {
     if (d) enqueue_key(*d, page, usage, in.b != 0);
   } else if (in.kind == hostlink::Input::kWheel) {
 #ifdef __x86_64__
-    // Apfelkern: the wheel of a mouse. On a Mac its scroll events come from the pointer
+    // Tuxintosh: the wheel of a mouse. On a Mac its scroll events come from the pointer
     // service. From the consumer control service (iDroid: a watch's crown) they have no
     // effect on a window.
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
@@ -2485,7 +2485,7 @@ uint64_t num_of(const Value& d, const char* key) {
   return v && v->t == Value::kNumber ? v->integer() : 0;
 }
 
-// Apfelkern: the frame buffer of an Intel Mac's graphics card (IOFramebuffer, which Apple
+// Tuxintosh: the frame buffer of an Intel Mac's graphics card (IOFramebuffer, which Apple
 // publishes in IOGraphics: the selectors, the memory types and the layouts below are those of
 // IOFramebufferUserClient.cpp, IOGraphicsTypes.h and IOFramebufferShared.h). The card has no
 // driver for its processor, so the window server draws the screen with the CPU into the
@@ -2509,7 +2509,7 @@ bool fb_lock(hostlink::Picture* out, unsigned head) {
 }
 void fb_unlock() {}
 
-// Apfelkern: the vertical blank fields shared with WindowServer, at the
+// Tuxintosh: the vertical blank fields shared with WindowServer, at the
 // StdFBShmem_t offsets published in IOGraphics/IOFramebufferShared.h.
 // Keep these on the same mach_absolute_time grid as the Intel display pipe.
 // Publish the timestamp last, after period and count are coherent.
@@ -2556,7 +2556,7 @@ bool fb_ready(const Node& n) {
   return true;
 }
 
-// Apfelkern: only the server (type 0) maps a display for scanout. A shared
+// Tuxintosh: only the server (type 0) maps a display for scanout. A shared
 // client (type 1) can query modes or map memory first, even in this process.
 // A rejected map or a property query must not claim the panel or a VBL thread.
 int32_t fb_map(const Node& n, uint32_t client_type, uint32_t mtype) {
@@ -2567,7 +2567,7 @@ int32_t fb_map(const Node& n, uint32_t client_type, uint32_t mtype) {
   if ((mtype == kFbCursorMemory && !fb.cursor) || !fb_ready(n)) return kIOReturnNoMemory;
   if (client_type != 0 || fb.watched.exchange(true)) return 0;
 
-  // Apfelkern: a pipe may already have installed the first IOSurface. Keep the
+  // Tuxintosh: a pipe may already have installed the first IOSurface. Keep the
   // same unlock callback across transitions so an outstanding read is released.
   if (intel_display::active()) {
     std::lock_guard<std::mutex> hold(front.lock);
@@ -2650,12 +2650,12 @@ int32_t fb_method(const Node& n, uint32_t selector, const std::vector<uint64_t>&
       put(8, static_cast<uint32_t>(hostlink::panelRefreshHz()) << 16, 4);  // Hz, 16.16
       put(16, 0x7, 4);      // valid, safe, default
 #ifdef __x86_64__
-      // Apfelkern: IOGraphicsTypes.h, IODisplayModeInformation.imageWidth
+      // Tuxintosh: IOGraphicsTypes.h, IODisplayModeInformation.imageWidth
       // and imageHeight are UInt16 millimeters, independent of resolution.
       if (gpu::glass() && n.cls == "IONDRVFramebuffer" && obytes.size() >= 24 &&
-          apfelkern::pc::width_mm && apfelkern::pc::height_mm) {
-        put(20, apfelkern::pc::width_mm, 2);
-        put(22, apfelkern::pc::height_mm, 2);
+          tuxintosh::pc::width_mm && tuxintosh::pc::height_mm) {
+        put(20, tuxintosh::pc::width_mm, 2);
+        put(22, tuxintosh::pc::height_mm, 2);
       }
 #endif
       return 0;
@@ -2672,13 +2672,13 @@ int32_t fb_method(const Node& n, uint32_t selector, const std::vector<uint64_t>&
       if (oscal.empty()) return kIOReturnBadArgument;
       oscal[0] = 0;
       return 0;
-    case 18:  // Apfelkern: IOFramebuffer::extGetAttribute, the last state set by WindowServer.
+    case 18:  // Tuxintosh: IOFramebuffer::extGetAttribute, the last state set by WindowServer.
       if (!intel_display::active() || in.empty() || in[0] != intel_display::kWindowServerActive)
         return kIOReturnUnsupported;
       if (oscal.empty()) return kIOReturnBadArgument;
       oscal[0] = intel_display::shared->wsaa[head].load();
       return 0;
-    case 19: {  // Apfelkern: IOFramebuffer::extSetAttribute, including CPU/GPU transitions.
+    case 19: {  // Tuxintosh: IOFramebuffer::extSetAttribute, including CPU/GPU transitions.
       if (!intel_display::active() || in.empty() || in[0] != intel_display::kWindowServerActive)
         return 0;
       if (in.size() < 2) return kIOReturnBadArgument;
@@ -2798,7 +2798,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (kind == Kobj::kIoIterator) { out.cstr("IOUserIterator", 15); return true; }
       if (kind == Kobj::kIoConnect) { out.cstr("IOUserClient", 13); return true; }
       if (!need_node()) return true;
-      // Apfelkern: CoreDisplay reads the Reims framebuffer class via this call.
+      // Tuxintosh: CoreDisplay reads the Reims framebuffer class via this call.
       const Value* override_name = intel_display::is_framebuffer(node) && intel_display::active()
           ? g_nodes[node].props.get("IOClassNameOverride") : nullptr;
       const std::string& c = override_name ? override_name->s : g_nodes[node].cls;
@@ -2936,7 +2936,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       out.cstr(p.c_str(), p.size() + 1);
       return true;
     }
-    case 2885: {  // Apfelkern: io_registry_entry_get_path_ool(plane) -> path, path_ool, path_oolCnt
+    case 2885: {  // Tuxintosh: io_registry_entry_get_path_ool(plane) -> path, path_ool, path_oolCnt
       // The path comes in the message. The out-of-line copy is for a path of 4096 bytes or more.
       if (!need_node()) return true;
       std::string p = path_of(node, rd.cstr());
@@ -2963,7 +2963,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2833 || rq.id == 2806) {
         uint32_t options = rd.u32();
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
-        // Apfelkern: option 2 (kIORegistryIterateParents, IOKitKeys.h) walks up. iDroid walks
+        // Tuxintosh: option 2 (kIORegistryIterateParents, IOKitKeys.h) walks up. iDroid walks
         // the children for it, and diskarbitrationd then finds no drive above a medium.
         if (start >= 0 && rq.id == 2833 && (options & 2)) {
           for (int up = g_nodes[start].parent; up >= 0; up = g_nodes[up].parent) {
@@ -3117,7 +3117,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       if (conforms(n, "IOFramebuffer")) {
-        // Apfelkern: the cursor's shared memory, the card's memory, or an aperture of it.
+        // Tuxintosh: the cursor's shared memory, the card's memory, or an aperture of it.
         if (int32_t r = fb_map(n, c.type, mtype)) { out.ret = r; return true; }
         ILOG(kMissing, "IOConnectMapMemory %s type %u", n.cls.c_str(), mtype);
         const auto& fb = g_framebuffers[intel_display::index_of(n)];
@@ -3244,7 +3244,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint64_t data = 0;
       const bool ours = conn && conn->type == gpu::kBundleClient &&
                         conforms(g_nodes[conn->node], gpu::kServiceClass);
-      // Apfelkern: the window server gives the HID system each frame buffer's connection (in
+      // Tuxintosh: the window server gives the HID system each frame buffer's connection (in
       // XNU, IOHIDSystem then knows the screen: its bounds, where the cursor is drawn).
       // The screen's bounds come here with the frame buffer's own calls.
       uint64_t peer = 0;
@@ -3274,7 +3274,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       bool async = rq.id == 2866;
-      // Apfelkern: preserve the reference words of the WindowServer callback.
+      // Tuxintosh: preserve the reference words of the WindowServer callback.
       std::vector<uint64_t> async_refs;
       if (async) {
         const uint32_t nref = rd.u32();
@@ -3329,7 +3329,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
       if (cls == "AppleCredentialManager") {
-#ifdef APFELKERN_CONTEXT_LAB
+#ifdef TUXINTOSH_CONTEXT_LAB
         // Test guest only. Identify the length prefix, never log context data.
         if (selector == 0 && inband.size() >= 33 && uint8_t(inband[4]) == 0x28) {
           uint32_t n=0,count=0;
@@ -3355,7 +3355,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         out.ret = mac_context::method(*contexts, proc::cred().euid, proc::self_pid(), now_ns(),
                                       selector, inband, obytes, oscal);
-#ifdef APFELKERN_CONTEXT_LAB
+#ifdef TUXINTOSH_CONTEXT_LAB
         logf("ctx-lab pid=%d sel=%u cmd=%x ver=%d length=%zu room=%u sc=%u result=%x",
              proc::self_pid(), selector, inband.size() >= 8 ? uint8_t(inband[4]) : 0,
              inband.size() >= 8 ? uint8_t(inband[7]) : 0, inband.size(), inband_out, scalar_out, out.ret);
@@ -3367,7 +3367,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (out.ret) return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order.
-        // Apfelkern: the RoleValue of the container's volumes in the registry, so that a
+        // Tuxintosh: the RoleValue of the container's volumes in the registry, so that a
         // container with other volumes (the Intel root's) answers its own.
         uint32_t idx;
         memcpy(&idx, inband.data(), 4);
@@ -3379,7 +3379,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const uint16_t r = static_cast<uint16_t>(role->num);
         memcpy(obytes.data(), &r, 2);
       } else if (cls == "com_apple_filesystems_lifs") {
-        // Apfelkern: the driver of the file system modules (LiveFS). fskitd makes call 1 at
+        // Tuxintosh: the driver of the file system modules (LiveFS). fskitd makes call 1 at
         // its start and ends when the call fails. No module mounts a volume here, so each
         // call succeeds with zeroes.
       } else if (cn.type == kHidFastPathClientType && conforms(g_nodes[cn.node], "IOHIDEventService")) {
@@ -3659,7 +3659,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (r) { out.ret = r; return true; }
         inband_out = static_cast<uint32_t>(obytes.size());
       } else if (cn.node == intel_display::display.control && intel_display::active()) {
-        // Apfelkern: AGDC's 0x711 capability table travels out of line.
+        // Tuxintosh: AGDC's 0x711 capability table travels out of line.
         const bool indirect = ool_addr && ool_out;
         std::vector<uint8_t> answer;
         int32_t r = intel_display::attribute(selector, inband, indirect ? ool_out : inband_out, answer);
@@ -3680,7 +3680,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = static_cast<uint32_t>(obytes.size());
         }
       } else if (cls == "AppleGPUWrangler") {
-        // Apfelkern: the service of an Intel Mac that tells the window server which graphics
+        // Tuxintosh: the service of an Intel Mac that tells the window server which graphics
         // cards there are. The interface is what GPUWrangler.framework asks for: the
         // selectors and the sizes are those of its calls, the fields those its accessors read.
         //   0xa0000001 (u32 version) -> u32: the client says which version it speaks.
@@ -3756,7 +3756,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
 void init() {
   g_latest_motion = shm::make<LatestMotion>();
   contexts = new (shm::alloc(sizeof(mac_context::Table))) mac_context::Table{};
-  // Apfelkern: allocate once before forking, before the optional GPU attaches.
+  // Tuxintosh: allocate once before forking, before the optional GPU attaches.
   intel_display::shared = new (shm::alloc(sizeof(intel_display::Shared))) intel_display::Shared{};
 }
 

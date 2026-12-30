@@ -46,7 +46,7 @@ struct Broker:GPU{
         }
     }
     explicit Broker(string path,bool capture):base(std::move(path)),debug(capture){
-        const char* raw=getenv("APFELKERN_PORTAL_DIRECT");
+        const char* raw=getenv("TUXINTOSH_PORTAL_DIRECT");
         direct=(!debug && raw && !strcmp(raw,"1"));
         if(debug) {
             struct stat st{};check(lstat((base+".capture").c_str(),&st)<0 && errno==ENOENT,"remove stale debug trigger before launch");
@@ -246,7 +246,7 @@ int main(int argc,char **argv){
         umask(0077);signal(SIGPIPE,SIG_IGN);signal(SIGTERM,stop);signal(SIGINT,stop);
         if(argc==2 && !strcmp(argv[1],"--formats")){GPU gpu;gpu.formats();return 0;}
         check(argc==1 || (argc==2 && !strcmp(argv[1],"--capture")),"usage: broker [--capture|--formats]");
-        const char *var=getenv("APFELKERN_GPU_SOCKET");check(var && *var,"missing APFELKERN_GPU_SOCKET");
+        const char *var=getenv("TUXINTOSH_GPU_SOCKET");check(var && *var,"missing TUXINTOSH_GPU_SOCKET");
         string path=var;Broker gpu(path,argc==2);Listener in(path),out(path+".out");
         std::vector<Peer> peers;fprintf(stderr,"broker ready capture=%d\n",argc==2);
         while(!stopping){

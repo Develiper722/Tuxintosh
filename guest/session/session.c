@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// apfelkern-session: opens the graphical session of one user, in the place of loginwindow.
+// tuxintosh-session: opens the graphical session of one user, in the place of loginwindow.
 //
-// The loginwindow of macOS for Intel Macs is stored encrypted, and Apfelkern does not decrypt
+// The loginwindow of macOS for Intel Macs is stored encrypted, and Tuxintosh does not decrypt
 // it. This program does the part of its work that the desktop needs, with no login
 // window: it runs as launchd's job com.apple.loginwindow (fwprep puts it there), because
 // launchd lets only that job turn its domain into a user's login.
@@ -145,7 +145,7 @@ extern int create_and_switch_to_per_session_launchd(const char* login, int flags
 __attribute__((used, section("__CGPreLoginApp,__cgpreloginapp"))) static const char kPreLoginApp[8] = "apfel";
 
 static int fail(const char* what) {
-  dprintf(2, "apfelkern-session: %s: %s\n", what, strerror(*__error()));
+  dprintf(2, "tuxintosh-session: %s: %s\n", what, strerror(*__error()));
   // launchd starts the job again at once: do not make that a busy loop.
   sleep(10);
   return 1;
@@ -159,11 +159,11 @@ static void report(void) {
   u32 display = SLMainDisplayID();
   SLSGetWindowCount(cid, 0, &all);
   SLSGetOnScreenWindowCount(cid, 0, &shown);
-  dprintf(2, "apfelkern-session: display %#x %lux%lu online %d asleep %d, %d windows, %d on screen\n", display,
+  dprintf(2, "tuxintosh-session: display %#x %lux%lu online %d asleep %d, %d windows, %d on screen\n", display,
           SLDisplayPixelsWide(display), SLDisplayPixelsHigh(display), SLDisplayIsOnline(display),
           SLDisplayIsAsleep(display), all, shown);
   void* spaces = SLSCopyManagedDisplaySpaces(cid);
-  dprintf(2, "apfelkern-session: active space %llu, spaces of the displays:\n", SLSGetActiveSpace(cid));
+  dprintf(2, "tuxintosh-session: active space %llu, spaces of the displays:\n", SLSGetActiveSpace(cid));
   if (spaces) {
     CFShow(spaces);
     CFRelease(spaces);
@@ -172,7 +172,7 @@ static void report(void) {
   int front_owner = 0, front_pid = 0;
   int no_front = SLPSGetFrontProcess(front);
   if (!no_front && !SLSGetConnectionIDForPSN(cid, front, &front_owner)) SLSConnectionGetPID(front_owner, &front_pid);
-  dprintf(2, "apfelkern-session: front application %#x-%#x pid %d (error %d)\n", front[0], front[1], front_pid, no_front);
+  dprintf(2, "tuxintosh-session: front application %#x-%#x pid %d (error %d)\n", front[0], front[1], front_pid, no_front);
   if (SLSGetWindowList(cid, 0, 64, list, &n)) return;
   for (int i = 0; i < n && i < 64; ++i) {
     double r[4] = {0, 0, 0, 0};
@@ -184,7 +184,7 @@ static void report(void) {
     SLSGetWindowLevel(cid, list[i], &level);
     SLSGetWindowAlpha(cid, list[i], &alpha);
     if (!SLSGetWindowOwner(cid, list[i], &owner)) SLSConnectionGetPID(owner, &pid);
-    dprintf(2, "apfelkern-session:   window %d pid %d %s level %d alpha %.2f at %.0f,%.0f size %.0fx%.0f\n", list[i], pid,
+    dprintf(2, "tuxintosh-session:   window %d pid %d %s level %d alpha %.2f at %.0f,%.0f size %.0fx%.0f\n", list[i], pid,
             on ? "on screen" : "hidden", level, alpha, r[0], r[1], r[2], r[3]);
   }
 }
@@ -203,7 +203,7 @@ static int finder_to_front(void) {
     if (SLSGetWindowLevel(cid, list[i], &level) || level != kDesktopIconLevel) continue;
     if (SLSGetWindowOwner(cid, list[i], &owner) || SLSGetConnectionPSN(owner, serial)) continue;
     int error = SLPSSetFrontProcess(serial);
-    dprintf(2, "apfelkern-session: the Finder (%#x-%#x) goes to the front (error %d)\n", serial[0], serial[1], error);
+    dprintf(2, "tuxintosh-session: the Finder (%#x-%#x) goes to the front (error %d)\n", serial[0], serial[1], error);
     return 1;
   }
   return 0;
@@ -346,8 +346,8 @@ static void login_keychain(const char* user) {
   u32 length = 0;
   while (user[length]) ++length;
   int error = login ? login(length, user, length, user) : -1;
-  if (error) dprintf(2, "apfelkern-session: the login keychain did not open (error %d)\n", error);
-  else dprintf(2, "apfelkern-session: the login keychain is open\n");
+  if (error) dprintf(2, "tuxintosh-session: the login keychain did not open (error %d)\n", error);
+  else dprintf(2, "tuxintosh-session: the login keychain is open\n");
 }
 
 static void kickstart(u32 uid, const char* label) {
@@ -361,10 +361,10 @@ static void kickstart(u32 uid, const char* label) {
   }
   int status = 0;
   if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0)
-    dprintf(2, "apfelkern-session: launchd did not start %s (status %#x)\n", target, status);
+    dprintf(2, "tuxintosh-session: launchd did not start %s (status %#x)\n", target, status);
 }
 
-// Apfelkern: fwprep leaves the Media Services agent out of LaunchAgents.
+// Tuxintosh: fwprep leaves the Media Services agent out of LaunchAgents.
 // Register the installed job in the user domain for this session only. The
 // store needs its XPC service even for an anonymous catalogue request. Never
 // edit Apple's definition, enable push notifications or initiate a login.
@@ -403,9 +403,9 @@ static void start_clipboard(const char* self, const char* home) {
   _exit(127);
 }
 
-// Apfelkern: register the Linux application bundles with LaunchServices and
+// Tuxintosh: register the Linux application bundles with LaunchServices and
 // import their metadata into Spotlight. The helper logs to
-// /Users/darwin/Library/Logs/Apfelkern/linux-apps.log and waits for its own
+// /Users/darwin/Library/Logs/Tuxintosh/linux-apps.log and waits for its own
 // startup delay, so the login session continues immediately.
 static void start_linux_apps(void) {
   int pid = fork();
@@ -415,7 +415,7 @@ static void start_linux_apps(void) {
   _exit(127);
 }
 
-// Apfelkern: a missing private sysctl means an older kernel or a boot
+// Tuxintosh: a missing private sysctl means an older kernel or a boot
 // without a scratch directory. Leave the login unchanged in either case.
 static int host_halt_requested(void) {
   int flag = 0;
@@ -434,9 +434,9 @@ static int monitor_shutdown(void) {
     if (flag == 1) {
       if (getppid() != parent) return 0;
       char* const args[] = {"launchctl", "reboot", "halt", (char*)0};
-      dprintf(2, "apfelkern-session: requesting shutdown from launchd\n");
+      dprintf(2, "tuxintosh-session: requesting shutdown from launchd\n");
       execv("/bin/launchctl", args);
-      dprintf(2, "apfelkern-session: cannot start launchctl for shutdown\n");
+      dprintf(2, "tuxintosh-session: cannot start launchctl for shutdown\n");
       return 127;
     }
     usleep(250000);
@@ -448,7 +448,7 @@ static int monitor_shutdown(void) {
 // None of these processes takes commands from an interactive client.
 static int start_session_child(const char* self, const char* mode) {
   int pid = fork();
-  if (pid < 0) dprintf(2, "apfelkern-session: could not start %s\n", mode);
+  if (pid < 0) dprintf(2, "tuxintosh-session: could not start %s\n", mode);
   if (pid != 0) return pid;
   char* const args[] = {(char*)self, (char*)mode, (char*)0};
   execv(self, args);
@@ -456,7 +456,7 @@ static int start_session_child(const char* self, const char* mode) {
   return -1;
 }
 
-// Apfelkern: configd tracks the signed-in console user independently of
+// Tuxintosh: configd tracks the signed-in console user independently of
 // launchd and SkyLight. Publish the account that opened this session, as
 // loginwindow does. System Information uses this to associate active displays
 // with their GPU. This is session state, not a change to the user account.
@@ -464,7 +464,7 @@ static void publish_console_user(const char* user, u32 uid, u32 gid) {
   void* sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration", 1);
   unsigned char (*set_user)(void*, const char*, u32, u32) = sc ? dlsym(sc, "SCDynamicStoreSetConsoleUser") : 0;
   if (!set_user || !set_user(0, user, uid, gid))
-    dprintf(2, "apfelkern-session: could not publish the console user to configd\n");
+    dprintf(2, "tuxintosh-session: could not publish the console user to configd\n");
 }
 
 int main(int argc, char** argv) {
@@ -497,7 +497,7 @@ int main(int argc, char** argv) {
   const char* user = argc > 2 ? argv[2] : "darwin";
   struct passwd* pw = getpwnam(user);
   if (!pw) {
-    dprintf(2, "apfelkern-session: no user %s\n", user);
+    dprintf(2, "tuxintosh-session: no user %s\n", user);
     sleep(10);
     return 1;
   }
@@ -518,16 +518,16 @@ int main(int argc, char** argv) {
   int pid = create_and_switch_to_per_session_launchd(user, 0, (void*)0);
   if (seteuid(0) != 0) return fail("seteuid back");
   if (pid < 0) {
-    dprintf(2, "apfelkern-session: launchd did not make the login of %s\n", user);
+    dprintf(2, "tuxintosh-session: launchd did not make the login of %s\n", user);
     sleep(10);
     return 1;
   }
-  dprintf(2, "apfelkern-session: the session of %s (uid %u) is open\n", user, uid);
+  dprintf(2, "tuxintosh-session: the session of %s (uid %u) is open\n", user, uid);
   int error = SLSSetLoginwindowConnection(SLSMainConnectionID());
-  if (error) dprintf(2, "apfelkern-session: the window server did not take the session (error %d)\n", error);
+  if (error) dprintf(2, "tuxintosh-session: the window server did not take the session (error %d)\n", error);
   // The window server shows no window of an application before it has the user's name.
   error = SLSSetLoginName(SLSMainConnectionID(), user);
-  if (error) dprintf(2, "apfelkern-session: the window server did not take the login name (error %d)\n", error);
+  if (error) dprintf(2, "tuxintosh-session: the window server did not take the login name (error %d)\n", error);
   // The window server takes the LaunchServices session of its session from the check-in of
   // an application of the user root with the name loginwindow. Without it the window
   // server has no front application ("no valid LS session yet"), and it shows no window
@@ -540,10 +540,10 @@ int main(int argc, char** argv) {
   int (*check_in)(const void* info, u32 serial[2]) = services ? dlsym(services, "_RegisterApplication") : 0;
   u32 serial[2] = {0, 0};
   if (check_in) error = check_in(0, serial);
-  if (error) dprintf(2, "apfelkern-session: the application check-in failed (error %d)\n", error);
-  else dprintf(2, "apfelkern-session: checked in as application %#x-%#x\n", serial[0], serial[1]);
+  if (error) dprintf(2, "tuxintosh-session: the application check-in failed (error %d)\n", error);
+  else dprintf(2, "tuxintosh-session: checked in as application %#x-%#x\n", serial[0], serial[1]);
   publish_console_user(user, uid, gid);
-  // Apfelkern: the shutdown monitor needs the guest's root credentials and
+  // Tuxintosh: the shutdown monitor needs the guest's root credentials and
   // must work even when there is no host network or no menu bar yet.
   if (host_halt_requested() >= 0) start_session_child(argv[0], "--shutdown-monitor");
   int live_network = network_publish();
@@ -570,14 +570,14 @@ int main(int argc, char** argv) {
   if (live_network == kLiveHost) start_session_child(argv[0], "--network-menu");
   int waited = 0;
   for (; waited < 30 && !finder_to_front(); ++waited) sleep(1);
-  // Apfelkern: let the ordinary Spotlight agent register after Finder.
+  // Tuxintosh: let the ordinary Spotlight agent register after Finder.
   // A subsequent open event can then bring its search panel forward.
   kickstart(uid, "com.apple.Spotlight");
   // The Apple capture service is hidden until SystemUIServer checks in.
   kickstart(uid, "com.apple.SystemUIServer.agent");
-  // Apfelkern: make the Linux application bundles visible to LaunchServices and Spotlight.
+  // Tuxintosh: make the Linux application bundles visible to LaunchServices and Spotlight.
   start_linux_apps();
-  // Apfelkern: the Intel setup removes launch triggers. Bring up the two
+  // Tuxintosh: the Intel setup removes launch triggers. Bring up the two
   // catalogue services after Finder so that the first App Store request
   // has a live XPC endpoint. No sign-in or Store transaction is performed.
   if (live_network == kLiveHost) store_services(uid);

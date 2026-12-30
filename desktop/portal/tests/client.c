@@ -224,7 +224,7 @@ int main(int argc,char **argv){
     confinement_test=argc==2 && !strcmp(argv[1],"confine");
     pointer_test=argc==2 && !strcmp(argv[1],"pointer-lifecycle");
     setvbuf(stdout,NULL,_IONBF,0);
-    display=wl_display_connect("apfelkern-0");assert(display);
+    display=wl_display_connect("tuxintosh-0");assert(display);
     struct wl_registry* registry=wl_display_get_registry(display);
     wl_registry_add_listener(registry,&registry_listener,NULL);
     assert(wl_display_roundtrip(display)>=0);

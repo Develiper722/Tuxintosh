@@ -41,9 +41,14 @@ def version(path):
         return None
     try:
         root = Path(path).resolve(strict=True)
-        files = ('scripts/tuxintosh-launch', 'build/runtime/bin/apfelkern',
-                 'build/runtime/kernel/ikernel', 'build/metal/kernel/ikernel')
-        if all((root / f).is_file() and os.access(root / f, os.X_OK) for f in files):
+        files = ('scripts/tuxintosh-launch', 'build/runtime/kernel/ikernel', 'build/metal/kernel/ikernel')
+        # A recovery checkout may still ship the original host executable.
+        hosts = ('build/runtime/bin/tuxintosh', 'build/runtime/bin/apfelkern')
+
+        def executable(name):
+            return (root / name).is_file() and os.access(root / name, os.X_OK)
+
+        if all(map(executable, files)) and any(map(executable, hosts)):
             return root / files[0]
     except (OSError, ValueError, RuntimeError):
         pass

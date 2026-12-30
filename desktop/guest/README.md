@@ -25,7 +25,10 @@ desktop/guest/build "$PWD/build/metal/driver"
 To install or repair these components independently, stop the desktop first. Back up the guest before upgrading it. The guest must already have been prepared by `fwprep`.
 
 ```sh
-desktop/guest/install.py --root "$HOME/.local/share/Apfelkern/root" \
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+root="$data/Tuxintosh/root"
+if [ ! -d "$root" ] && [ -d "$data/Apfelkern/root" ]; then root="$data/Apfelkern/root"; fi
+desktop/guest/install.py --root "$root" \
     --driver "$PWD/build/metal/driver"
 ```
 
@@ -54,7 +57,10 @@ The file-event bridge watches the Mac user's CloudStorage and Mobile Documents s
 To test against the matching prepared firmware, run these from the repository root. The checks read the system job definitions. They use memory and temporary copies for edits and recovery tests.
 
 ```sh
-library="$HOME/.local/share/Apfelkern/root/System/Library"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+root="$data/Tuxintosh/root"
+if [ ! -d "$root" ] && [ -d "$data/Apfelkern/root" ]; then root="$data/Apfelkern/root"; fi
+library="$root/System/Library"
 python3 -IB desktop/tests/test_cloud_events.py "$library"
 python3 -IB desktop/tests/test_cloud_start.py "$library"
 ```
@@ -62,7 +68,9 @@ python3 -IB desktop/tests/test_cloud_start.py "$library"
 Older firmware preparation removes five additional jobs used by Apple Account, iCloud Drive, CloudKit and push notifications. To restore these jobs from your own Intel firmware, finish all other guest installation steps first. Keep the desktop closed and use the firmware tool built by the base build.
 
 ```sh
-root="$HOME/.local/share/Apfelkern/root"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+root="$data/Tuxintosh/root"
+if [ ! -d "$root" ] && [ -d "$data/Apfelkern/root" ]; then root="$data/Apfelkern/root"; fi
 build/host/fwprep intel-cloud-jobs -root "$root" -apply
 ```
 

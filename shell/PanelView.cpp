@@ -337,7 +337,7 @@ void PanelView::samplePerformance() {
     overlay_->setText(text);
     positionOverlay();
   }
-  qInfo().noquote() << QStringLiteral("Apfelkern performance t_ms=%1 elapsed_ms=%2 rendered=%3 delivered=%4 "
+  qInfo().noquote() << QStringLiteral("Tuxintosh performance t_ms=%1 elapsed_ms=%2 rendered=%3 delivered=%4 "
                                      "rendered_fps=%5 delivered_fps=%6 target_hz=%7 frame_ms=%8 renderer=%9 "
                                      "draws=%10 draw_fps=%11 idle=%12 unpaced=%13")
                            .arg(now / 1000000).arg(elapsed / 1e6, 0, 'f', 2).arg(rendered_).arg(received)

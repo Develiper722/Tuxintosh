@@ -54,7 +54,7 @@ If another session or conflicting portal is present, or ownership cannot be veri
 
 **Enabling the Linux volume exposes live files to guest applications.** Edits, moves and deletions affect the Linux account immediately. Use a separate test account or backups for important work. The [path policy](volume/README.md#boundaries) masks common credential stores, other users, game libraries and other mounts. It cannot identify all personal files by content. The projection is not a sandbox for untrusted Mac apps.
 
-The host keeps the index and Finder metadata in the user's XDG state directory under `apfelkern-metal/linux-desktop`. Keep the metadata directory when updating. It includes Trash. The search database contains filenames, tokens and compressed document excerpts. Disabling Linux file indexing clears that catalog but leaves mounted files available.
+The host keeps the index and Finder metadata in the user's XDG state directory under `tuxintosh-metal/linux-desktop`. Keep the metadata directory when updating. It includes Trash. The search database contains filenames, tokens and compressed document excerpts. Disabling Linux file indexing clears that catalog but leaves mounted files available.
 
 | Setting | Effect |
 | --- | --- |
@@ -66,7 +66,7 @@ The host keeps the index and Finder metadata in the user's XDG state directory u
 | `TUX_RAW_MOUSE=1` | Use raw mouse counts during capture instead of Linux pointer speed. Locked Linux windows already receive raw input. |
 | `TUX_STEAM_VR=1` | Keep Steam's usual VR detection. By default the bridge skips a stale xrizer registration for the Steam session when no OpenXR runtime is selected. Explicit VR overrides take precedence. |
 | `TUX_GPU_DEFAULT_PAGES=1` | Let the GPU host use the default Linux page policy for this launch. |
-| `APFELKERN_RENDER_NODE` | Override NVIDIA device selection with a DRM render node. |
+| `TUXINTOSH_RENDER_NODE` | Override NVIDIA device selection with a DRM render node. |
 | `TUX_MIC_SOURCE` | Leave unset to disable microphone forwarding. Set an exact PipeWire Audio/Source node name to restrict forwarding to one input. Set `@DEFAULT_SOURCE@` to follow the Linux default at recording start and list up to 16 individual Linux inputs available at boot. Restart the Mac to refresh the list. A selected named input never switches to another one when unplugged. |
 
 For example, launch without sharing host files using `TUX_LINUX_FILES=0 ./scripts/tuxintosh-launch`. Changing an environment variable requires a new launch.

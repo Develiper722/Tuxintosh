@@ -27,8 +27,8 @@ When ready, save work, sign out, choose **Tuxintosh** at the greeter and sign in
 If two builds share an existing guest, each can load its own Finder and menu bar helper without changing the guest installation. After building, copy the single-display helper next to both kernels in that checkout.
 
 ```sh
-install -m755 build/guest-session/apfelkern-session build/metal/kernel/loginwindow-single
-install -m755 build/guest-session/apfelkern-session build/runtime/kernel/loginwindow-single
+install -m755 build/guest-session/tuxintosh-session build/metal/kernel/loginwindow-single
+install -m755 build/guest-session/tuxintosh-session build/runtime/kernel/loginwindow-single
 ```
 
 Repeat after rebuilding the helper. Remove those two copies to use the installed guest helper again. The dual-display build already includes its own `loginwindow-dual`. Helper selection applies only to the Tuxintosh login executable.

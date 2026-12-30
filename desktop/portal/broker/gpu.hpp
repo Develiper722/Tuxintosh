@@ -63,7 +63,7 @@ struct GPU {
     PFN_vkGetMemoryFdPropertiesKHR fdprops{};
     PFN_vkGetImageDrmFormatModifierPropertiesEXT imgmod{};
     GPU(){
-        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="Apfelkern DMA bridge";app.apiVersion=VK_API_VERSION_1_1;
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="Tuxintosh DMA bridge";app.apiVersion=VK_API_VERSION_1_1;
         VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ic.pApplicationInfo=&app;
         VK(vkCreateInstance(&ic,nullptr,&instance));
         uint32_t count=0;VK(vkEnumeratePhysicalDevices(instance,&count,nullptr));

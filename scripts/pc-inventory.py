@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Apfelkern: generate display data only in the private launcher scratch directory."""
+"""Tuxintosh: generate display data only in the private launcher scratch directory."""
 import argparse
 from contextlib import contextmanager
 import os
@@ -11,8 +11,8 @@ import tempfile
 import subprocess
 
 RESOURCE = 'System/Library/PrivateFrameworks/AppleSystemInfo.framework/Versions/A/Resources/AppleSystemInfo.loctable'
-MODEL = 'Apfelkern PC (Native)'
-FILE = 'apfelkern-about.loctable'
+MODEL = 'Tuxintosh PC'
+FILE = 'tuxintosh-about.loctable'
 
 
 def host_cpu():
@@ -35,13 +35,11 @@ def generate(root, processor=None):
     obj=plistlib.loads(path.read_bytes())
     if obj.get('en',{}).get('MacBookPro')!='MacBook Pro':
         raise ValueError('unknown family key')
-    # This Intel parser splits off a final pair of parentheses as a subtitle.
-    # Keep the requested parentheses in the heading and the subtitle empty.
     for locale, table in obj.items():
         if locale=='LocProvenance' or not isinstance(table,dict):
             continue
         if 'MacBookPro' in table:
-            table['MacBookPro']=MODEL+' ()'
+            table['MacBookPro']=MODEL
         if processor:
             # Intel's CPU family table has no AMD entry. Keep the speed
             # field and the localized word order from the OS.

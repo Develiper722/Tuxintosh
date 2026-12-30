@@ -39,11 +39,11 @@
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again.
-// Apfelkern: capability is 0 or 'IDBX'. See link/panel_link.h for the opt-in BGRX rectangles.
+// Tuxintosh: capability is 0 or 'IDBX'. See link/panel_link.h for the opt-in BGRX rectangles.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
-// Apfelkern: --speaker-socket selects a private Unix socket. Without it the
+// Tuxintosh: --speaker-socket selects a private Unix socket. Without it the
 // speaker uses loopback on the port after the panel's. The audio driver in
 // the guest (guest/audio) writes what the audio server mixes for the built-in speaker to
 // /dev/idroid-audio: 16 bytes that say what the samples are (u32 'IDAU', u32 sample rate,
@@ -74,14 +74,14 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-// Apfelkern: shared panel timing bounds.
+// Tuxintosh: shared panel timing bounds.
 #include "../link/panel_link.h"
 
 namespace idroid::hostlink {
 
 inline constexpr int kDefaultPort = 27042;
 extern bool g_dual_panel;  // TUX_DUAL_DISPLAY=1, read once in the dedicated session.
-extern bool g_unpaced;  // Apfelkern: no artificial wait in the native panel or display pipe.
+extern bool g_unpaced;  // Tuxintosh: no artificial wait in the native panel or display pipe.
 extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
@@ -92,7 +92,7 @@ inline constexpr int kSensors = 5;
 struct Input {
   enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  // Apfelkern: pointer (a mouse of the host): x, y across the picture (0..1), a: the buttons that are
+  // Tuxintosh: pointer (a mouse of the host): x, y across the picture (0..1), a: the buttons that are
   // down (1 left, 2 right, 4 middle). With b = 1, x and y are signed relative counts. With b = 2 they already include host acceleration.
   uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor
   float x, y, z;  // touch: x, y; wheel: x, y in scroll units; sensor: x, y, z
@@ -156,7 +156,7 @@ struct Picture {
   uint64_t bytes_per_row;
   bool rgba16f;
 };
-// Apfelkern: the framebuffer and the native panel client follow --refresh.
+// Tuxintosh: the framebuffer and the native panel client follow --refresh.
 #ifdef __x86_64__
 inline constexpr int kMaxFps = kPanelMaxHz;
 #else
@@ -171,7 +171,7 @@ inline int panelSendHz(bool native) {
   return hz < limit ? hz : limit;
 }
 
-// Apfelkern: each poller and sender has its own clock. Carry the fractional ns
+// Tuxintosh: each poller and sender has its own clock. Carry the fractional ns
 // so that 72 ticks take exactly one second. Resume immediately after idle time
 // without trying to catch up on frames that the client never saw.
 class PanelPacer {
@@ -196,7 +196,7 @@ class PanelPacer {
   uint64_t next_ = 0, remainder_ = 0;
 };
 
-// Apfelkern: one-shot Intel VBL requests share the guest's absolute clock.
+// Tuxintosh: one-shot Intel VBL requests share the guest's absolute clock.
 // In benchmark mode a transaction can wake the worker early. Keep the original
 // deadline across those wakes so continuous submissions cannot starve the VBL.
 struct PanelVBlank {
@@ -227,7 +227,7 @@ void changed(bool shown_by_host = false, unsigned head = 0);
 // Opens the speaker (kAudioDevice in devfs): the descriptor the guest writes to, with
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.
 inline constexpr char kAudioDevice[] = "/dev/idroid-audio";
-bool set_speaker_socket(const char* path);  // Apfelkern: absolute host path, before startup
+bool set_speaker_socket(const char* path);  // Tuxintosh: absolute host path, before startup
 int audio_open(bool cloexec);
 
 // The speaker's volume, from the driver in the guest to the app that plays its sound:

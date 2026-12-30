@@ -28,22 +28,22 @@
 #ifdef __x86_64__
 #include "hostlink.h"
 #include "login_display.h"
-#include "arch/x86_64/session_accounting.h"  // Apfelkern
+#include "arch/x86_64/session_accounting.h"  // Tuxintosh
 #endif
 #include "signals.h"
 #ifdef __x86_64__
 #include <cpuid.h>
 
-#include "sidt.h"  // Apfelkern
+#include "sidt.h"  // Tuxintosh
 #endif
 #include "trap.h"
 #include "vm.h"
 
-// Apfelkern: the shared cache this ikernel maps, by the processor it runs.
+// Tuxintosh: the shared cache this ikernel maps, by the processor it runs.
 #ifdef __x86_64__
-#define APFELKERN_CACHE_NAME "dyld_shared_cache_x86_64"
+#define TUXINTOSH_CACHE_NAME "dyld_shared_cache_x86_64"
 #else
-#define APFELKERN_CACHE_NAME "dyld_shared_cache_arm64e"
+#define TUXINTOSH_CACHE_NAME "dyld_shared_cache_arm64e"
 #endif
 
 namespace idroid::loader {
@@ -72,15 +72,15 @@ struct WrMap {
 char g_cache_dir[256];
 
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
-// Apfelkern: the name of the cache's main file. The macOS that Apple makes for Intel Macs has
+// Tuxintosh: the name of the cache's main file. The macOS that Apple makes for Intel Macs has
 // one cache, for the processors from Haswell on, and names it x86_64h. The cache for
 // Rosetta is named x86_64. A directory has one or the other.
 #ifdef __x86_64__
-const char* g_cache_name = APFELKERN_CACHE_NAME;
-const char* const kCacheNames[] = {APFELKERN_CACHE_NAME "h", APFELKERN_CACHE_NAME};
+const char* g_cache_name = TUXINTOSH_CACHE_NAME;
+const char* const kCacheNames[] = {TUXINTOSH_CACHE_NAME "h", TUXINTOSH_CACHE_NAME};
 #else
-const char* const g_cache_name = APFELKERN_CACHE_NAME;
-const char* const kCacheNames[] = {APFELKERN_CACHE_NAME};
+const char* const g_cache_name = TUXINTOSH_CACHE_NAME;
+const char* const kCacheNames[] = {TUXINTOSH_CACHE_NAME};
 #endif
 
 const char* cache_guest_path() {
@@ -110,7 +110,7 @@ uint64_t be64(const uint8_t* p) { return (uint64_t(be32(p)) << 32) | be32(p + 4)
 bool is_cache_file(const char* name) {
   size_t n = strlen(g_cache_name);
   if (strncmp(name, g_cache_name, n) != 0) return false;
-  if (name[n] != 0 && name[n] != '.') return false;  // Apfelkern: x86_64h.01 is not a file of x86_64
+  if (name[n] != 0 && name[n] != '.') return false;  // Tuxintosh: x86_64h.01 is not a file of x86_64
   const char* dot = strrchr(name, '.');
   if (!dot) return true;
   return strcmp(dot, ".atlas") != 0 && strcmp(dot, ".symbols") != 0 &&
@@ -223,7 +223,7 @@ void make_dynamic_region(const char* guest_dir) {
   register_file(g_cache.dev, g_cache.ino, cache_guest_path());
 }
 
-#ifndef __x86_64__  // Apfelkern: arm64 code patches and the arm64 fast path, to the matching #endif
+#ifndef __x86_64__  // Tuxintosh: arm64 code patches and the arm64 fast path, to the matching #endif
 // Where there is a GPU, the window server composites with Metal as it does on a phone:
 // the two functions of QuartzCore that fwprep turned to the CPU renderer in the cache's
 // file (codePatches in tools/fwprep/cache.go) get their first instructions back, in this
@@ -579,7 +579,7 @@ void patch_shared_cache_fast_svc() {
 #endif  // !__x86_64__
 
 #ifdef __x86_64__
-// Apfelkern: the fast system calls (PLAN.md, phase 5; the x86_64 form of
+// Tuxintosh: the fast system calls (PLAN.md, phase 5; the x86_64 form of
 // patch_shared_cache_fast_svc above). The `syscall` instructions of libsystem_kernel and of
 // the cache's dyld are rewritten to jump to a trampoline each, which jumps to
 // idroid_fast_syscall_entry (arch/x86_64/entry.S): no SIGSYS for them. A `syscall` is two
@@ -699,7 +699,7 @@ uint64_t cache_image(uint64_t base, const char* name, uint64_t len = ~0ull) {
 }
 
 void patch_shared_cache_fast_syscall() {
-  if (getenv("APFELKERN_NO_FAST_SYSCALL")) return;
+  if (getenv("TUXINTOSH_NO_FAST_SYSCALL")) return;
   const uint64_t base = g_cache.base;
   if (!base) return;
   uint32_t maps[2];  // mappingOffset, mappingCount
@@ -839,7 +839,7 @@ void map_shared_cache(const char* guest_dir) {
   DIR* d = opendir(host);
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
   char main_path[path::kMax];
-#ifdef __x86_64__  // Apfelkern: the name the directory has
+#ifdef __x86_64__  // Tuxintosh: the name the directory has
   for (const char* name : kCacheNames) {
     snprintf(main_path, sizeof main_path, "%s/%s", host, name);
     if (access(main_path, R_OK) == 0) {
@@ -860,7 +860,7 @@ void map_shared_cache(const char* guest_dir) {
     map_cache_file(p, false);
   }
   closedir(d);
-#ifndef __x86_64__  // Apfelkern: none of these patches is for the x86_64 cache
+#ifndef __x86_64__  // Tuxintosh: none of these patches is for the x86_64 cache
   if (gpu::present()) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
     // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
@@ -871,11 +871,11 @@ void map_shared_cache(const char* guest_dir) {
   patch_shared_cache_fast_svc();
 #else
   patch_shared_cache_fast_syscall();
-  // Apfelkern: the processor number of the nano allocator, with no trap (sidt.h). The
+  // Tuxintosh: the processor number of the nano allocator, with no trap (sidt.h). The
   // libsystem_malloc of the iOS simulator has no sidt.
   // The call stays outside ILOG, which does not evaluate its arguments when the group is off.
   if (uint64_t image = cache_image(g_cache.base, "/usr/lib/system/libsystem_malloc.dylib")) {
-    const size_t sidt_sites = apfelkern::rewrite_sidt(image);
+    const size_t sidt_sites = tuxintosh::rewrite_sidt(image);
     ILOG(kLoad, "sidt: %zu sites rewritten", sidt_sites);
   }
 #endif
@@ -949,7 +949,7 @@ void reset_and_map_shared_cache(const char* guest_dir) {
 }
 
 #ifdef __x86_64__
-// Apfelkern: dyld_sim maps the shared cache of the iOS simulator itself, file by file, with
+// Tuxintosh: dyld_sim maps the shared cache of the iOS simulator itself, file by file, with
 // mmap. Its libsystem_kernel has the same stubs as the one of macOS, and without a rewrite
 // each system call of a simulator process takes the signal. When the guest maps the main
 // file of a cache, this remembers where its libsystem_kernel is. When it maps the text of
@@ -962,7 +962,7 @@ uint64_t g_guest_kernel_image = 0;
 
 void note_code_mapping(uint64_t addr, uint64_t len, uint64_t off) {
   if (off != 0 || len < vm::kPage || memcmp(reinterpret_cast<const void*>(addr), "dyld_v1 ", 8) != 0) return;
-  if (getenv("APFELKERN_NO_FAST_SYSCALL")) return;
+  if (getenv("TUXINTOSH_NO_FAST_SYSCALL")) return;
   uint32_t maps[2], images[2];  // mappingOffset, mappingCount; imagesOffset, imagesCount
   memcpy(maps, reinterpret_cast<const void*>(addr + 0x10), sizeof maps);
   memcpy(images, reinterpret_cast<const void*>(addr + 0x1c0), sizeof images);
@@ -996,7 +996,7 @@ void note_code_mapping(uint64_t addr, uint64_t len, uint64_t off) {
 
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {
 #ifdef __x86_64__
-  // Apfelkern: nothing to rewrite. The guest's thread pointer is the gs base.
+  // Tuxintosh: nothing to rewrite. The guest's thread pointer is the gs base.
   (void)addr;
   (void)len;
 #else
@@ -1020,7 +1020,7 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
 #endif
 }
 
-// Apfelkern: exec and spawn must reject a library before replacing the
+// Tuxintosh: exec and spawn must reject a library before replacing the
 // caller or returning a child PID. Inspect the same slice in both paths.
 // The caller owns fd, and read_script_line handles the interpreter later.
 static int image_header(int fd, uint32_t filetype, bool scripts, struct stat& st,
@@ -1141,7 +1141,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       stack_size = rd<uint64_t>(cmds + off + 16);
     }
 #ifdef __x86_64__
-    // Apfelkern: x86_THREAD_STATE64 (flavor 4): rip after rax..r15.
+    // Tuxintosh: x86_THREAD_STATE64 (flavor 4): rip after rax..r15.
     if (cmd == 0x5 /* LC_UNIXTHREAD */ && size >= 16 + 21 * 8 && rd<uint32_t>(cmds + off + 8) == 4) {
       entry = rd<uint64_t>(cmds + off + 16 + 16 * 8) + slide;
     }
@@ -1172,7 +1172,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
             rewrite_tpidrro(vmaddr, filesize);
-#ifndef __x86_64__  // Apfelkern: no fast path yet
+#ifndef __x86_64__  // Tuxintosh: no fast path yet
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);
@@ -1215,9 +1215,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     off += size;
   }
 #ifdef __x86_64__
-  // Apfelkern: use the descriptor that supplied the mapped image.
+  // Tuxintosh: use the descriptor that supplied the mapped image.
   if (mh && filetype == 2 && platform == 1)
-    out->accounting_login = apfelkern::accounting::image(fd, guest_path, host);
+    out->accounting_login = tuxintosh::accounting::image(fd, guest_path, host);
 #endif
   // Use exactly the open Mach-O that supplied the executable mappings.
   // A later path lookup can name a different build after an atomic update.
@@ -1245,7 +1245,7 @@ bool executable_slice(int fd, uint64_t& base, uint64_t& length) {
 }
 
 int bad_arch(const char* host_path) {
-  // Apfelkern: preflight without executing, mapping or changing guest state.
+  // Tuxintosh: preflight without executing, mapping or changing guest state.
   int fd = open(host_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
@@ -1297,7 +1297,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
            (unsigned long long)g_cache.ino);
   snprintf(apple[napple++], 160, "executable_cdhash=%040llx", 0ull);
   snprintf(apple[napple++], 160, "executable_boothash=%040llx", 0ull);
-#ifndef __x86_64__  // Apfelkern
+#ifndef __x86_64__  // Tuxintosh
   snprintf(apple[napple++], 160, "arm64e_abi=os");
 #endif
   snprintf(apple[napple++], 160, "th_port=0x%x", main_thread_port);
@@ -1321,7 +1321,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   while (envp && envp[nenv]) ++nenv;
 
   // Strings at the top, then the pointer block below them.
-  // Apfelkern: the strings go up in memory in the order argv, envp, apple, as XNU puts them.
+  // Tuxintosh: the strings go up in memory in the order argv, envp, apple, as XNU puts them.
   // libuv takes argv[0] to the end of the last argument as one block, and clears it when a
   // program sets its title (npm does). With the strings in the other order, the size is wrong.
   uint64_t sp = kTop;

@@ -377,7 +377,7 @@ class ImageVolumes:
                 raise
     def detach(self,target,force=False):
         item=next((i for i in self.live.values() if target.rstrip('/') in (i['mount'],i['dev'])),None)
-        if not item:raise Problem('No attached Apfelkern image matches that volume.')
+        if not item:raise Problem('No attached Tuxintosh image matches that volume.')
         point=item['path'];tag=item['tag']
         if not self.release(point,tag,item['mount_id'],force):
             raise Problem('The volume is in use. Close files on the disk and try again.')
@@ -444,7 +444,7 @@ def process(root,state,tool,box,name,volumes=None):
         else:reply=open_image(root,state,tool,text)
     except Problem as e: reply='ERR\n'+str(e)
     except Exception as e:
-        print('Apfelkern disk image:',type(e).__name__,getattr(e,'errno',''),file=sys.stderr,flush=True)
+        print('Tuxintosh disk image:',type(e).__name__,getattr(e,'errno',''),file=sys.stderr,flush=True)
         reply='ERR\nCould not open this image. Check the file and available disk space.'
     finally:
         with contextlib.suppress(OSError):os.unlink(name,dir_fd=box)
@@ -455,7 +455,7 @@ def process(root,state,tool,box,name,volumes=None):
         os.setxattr(fp.fileno(),'user.idroid.owner',GUEST_OWNER)
         fp.write(reply.encode())
     os.replace(tmp,out,src_dir_fd=box,dst_dir_fd=box)
-    print('Apfelkern disk image:',reply.splitlines()[0],flush=True)
+    print('Tuxintosh disk image:',reply.splitlines()[0],flush=True)
 
 def main():
     p=argparse.ArgumentParser()
@@ -476,7 +476,7 @@ def main():
             for name in os.listdir(box):
                 if ID.fullmatch(name):
                     try: process(a.root,a.state,tool,box,name,volumes)
-                    except OSError as e:print('Apfelkern disk reply failed',e.errno,file=sys.stderr)
+                    except OSError as e:print('Tuxintosh disk reply failed',e.errno,file=sys.stderr)
             time.sleep(.12)
 
 if __name__=='__main__':main()

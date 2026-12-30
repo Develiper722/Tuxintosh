@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern handles scanout through its own display link. This process serves
+// Tuxintosh handles scanout through its own display link. This process serves
 // the accelerator and shared IOSurfaces over a private, local sequenced socket.
 static_assert(sizeof(void*) == 8 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
 static_assert(sizeof(Record) == 48 && RGFX_VERSION == 3);

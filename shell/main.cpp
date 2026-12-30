@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// apfelkern: the desktop window of Apfelkern. It starts ikernel and shows the guest's screen.
+// tuxintosh: the desktop window of Tuxintosh. It starts ikernel and shows the guest's screen.
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
@@ -25,6 +25,32 @@
 #include "panel_link.h"
 
 namespace {
+// Keep existing installations and partial downloads in place for rollback.
+// Prefer an installed system over an unfinished setup in either location.
+QString installationFolder() {
+  const QDir data(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation));
+  const QString current = data.filePath(QStringLiteral("Tuxintosh"));
+  const QString previous = data.filePath(QStringLiteral("Apfelkern"));
+  const QString original = QDir::home().filePath(QStringLiteral(".local/share/Apfelkern"));
+  for (const QString& item : {QStringLiteral("/root/sbin/launchd"), QStringLiteral("/InstallAssistant.pkg"),
+                              QStringLiteral("/InstallAssistant.pkg.part")}) {
+    if (QFileInfo::exists(current + item)) return current;
+    if (QFileInfo::exists(previous + item)) return previous;
+    if (QFileInfo::exists(original + item)) return original;
+  }
+  return current;
+}
+
+QString sessionProgram(const QDir& bin) {
+  for (const QString& name : {QStringLiteral("tuxintosh-session"), QStringLiteral("apfelkern-session")}) {
+    for (const QString& path : {bin.filePath(name), bin.filePath(QStringLiteral("../guest-session/") + name)}) {
+      const QFileInfo file(path);
+      if (file.isFile()) return file.canonicalFilePath();
+    }
+  }
+  return {};
+}
+
 // Set both the native screen and its virtual-desktop coordinates before the
 // first map. An X11 window manager may pick a monitor from the window's centre.
 QScreen* fullscreenTarget(bool leftmost, const QString& output) {
@@ -64,7 +90,7 @@ void showFullscreen(QMainWindow& window, QPointer<QScreen> target) {
   if (target) {
     window.windowHandle()->setScreen(target);
     window.setGeometry(target->geometry());
-    qInfo() << "Apfelkern fullscreen target" << target->name() << target->geometry()
+    qInfo() << "Tuxintosh fullscreen target" << target->name() << target->geometry()
             << "host Hz" << target->refreshRate();
   }
   window.showFullScreen();
@@ -78,7 +104,7 @@ void showFullscreen(QMainWindow& window, QPointer<QScreen> target) {
       window.showFullScreen();
     }
     QTimer::singleShot(250, &window, [&window] {
-      qInfo() << "Apfelkern fullscreen geometry" << window.frameGeometry()
+      qInfo() << "Tuxintosh fullscreen geometry" << window.frameGeometry()
               << "guest viewport" << window.centralWidget()->size();
     });
   });
@@ -99,9 +125,9 @@ int main(int argc, char** argv) {
     break;
   }
   QApplication app(argc, argv);
-  QApplication::setOrganizationName(QStringLiteral("Apfelkern"));
-  QApplication::setApplicationName(QStringLiteral("Apfelkern"));
-  QApplication::setDesktopFileName(QStringLiteral("apfelkern"));
+  QApplication::setOrganizationName(QStringLiteral("Tuxintosh"));
+  QApplication::setApplicationName(QStringLiteral("Tuxintosh"));
+  QApplication::setDesktopFileName(QStringLiteral("tuxintosh"));
 
   QCommandLineParser parser;
   parser.setApplicationDescription(QStringLiteral("Starts ikernel and shows the guest's screen."));
@@ -147,7 +173,7 @@ int main(int argc, char** argv) {
   o.unpaced = parser.isSet(QStringLiteral("unpaced"));
   const QDir bin(QCoreApplication::applicationDirPath());
   o.kernel = parser.value(QStringLiteral("kernel"));
-  // The program is build/bin/apfelkern of the project: the kernel and the root have their places there.
+  // The program is build/bin/tuxintosh of the project: the kernel and the root have their places there.
   const QString built = QDir::cleanPath(bin.filePath(QStringLiteral("../kernel/ikernel")));
   const QString project = QDir::cleanPath(bin.filePath(QStringLiteral("../..")));
   const bool real = o.kernel.isEmpty() ? QFileInfo::exists(built) : !o.kernel.endsWith(QStringLiteral("ikernel-stub"));
@@ -155,10 +181,15 @@ int main(int argc, char** argv) {
   // A value comes from the command line, else from the configuration of the user, else it is
   // the default of the program.
   const Configuration stored = Configuration::load();
+  o.setup.folder = installationFolder();
   o.scratch = parser.value(QStringLiteral("scratch"));
   if (real) {
-    const QString root = project + QStringLiteral("/work/root-intel");
-    if (QFileInfo::exists(root + QStringLiteral("/sbin/launchd"))) o.defaultRoot = root;
+    for (const QString& root : {project + QStringLiteral("/work/root-intel"), o.setup.folder + QStringLiteral("/root")}) {
+      if (QFileInfo::exists(root + QStringLiteral("/sbin/launchd"))) {
+        o.defaultRoot = root;
+        break;
+      }
+    }
     if (o.scratch.isEmpty()) o.scratch = project + QStringLiteral("/work/boot");
   }
   o.rootFixed = parser.isSet(QStringLiteral("root"));
@@ -168,7 +199,7 @@ int main(int argc, char** argv) {
   o.refreshFixed = parser.isSet(QStringLiteral("refresh"));
   o.refresh = o.refreshFixed ? parser.value(QStringLiteral("refresh")).toInt() : stored.refresh;
   if (o.refreshFixed && (o.refresh < kPanelMinHz || o.refresh > kPanelMaxHz)) {
-    qCritical("apfelkern: --refresh needs a whole number from %d to %d Hz.", kPanelMinHz, kPanelMaxHz);
+    qCritical("tuxintosh: --refresh needs a whole number from %d to %d Hz.", kPanelMinHz, kPanelMaxHz);
     return 2;
   }
   o.log = stored.log;
@@ -178,9 +209,7 @@ int main(int argc, char** argv) {
   if (parser.isSet(QStringLiteral("port"))) o.port = parser.value(QStringLiteral("port")).toUShort();
   o.setup.url = parser.isSet(QStringLiteral("setup-url")) ? parser.value(QStringLiteral("setup-url")) : SetupSource::defaultUrl();
   o.setup.size = parser.isSet(QStringLiteral("setup-url")) ? parser.value(QStringLiteral("setup-size")).toLongLong() : SetupSource::defaultSize();
-  o.setup.folder = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/Apfelkern");
-  for (const QString& path : {bin.filePath(QStringLiteral("apfelkern-session")), bin.filePath(QStringLiteral("../guest-session/apfelkern-session"))})
-    if (o.setup.session.isEmpty() && QFileInfo(path).isFile()) o.setup.session = QFileInfo(path).canonicalFilePath();
+  o.setup.session = sessionProgram(bin);
   o.extra = parser.values(QStringLiteral("kernel-arg"));
   if (o.unpaced && !o.extra.contains(QStringLiteral("--unpaced"))) o.extra << QStringLiteral("--unpaced");
   o.grab = parser.value(QStringLiteral("grab"));
@@ -242,7 +271,7 @@ int main(int argc, char** argv) {
   o.dual = !otherScreen.isNull();
   if (dualRequested && !o.dual) {
     // Never let the guest map windows or the cursor to an invisible output.
-    qWarning() << "Apfelkern: no adjacent pair of equal fullscreen outputs, using one display";
+    qWarning() << "Tuxintosh: no adjacent pair of equal fullscreen outputs, using one display";
     qunsetenv("TUX_DUAL_DISPLAY");
   }
   MainWindow window(o);

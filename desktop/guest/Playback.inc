@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Only render into Apfelkern Speakers. The HAL mixes native and bridged
+// Only render into Tuxintosh Speakers. The HAL mixes native and bridged
 // playback and applies its output gain. No input device or tap is opened.
 #include "Playback.h"
 #include <pthread.h>

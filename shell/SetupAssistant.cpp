@@ -139,16 +139,16 @@ SetupAssistant::SetupAssistant(const SetupSource& source, QWidget* parent) : QWi
   setMinimumSize(640, 480);
 
   auto* intro = new QWizardPage(this);
-  intro->setTitle(tr("A system for Apfelkern"));
+  intro->setTitle(tr("A system for Tuxintosh"));
   auto* introText = new QLabel(
-      tr("<p>Apfelkern runs the programs of macOS, and it needs the files of macOS for that. This assistant "
+      tr("<p>Tuxintosh runs the programs of macOS, and it needs the files of macOS for that. This assistant "
          "makes a system from the installer of macOS 26 for Intel Macs.</p>"
          "<p>The assistant does two steps:</p>"
          "<ol><li>It downloads the installer package from the servers of Apple (%1). You can also give "
          "a package that you have.</li>"
          "<li>It unpacks the system into a folder (%2). This takes some minutes.</li></ol>"
          "<p>The license of macOS permits its use on Apple-branded computers only. You decide if and where "
-         "you use the software. Apfelkern contains no file of Apple.</p>")
+         "you use the software. Tuxintosh contains no file of Apple.</p>")
           .arg(amount(source_.size), amount(kRootBytes)),
       intro);
   introText->setWordWrap(true);
@@ -231,7 +231,7 @@ SetupAssistant::SetupAssistant(const SetupSource& source, QWidget* parent) : QWi
   done->setTitle(tr("The system is ready"));
   auto* doneLayout = new QVBoxLayout(done);
   auto* doneText = new QLabel(tr("The root folder is set in the configuration. The installer package stays in the folder "
-                                 "of the system. Apfelkern does not need it any more, so you can delete it."),
+                                 "of the system. Tuxintosh does not need it any more, so you can delete it."),
                               done);
   doneText->setWordWrap(true);
   startNow_ = new QCheckBox(tr("Start the system now"), done);

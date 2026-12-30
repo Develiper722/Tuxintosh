@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run with python3 -I tests/panel_refresh.py build/bin/apfelkern."""
+"""Run with python3 -I tests/panel_refresh.py build/bin/tuxintosh."""
 import os
 from pathlib import Path
 import socket
@@ -13,7 +13,7 @@ import tempfile
 def check(exe, saved, override, expected):
     with tempfile.TemporaryDirectory() as tmp, socket.socket() as server:
         work = Path(tmp)
-        config = work / "config" / "Apfelkern" / "Apfelkern.conf"
+        config = work / "config" / "Tuxintosh" / "Tuxintosh.conf"
         config.parent.mkdir(parents=True)
         initial = f"[General]\nclipboard=false\nrefresh={saved}\n"
         config.write_text(initial)

@@ -38,7 +38,7 @@
 #include "PanelView.h"
 
 MainWindow::MainWindow(const Options& options) : options_(options) {
-  setWindowTitle(QStringLiteral("Apfelkern"));
+  setWindowTitle(QStringLiteral("Tuxintosh"));
   link_ = new PanelLink(this);
   clipboard_ = new ClipboardShare(this);
   connect(clipboard_, &ClipboardShare::shared, this, [this](bool toGuest, qsizetype bytes) {
@@ -51,7 +51,7 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
   if (options_.dual) {
     link_->enableSecondDisplay();
     rightWindow_ = std::make_unique<QMainWindow>();
-    rightWindow_->setWindowTitle(QStringLiteral("Apfelkern — Display 2"));
+    rightWindow_->setWindowTitle(QStringLiteral("Tuxintosh — Display 2"));
     rightWindow_->setAttribute(Qt::WA_QuitOnClose, false);
     rightWindow_->setContextMenuPolicy(Qt::NoContextMenu);
     rightWindow_->setContentsMargins(0, 0, 0, 0);
@@ -164,8 +164,8 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
     updateProcesses();
     updateState();
     if (closing_ || (options_.shutdownOnClose && shutDown)) {
-      if (shutDown || restart) qInfo() << "Apfelkern guest teardown complete, launchd exit" << code;
-      else qWarning() << "Apfelkern guest exited without a confirmed halt, launchd exit" << code << status;
+      if (shutDown || restart) qInfo() << "Tuxintosh guest teardown complete, launchd exit" << code;
+      else qWarning() << "Tuxintosh guest exited without a confirmed halt, launchd exit" << code << status;
       QTimer::singleShot(0, this, &QWidget::close);
     } else if (restart) {
       QTimer::singleShot(0, this, &MainWindow::startKernel);
@@ -207,7 +207,7 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
     }
     if (panelHz_ != hz) {
       panelHz_ = hz;
-      if (hz) qInfo() << "Apfelkern guest display refresh" << hz << "Hz";
+      if (hz) qInfo() << "Tuxintosh guest display refresh" << hz << "Hz";
       updateState();
     }
   });
@@ -247,7 +247,7 @@ void MainWindow::startKernel() {
   // another open Mac. The launcher also holds an exclusive lock.
   if (options_.shutdownOnClose) {
     if (!guests().isEmpty()) {
-      qWarning() << "Apfelkern already has an active session";
+      qWarning() << "Tuxintosh already has an active session";
       QTimer::singleShot(0, this, &QWidget::close);
       return;
     }
@@ -537,12 +537,12 @@ void MainWindow::closeEvent(QCloseEvent* event) {
   QFile marker(QDir(options_.scratch).filePath(QStringLiteral("host-halt")));
   const bool asked = !options_.scratch.isEmpty() && marker.open(QIODevice::WriteOnly | QIODevice::NewOnly);
   marker.close();
-  if (asked) qInfo() << "Apfelkern requested a guest halt";
+  if (asked) qInfo() << "Tuxintosh requested a guest halt";
   // An early close can precede loginwindow. Older guest kernels do not
   // read the marker either. Give PID 1 a chance to complete teardown.
   QTimer::singleShot(asked ? 20000 : 0, this, [this] {
     if (process_.state() == QProcess::NotRunning) return;
-    qWarning() << "Apfelkern waiting for guest launchd to exit, requesting termination of PID 1";
+    qWarning() << "Tuxintosh waiting for guest launchd to exit, requesting termination of PID 1";
     process_.terminate();
     QTimer::singleShot(30000, this, &MainWindow::checkShutdown);
   });

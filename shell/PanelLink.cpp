@@ -102,7 +102,7 @@ bool PanelLink::beginMessage() {
         a[2] > h[1]-a[0] || a[3] > h[2]-a[1]) { socket_.abort(); return false; }
     const QRect patch(a[0], a[1], a[2], a[3]);
     if (canvas_[secondary_] != screen && patch != full) { socket_.abort(); return false; }
-    if (canvas_[secondary_].isEmpty()) qInfo() << "Apfelkern native BGRX display updates" << screen << "display" << (secondary_ ? 2 : 1);
+    if (canvas_[secondary_].isEmpty()) qInfo() << "Tuxintosh native BGRX display updates" << screen << "display" << (secondary_ ? 2 : 1);
     canvas_[secondary_] = screen;
     if (!directImages_ || patch != full) area_ = patch;
   } else {

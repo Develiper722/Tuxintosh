@@ -12,7 +12,8 @@ import time
 with tempfile.TemporaryDirectory(prefix="pointer-check-") as tmp:
     base = Path(tmp)
     env = dict(HOME=tmp, PATH=os.environ["PATH"], XDG_RUNTIME_DIR=tmp, TUX_SESSION_DIR=tmp,
-               APFELKERN_SHM_ONLY="1", QT_QPA_PLATFORM="offscreen")
+               FONTCONFIG_FILE=str(Path(__file__).resolve().with_name("fonts.conf")),
+               TUXINTOSH_SHM_ONLY="1", QT_QPA_PLATFORM="offscreen")
     server = subprocess.Popen([sys.argv[1], tmp], env=env)
     client = None
 
@@ -30,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix="pointer-check-") as tmp:
         wait(lambda: json.loads(window.read_bytes())["title"] == cmd)
 
     try:
-        wait(lambda: (base / "apfelkern-0").is_socket())
+        wait(lambda: (base / "tuxintosh-0").is_socket())
         client = subprocess.Popen([sys.argv[2], "pointer-lifecycle"], env=env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         window = base / "win-1.json"

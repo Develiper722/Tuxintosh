@@ -17,12 +17,12 @@ scripts/build-audio.sh
 mkdir -p graphics/{bin,lib} build/runtime/bin build/runtime/kernel build/metal/{bin,lib,kernel}
 graphics/build-lib.sh
 graphics/linux-host/build.sh
-install -m755 build/bin/apfelkern build/runtime/bin/apfelkern
+install -m755 build/bin/tuxintosh build/runtime/bin/tuxintosh
 install -m755 build/kernel/ikernel build/runtime/kernel/ikernel
 install -m755 build/kernel/ikernel build/metal/kernel/ikernel
 install -m755 build/host/fwprep build/runtime/bin/fwprep
-install -m755 build/guest-session/apfelkern-session build/runtime/bin/apfelkern-session
-install -m755 build/audio/apfelkern-audio build/metal/bin/apfelkern-audio
+install -m755 build/guest-session/tuxintosh-session build/runtime/bin/tuxintosh-session
+install -m755 build/audio/tuxintosh-audio build/metal/bin/tuxintosh-audio
 install -m755 graphics/linux-host/bin/gpu-host build/metal/bin/gpu-host
 install -m755 graphics/bin/reims-vgpu-compile build/metal/bin/reims-vgpu-compile
 install -m755 graphics/lib/libreims_vgpu.so build/metal/lib/libreims_vgpu.so

@@ -39,32 +39,37 @@ static NSString *pathSetting(id value) {
        strlen(path.fileSystemRepresentation)>PATH_MAX-48)return nil;
     return path;
 }
+// Read the original Info.plist fields only for previously installed wrappers.
+static id bridgeField(NSBundle *bundle, NSString *field) {
+    return [bundle objectForInfoDictionaryKey:[@"Tuxintosh" stringByAppendingString:field]]
+        ?: [bundle objectForInfoDictionaryKey:[@"Apfelkern" stringByAppendingString:field]];
+}
 static BOOL configure(NSBundle *bundle) {
     sessionWindows=[[bundle objectForInfoDictionaryKey:@"TuxintoshSessionWindows"] boolValue];
-    id surface=[bundle objectForInfoDictionaryKey:@"ApfelkernSurfaceDirectory"];
+    id surface=bridgeField(bundle, @"SurfaceDirectory");
     if(surface) {
         NSString *path=pathSetting(surface);
         if(!path)return NO;
         root=path;
     }
-    id requests=[bundle objectForInfoDictionaryKey:@"ApfelkernRequestDirectory"];
+    id requests=bridgeField(bundle, @"RequestDirectory");
     if(requests) {
         NSString *path=pathSetting(requests);
         if(!path)return NO;
         requestDir=path;
     }
-    portalID=[[bundle objectForInfoDictionaryKey:@"ApfelkernClientIndex"] unsignedIntValue];
-    left=[bundle objectForInfoDictionaryKey:@"ApfelkernLeft"];
-    top=[bundle objectForInfoDictionaryKey:@"ApfelkernTop"];
+    portalID=[bridgeField(bundle, @"ClientIndex") unsignedIntValue];
+    left=bridgeField(bundle, @"Left");
+    top=bridgeField(bundle, @"Top");
     for(id value in @[left ?: @0,top ?: @0]) {
         if(![value isKindOfClass:NSNumber.class] || !strchr("sSiIlLqQ",[(NSNumber *)value objCType][0]) ||
            [value doubleValue]<INT_MIN || [value doubleValue]>INT_MAX)return NO;
     }
-    NSNumber *front=[bundle objectForInfoDictionaryKey:@"ApfelkernForeground"];
-    NSNumber *back=[bundle objectForInfoDictionaryKey:@"ApfelkernBackground"];
+    NSNumber *front=bridgeField(bundle, @"Foreground");
+    NSNumber *back=bridgeField(bundle, @"Background");
     if((front && ![front isKindOfClass:NSNumber.class]) || (back && ![back isKindOfClass:NSNumber.class]))return NO;
     foreground=(!front || front.boolValue) && !back.boolValue;
-    fixedTitle=[bundle objectForInfoDictionaryKey:@"ApfelkernTitle"];
+    fixedTitle=bridgeField(bundle, @"Title");
     if(fixedTitle && ![fixedTitle isKindOfClass:NSString.class])return NO;
     if(!fixedTitle.length)fixedTitle=nil;
     return YES;
@@ -79,7 +84,7 @@ static void surfaceLog(const char *fmt, ...) {
     if(n>=(int)sizeof message)n=(int)sizeof message-1;
     fwrite(message,1,(size_t)n,stderr);
     if(portalID) {
-        snprintf(path,sizeof path,"/Users/darwin/Library/Logs/Apfelkern/LinuxApps/%u-surface.log",portalID);
+        snprintf(path,sizeof path,"/Users/darwin/Library/Logs/Tuxintosh/LinuxApps/%u-surface.log",portalID);
         int fd=open(path,O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC,0644);
         if(fd>=0) {
             ssize_t written=write(fd,message,(size_t)n);
@@ -601,7 +606,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     _shell=window;
     if(_popup)window.collectionBehavior=NSWindowCollectionBehaviorFullScreenAuxiliary;
     else window.collectionBehavior=NSWindowCollectionBehaviorFullScreenPrimary;
-    if([[NSBundle.mainBundle objectForInfoDictionaryKey:@"ApfelkernDark"] boolValue])
+    if([bridgeField(NSBundle.mainBundle, @"Dark") boolValue])
         _shell.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     _shell.opaque=(blur==0 && !_popup && !_clientFrame);
     _shell.backgroundColor=(blur>0?[NSColor colorWithCalibratedWhite:0.12 alpha:0.08]:NSColor.windowBackgroundColor);
@@ -641,7 +646,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 }
 - (void)apply:(NSDictionary *)d parent:(Surface *)owner {
     forceOpaque=[d[@"opaque"] boolValue] || (!_popup && !_subsurface &&
-        [[NSBundle.mainBundle objectForInfoDictionaryKey:@"ApfelkernOpaqueSurface"] boolValue]);
+        [bridgeField(NSBundle.mainBundle, @"OpaqueSurface") boolValue]);
     CGFloat scale=MAX(1,[d[@"scale"] integerValue]);
     crop=NSMakeRect([d[@"source_x"] doubleValue]*scale,[d[@"source_y"] doubleValue]*scale,
                     [d[@"source_width"] doubleValue]*scale,[d[@"source_height"] doubleValue]*scale);
@@ -1100,7 +1105,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         return;
     }
     if(now-launchTime>=60) {
-        [self fail:@"The Linux application did not open a window within 60 seconds. Check its log in /Users/darwin/Library/Logs/Apfelkern/LinuxApps."];
+        [self fail:@"The Linux application did not open a window within 60 seconds. Check its log in /Users/darwin/Library/Logs/Tuxintosh/LinuxApps."];
     }
 }
 - (void)showSplash {
@@ -1135,7 +1140,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(lostKeyWindow:)
         name:NSWindowDidResignKeyNotification object:nil];
     NSBundle *bundle=NSBundle.mainBundle;
-    blur=MIN(100,MAX(0,[[bundle objectForInfoDictionaryKey:@"ApfelkernBackgroundBlur"] intValue]));
+    blur=MIN(100,MAX(0,[bridgeField(bundle, @"BackgroundBlur") intValue]));
     name=[bundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"Linux Application";
     launchTime=[NSDate timeIntervalSinceReferenceDate];
     // Send the start request before AppKit, icon or Metal setup. The request is
@@ -1161,9 +1166,9 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         [app addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"q"];
     else
         [app addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
-    NSString *appID=[bundle objectForInfoDictionaryKey:@"ApfelkernAppID"];
+    NSString *appID=bridgeField(bundle, @"AppID");
     terminal=[name.lowercaseString isEqual:@"kitty"] || [appID.lowercaseString isEqual:@"kitty"] ||
-        [appID hasPrefix:@"file-"] || [[bundle objectForInfoDictionaryKey:@"ApfelkernTerminal"] boolValue];
+        [appID hasPrefix:@"file-"] || [bridgeField(bundle, @"Terminal") boolValue];
     NSMenu *edit=[[NSMenu alloc] initWithTitle:@"Edit"];
     [main addItemWithTitle:@"Edit" action:NULL keyEquivalent:@""].submenu=edit;
     NSEventModifierFlags flags=NSEventModifierFlagCommand|(terminal?NSEventModifierFlagShift:0);

@@ -76,7 +76,9 @@ The app opens on the monitor under the pointer where possible. If it cannot read
 Close Tuxintosh first. Run these commands from the repository root. The extraction script retrieves the pinned upstream graphics bundle and checks its hashes before installation.
 
 ```sh
-root="$HOME/.local/share/Apfelkern/root"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+root="$data/Tuxintosh/root"
+if [ ! -d "$root" ] && [ -d "$data/Apfelkern/root" ]; then root="$data/Apfelkern/root"; fi
 python3 graphics/guest/extract_guest.py
 build/host/fwprep metal -root "$root" -bundle graphics/guest/reims-graphics.bundle
 build/host/fwprep audio -root "$root" -driver build/guest-audio-mac/ApfelkernAudio.driver
@@ -85,8 +87,16 @@ build/host/fwprep audio -root "$root" -driver build/guest-audio-mac/ApfelkernAud
 When upgrading a guest created by an older Tuxintosh build, also update the bundled login helper while the desktop is closed.
 
 ```sh
-build/host/fwprep host-session -root "$root" -session build/guest-session/apfelkern-session
+build/host/fwprep host-session -root "$root" -session build/guest-session/tuxintosh-session
 ```
+
+### Upgrading an existing installation
+
+The window, setup assistant and session use the Tuxintosh name. The About pane identifies the machine as **Tuxintosh PC**. A custom computer name stays unchanged. A new installation uses `$XDG_DATA_HOME/Tuxintosh` or `~/.local/share/Tuxintosh`. Run the installation commands in one shell so the selected root stays the same.
+
+If setup finds an earlier installation, it reuses the existing system and lock directory. Leave that directory in place. Setup imports saved display preferences when no new settings exist. The desktop installer checks the earlier disk image opener before replacing it. Existing Dock pins, audio device IDs and disk image metadata remain compatible. Original firmware paths, service identifiers and upstream attribution can still contain the earlier name.
+
+Keep a copy of the prior build and back up the guest before upgrading. Never run two versions against the same guest at once.
 
 ### 3. Add Linux apps, Finder and Spotlight
 
@@ -95,7 +105,7 @@ Read the [dependencies and file access notes](desktop/README.md) first. Keep the
 ```sh
 export MACSDK=/absolute/path/to/MacOSX.sdk
 ./scripts/build-desktop.sh
-./desktop/guest/install.py --root "$HOME/.local/share/Apfelkern/root" \
+./desktop/guest/install.py --root "$root" \
     --driver "$PWD/build/metal/driver"
 ```
 
@@ -112,7 +122,7 @@ The clipboard setting shares text, HTML, RTF, images and local file selections b
 After installing the desktop helpers, close the guest and run the following command to restore five Apple service registrations from the installed Intel firmware.
 
 ```sh
-build/host/fwprep intel-cloud-jobs -root "$HOME/.local/share/Apfelkern/root" -apply
+build/host/fwprep intel-cloud-jobs -root "$root" -apply
 ```
 
 Keep the adjacent `root.icloud-backup` directory. To undo this step, close the guest and repeat the command with `-rollback` in place of `-apply`. The [desktop helper](desktop/guest/README.md#apple-account-support) registers five other services on demand, including two catalog services on the reviewed Intel Tahoe build. The launcher temporarily restores seven event subscriptions for matching firmware and reverses the changes after shutdown.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: install the Intel Metal driver in a stopped macOS root.
+// Tuxintosh: install the Intel Metal driver in a stopped macOS root.
 package main
 
 import (

@@ -31,7 +31,8 @@ def receive(fd,kind,expected):
 def trial(kind,mime):
     with tempfile.TemporaryDirectory(prefix='clip-lab-') as tmp:
         rt=Path(tmp)
-        env=dict(PATH=os.environ['PATH'],HOME=tmp,XDG_RUNTIME_DIR=tmp,APFELKERN_SHM_ONLY='1',
+        env=dict(PATH=os.environ['PATH'],HOME=tmp,XDG_RUNTIME_DIR=tmp,TUXINTOSH_SHM_ONLY='1',
+                 FONTCONFIG_FILE=str(Path(__file__).resolve().with_name("fonts.conf")),
                  TUX_SESSION_DIR=tmp,__GL_SHADER_DISK_CACHE='0',TUX_MAC_ROOT=tmp+'/guest',TUX_LINUX_MOUNT=tmp+'/mount',
                  TUX_TEST_CLIP_MIME=mime)
         (rt/'guest/Users/Shared').mkdir(parents=True)
@@ -57,7 +58,7 @@ def trial(kind,mime):
                 time.sleep(.01)
             raise TimeoutError("no focused app response")
         try:
-            wait(lambda:(rt/'apfelkern-0').is_socket())
+            wait(lambda:(rt/'tuxintosh-0').is_socket())
             client=subprocess.Popen([sys.argv[2]],env=env,cwd=rt,stdout=subprocess.DEVNULL)
             wait(lambda:all((rt/f'win-{n}.json').is_file() for n in (1,2)))
             with (rt/'input/events').open('wb',buffering=0) as ipc:

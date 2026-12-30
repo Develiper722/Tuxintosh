@@ -94,7 +94,7 @@ constexpr uint32_t kRecordMagic = 0x56444749;
 
 // Set before the first fork, and so the same in every process.
 bool g_present = false;
-bool g_glass = false;  // Apfelkern: requested Intel display pipe.
+bool g_glass = false;  // Tuxintosh: requested Intel display pipe.
 // The programs that find no accelerator (--gpu-not), set before the first fork.
 constexpr int kMaxKept = 16;
 char g_kept[kMaxKept][64];
@@ -198,7 +198,7 @@ std::string g_host;
 // flight, kept for the next. A fork's child has none of its parent's.
 std::mutex g_plain_lock;
 std::vector<int> g_plain;
-// Apfelkern: anonymous readback requests that missed a display deadline.
+// Tuxintosh: anonymous readback requests that missed a display deadline.
 // Never reuse them or mistake a late acknowledgement for the next frame.
 // Leave the host its peer until the in-flight download retires normally.
 struct ScanoutLease {
@@ -222,7 +222,7 @@ int g_plain_pid = 0;
 std::mutex g_ram_lock;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
-// Apfelkern: as in iDroid's gpu.cpp (0318f3a), keep the backing above
+// Tuxintosh: as in iDroid's gpu.cpp (0318f3a), keep the backing above
 // posix_spawn's CLOEXEC_DEFAULT sweep. With a low RLIMIT_NOFILE it can
 // still be a low descriptor; file actions can close it and reuse its number.
 constexpr int kPrivateFd = 2000;
@@ -257,7 +257,7 @@ uint32_t g_generation = 0;        // bumped at the client's end: a connection of
 std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
-// Apfelkern: a full local listen backlog must not stall the panel thread.
+// Tuxintosh: a full local listen backlog must not stall the panel thread.
 int dial(bool bounded = false) {
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | (bounded ? SOCK_NONBLOCK : 0), 0);
   if (fd < 0) return -1;
@@ -275,7 +275,7 @@ int dial(bool bounded = false) {
   return fd;
 }
 
-// Apfelkern: only anonymous surface operations have a transport deadline.
+// Tuxintosh: only anonymous surface operations have a transport deadline.
 // Use one absolute time for all waits so signals cannot keep the worker asleep.
 using PacketClock = std::chrono::steady_clock;
 bool wait_packet(int fd, PacketClock::time_point deadline) {
@@ -301,7 +301,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   msg.msg_iov = out;
   msg.msg_iovlen = rq.struct_in_size ? 2 : 1;
   ssize_t n;
-  // Apfelkern: surface_ram() can hold the IOSurface map lock. Its metadata
+  // Tuxintosh: surface_ram() can hold the IOSurface map lock. Its metadata
   // request requires no GPU work, and callers can retry a failed lookup.
   const bool ram = rq.op == gpulink::kSurfaceRam;
   PacketClock::time_point deadline{};
@@ -578,11 +578,11 @@ bool use_host(const char* socket_path) {
 }
 
 bool present() { return g_present; }
-// Apfelkern: allow the display pipe only when the Vulkan host is online.
+// Tuxintosh: allow the display pipe only when the Vulkan host is online.
 void enable_glass() { g_glass = g_present && !g_host.empty(); }
 bool glass() { return g_glass; }
 
-// Apfelkern: Reims RgfxDeviceInfo v3 (reims_graphics_wire.h). The Vulkan
+// Tuxintosh: Reims RgfxDeviceInfo v3 (reims_graphics_wire.h). The Vulkan
 // provider fills sizes[0] with device-local heap bytes on discrete GPUs.
 // On unified GPUs this is a working-set budget, not dedicated video RAM.
 std::string display_model(uint32_t& vram_mib) {
@@ -608,7 +608,7 @@ std::string display_model(uint32_t& vram_mib) {
   return std::string(name, used);
 }
 bool compositor() {
-  // Apfelkern: the display pipe belongs to the system compositor.
+  // Tuxintosh: the display pipe belongs to the system compositor.
   const char* base = strrchr(g_exe_path, '/');
   return g_glass && base && !strcmp(base + 1, "WindowServer");
 }
@@ -678,7 +678,7 @@ void reset_after_fork() {
   new (&g_lock) std::mutex();
   new (&g_plain_lock) std::mutex();
   new (&g_ram_lock) std::mutex();
-  // Apfelkern: this runs before spawn file actions. Do not defer closing
+  // Tuxintosh: this runs before spawn file actions. Do not defer closing
   // these sockets until their low numbers might belong to the new image.
   for (int fd : g_plain) ::close(fd);
   g_plain.clear();
@@ -906,7 +906,7 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
 }
 
 namespace {
-// Apfelkern: these two anonymous requests carry no structures or file
+// Tuxintosh: these two anonymous requests carry no structures or file
 // descriptors. Keep every attached client, including its completion wait,
 // on the original blocking exchange. No retry after uncertain submission.
 int32_t bounded_surface_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in,
@@ -1009,7 +1009,7 @@ int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, int timeout
 bool surface_ram(int* fd, uint64_t* size) {
   if (g_host.empty()) return false;
   std::lock_guard<std::mutex> hold(g_ram_lock);
-  // Apfelkern: never mmap or punch holes through a borrowed descriptor.
+  // Tuxintosh: never mmap or punch holes through a borrowed descriptor.
   // Pin the file before checking its identity. A file action that replaces
   // the cache slot cannot redirect the operation to another file.
   for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1059,7 +1059,7 @@ bool surface_ram(int* fd, uint64_t* size) {
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
 
-// Apfelkern: the pipe accepts two pending transactions and waits up to
+// Tuxintosh: the pipe accepts two pending transactions and waits up to
 // five seconds for progress. Keep a missed readback below that limit.
 bool scanout_read(uint32_t id, unsigned head) {
   const int32_t result = any_call(gpulink::kSurfaceLock, {id, 1, 1}, 1000, head);
@@ -1074,7 +1074,7 @@ bool scanout_read(uint32_t id, unsigned head) {
 // The host itself waits three seconds. On transport loss, the existing
 // IOSurface retirement path quarantines the pages instead of reusing them.
 bool surface_gone(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id}, 3500) == 0; }
-// Apfelkern: the host only queries ownership. A missed response leaves the
+// Tuxintosh: the host only queries ownership. A missed response leaves the
 // slot quarantined, so a later allocator can safely ask again.
 bool surface_retired(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id, 1}, 2) == 0; }
 

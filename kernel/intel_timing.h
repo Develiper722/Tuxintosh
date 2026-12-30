@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: apply the selected Intel mode in memory only. These are the
+// Tuxintosh: apply the selected Intel mode in memory only. These are the
 // registry keys and VESA EDID 1.4 fields prepared by fwprep/intel_registry.go.
 // The virtual display has one timing. The Linux physical mode is independent.
 void intel_mode(uint32_t w, uint32_t h, uint32_t hz) {
@@ -16,10 +16,10 @@ void intel_mode(uint32_t w, uint32_t h, uint32_t hz) {
   if (!dclock || dclock > 65535) return;
   uint32_t mm_w = 530, mm_h = (530u * h + w / 2) / w;
 #ifdef __x86_64__
-  const bool physical = apfelkern::pc::width_mm && apfelkern::pc::height_mm;
+  const bool physical = tuxintosh::pc::width_mm && tuxintosh::pc::height_mm;
   if (physical) {
-    mm_w = apfelkern::pc::width_mm;
-    mm_h = apfelkern::pc::height_mm;
+    mm_w = tuxintosh::pc::width_mm;
+    mm_h = tuxintosh::pc::height_mm;
   }
 #else
   constexpr bool physical = false;
@@ -35,16 +35,16 @@ void intel_mode(uint32_t w, uint32_t h, uint32_t hz) {
     set_prop(fb.props, "IOFBCurrentPixelClock", make_num(clock));
     for (int connector : fb.children) {
       for (int display : g_nodes[connector].children) {
-        // Apfelkern: keep IOGraphicsTypes.h's millimeter properties and
+        // Tuxintosh: keep IOGraphicsTypes.h's millimeter properties and
         // both EDIDs consistent with the framebuffer's mode information.
         if (physical && conforms(g_nodes[display], "IODisplay")) {
           set_prop(g_nodes[display].props, "DisplayHorizontalImageSize", make_num(mm_w, 32));
           set_prop(g_nodes[display].props, "DisplayVerticalImageSize", make_num(mm_h, 32));
         }
 #ifdef __x86_64__
-        // Apfelkern: identify the selected external panel. Retain only one
+        // Tuxintosh: identify the selected external panel. Retain only one
         // synthetic timing and do not expose a physical monitor serial.
-        using namespace apfelkern::pc;
+        using namespace tuxintosh::pc;
         if (screen_name[0] && conforms(g_nodes[display], "IODisplay")) {
           Value& props = g_nodes[display].props;
           set_prop(props, "DisplayVendorID", make_num(vendor_id, 32));

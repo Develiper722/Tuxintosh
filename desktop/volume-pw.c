@@ -225,6 +225,7 @@ static void node_info(void *data,const struct pw_node_info *info){
         !spa_atob(prop(d,"node.virtual")) &&
         !*prop(d,"node.link-group") && !*prop(d,"loopback.name") &&
         !strstr(name,"loopback") && strcmp(binary,"pw-loopback") &&
+        strcmp(binary,"tuxintosh-audio") && strcmp(binary,"tuxintosh") &&
         strcmp(binary,"apfelkern-audio") && strcmp(binary,"apfelkern");
     copy_token(s->token,d);
     s->pid=number(prop(d,"application.process.id"));

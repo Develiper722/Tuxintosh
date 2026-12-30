@@ -59,7 +59,7 @@ read -r -a qtflags <<<"$(pkg-config --cflags "${qt[@]}")"
 read -r -a qtlibs <<<"$(pkg-config --libs "${qt[@]}")"
 "$cxx" "${common[@]}" "${private[@]}" "${qtflags[@]}" -I"$obj" \
     "$src/wayland/compositor.cpp" "$obj"/{dmabuf-protocol,relative-pointer,pointer-constraints,xdg-activation}.o \
-    -o "$stage/apfelkern-wayland" "${qtlibs[@]}"
+    -o "$stage/tuxintosh-wayland" "${qtlibs[@]}"
 
 read -r -a gpuflags <<<"$(pkg-config --cflags libdrm vulkan)"
 read -r -a gpulibs <<<"$(pkg-config --libs vulkan)"
@@ -98,9 +98,9 @@ cargo build --locked --release --manifest-path "$satellite/Cargo.toml" \
     --bin xwayland-satellite --target-dir "$cache/target"
 
 install -d "$out"
-install -m755 "$stage"/{apfelkern-wayland,linux-portal-broker,libportal_layer.so,SurfaceHost} \
+install -m755 "$stage"/{tuxintosh-wayland,linux-portal-broker,libportal_layer.so,SurfaceHost} \
     "$cache/target/release/xwayland-satellite" "$out/"
-install -m644 "$src/layer/VK_LAYER_APFELKERN_portal.json" "$out/"
+install -m644 "$src/layer/VK_LAYER_TUXINTOSH_portal.json" "$out/"
 install -m644 "$satellite/LICENSE" "$out/xwayland-satellite.LICENSE"
 
 # Optional and loaded only by bridged Serein. Never install into GStreamer's

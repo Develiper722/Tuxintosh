@@ -24,7 +24,7 @@ inline std::optional<PortalDevice> portalDevice(VkPhysicalDevice device) {
     if (info.properties.vendorID != 0x10de || !drm.hasRender)
         return std::nullopt;
     const dev_t render = makedev(drm.renderMajor, drm.renderMinor);
-    if (const char *path = std::getenv("APFELKERN_RENDER_NODE"); path && *path) {
+    if (const char *path = std::getenv("TUXINTOSH_RENDER_NODE"); path && *path) {
         struct stat st{};
         if (stat(path, &st) || !S_ISCHR(st.st_mode) || st.st_rdev != render)
             return std::nullopt;

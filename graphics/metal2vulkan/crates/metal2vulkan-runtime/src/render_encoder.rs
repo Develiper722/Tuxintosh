@@ -506,7 +506,7 @@ impl Facts {
         self.levels = false;
         for &(_, table, value) in &draws.fields {
             match value {
-                // Apfelkern: a live dynamic fetch supplies a stride field. An indirect command
+                // Tuxintosh: a live dynamic fetch supplies a stride field. An indirect command
                 // supplies its own buffers. Individual out-of-bounds loads still read zero.
                 FieldValue::VertexStride(slot) if !executes => {
                     tables[table].vertex_binding(slot)?;

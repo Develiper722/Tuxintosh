@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Apfelkern with a private Reims Vulkan service for the Intel Metal driver."""
+"""Tuxintosh with a private Reims Vulkan service for the Intel Metal driver."""
 import argparse
 import ctypes as c
 import re
@@ -22,14 +22,36 @@ import time
 
 PROJECT = Path(__file__).resolve().parents[1]
 HERE = PROJECT / "build/metal"
-APP = HERE.parent / "runtime" / "bin" / "apfelkern"
+APP = HERE.parent / "runtime" / "bin" / "tuxintosh"
 KERNEL = HERE / "kernel" / "ikernel"
 DUAL_KERNEL = KERNEL.with_name("ikernel-dual")
 DUAL_LOGIN = KERNEL.with_name("loginwindow-dual")
-DEFAULT_ROOT = Path.home() / ".local/share/Apfelkern/root"
+
+
+# Reuse the prepared system and its lock in place, including the default
+# path used by older launchers that ignored XDG_DATA_HOME. Never symlink
+# a guest root (fwprep and the desktop installer require real directories).
+def installation_root():
+    default = Path.home() / ".local/share"
+    data = Path(os.environ.get("XDG_DATA_HOME") or default)
+    if not data.is_absolute():
+        data = default
+    current, previous = data / "Tuxintosh", data / "Apfelkern"
+    # Match shell/main.cpp: never let an interrupted download hide a working Mac.
+    for item in ("root/sbin/launchd", "InstallAssistant.pkg", "InstallAssistant.pkg.part"):
+        for folder in (current, previous, default / "Apfelkern"):
+            if (folder / item).is_file():
+                return folder / "root"
+    return current / "root"
+
+
+DEFAULT_ROOT = installation_root()
 BUNDLE = "reims-graphics.bundle"
 ICD = "/usr/share/vulkan/icd.d/nvidia_icd.json"
-STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "apfelkern-metal"
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+LEGACY_STATE = STATE_HOME / "apfelkern-metal"
+STATE = (LEGACY_STATE if LEGACY_STATE.is_dir() or DEFAULT_ROOT.parent.name == "Apfelkern"
+         else STATE_HOME / "tuxintosh-metal")
 SCRATCH = STATE / "boot"
 # The shared Vulkan device faulted during ChatGPT startup after login.
 # Keep the desktop, ChatGPT's native window and Brave accelerated. This
@@ -42,7 +64,7 @@ SURFACE_MB = 1024
 def note(msg):
     # An interrupted launcher may no longer have a live output pipe.
     with contextlib.suppress(OSError):
-        print("Apfelkern:", msg, file=sys.stderr, flush=True)
+        print("Tuxintosh:", msg, file=sys.stderr, flush=True)
 
 def log_host(pipe, ready, path, addr):
     # Keep app names and driver diagnostics private, and bound disk usage even on errors.
@@ -98,12 +120,16 @@ class SpeakerClient:
         self.watcher.join()
 
 
+def default_pages():
+    return os.getenv("TUXINTOSH_DEFAULT_PAGES", os.getenv("APFELKERN_DEFAULT_PAGES")) == "1"
+
+
 @contextlib.contextmanager
 def gpu_page_policy():
     # Called by the single-threaded worker before it starts the log reader.
     # Do not override an existing stricter or except-advised kernel policy.
     changed = False
-    if os.environ.get("APFELKERN_DEFAULT_PAGES") != "1" and os.environ.get("TUX_GPU_DEFAULT_PAGES") != "1":
+    if not default_pages() and os.environ.get("TUX_GPU_DEFAULT_PAGES") != "1":
         try:
             prctl = c.CDLL(None, use_errno=True).prctl
             if prctl(42, 0, 0, 0, 0) == 0:  # PR_GET_THP_DISABLE
@@ -129,12 +155,12 @@ def begin_gpu(addr, verbose, portal_dir=None):
         env.setdefault("MALLOC_MMAP_THRESHOLD_", "262144")
     if portal_dir is not None:
         env.update(VK_LAYER_PATH=str(HERE / "bin/linux-portal"),
-                   VK_INSTANCE_LAYERS="VK_LAYER_APFELKERN_portal",
-                   APFELKERN_PORTAL_LAYER="1",
-                   APFELKERN_PORTAL_DIRECT=os.environ.get("TUX_DIRECT","1"),
-                   APFELKERN_PORTAL_DIR=str(portal_dir))
+                   VK_INSTANCE_LAYERS="VK_LAYER_TUXINTOSH_portal",
+                   TUXINTOSH_PORTAL_LAYER="1",
+                   TUXINTOSH_PORTAL_DIRECT=os.environ.get("TUX_DIRECT","1"),
+                   TUXINTOSH_PORTAL_DIR=str(portal_dir))
         if verbose:
-            env["APFELKERN_PORTAL_TRACE"] = "1"
+            env["TUXINTOSH_PORTAL_TRACE"] = "1"
     for name in ("DRI_PRIME", "MESA_VK_DEVICE_SELECT", "VK_LOADER_DEVICE_SELECT"):
         env.pop(name, None)
     cmd = [HERE / "bin/gpu-host", *(["-v"] if verbose else []), "--surface-ram", str(SURFACE_MB), addr]
@@ -223,10 +249,13 @@ def launch_monitor(drm=Path("/sys/class/drm")):
 def already_running(packages, root, proc=Path("/proc")):
     # A released lock alone does not prove the previous window and its
     # processes are gone. Older builds can share the same Mac and scratch.
-    owned = {HERE.parent, packages / "Apfelkern"}
-    owned.update(packages.glob("Apfelkern-*"))
+    owned = {HERE.parent}
+    for name in ("Tuxintosh", "Apfelkern"):
+        owned.add(packages / name)
+        owned.update(packages.glob(name + "-*"))
     binaries = {str(p / f) for p in owned for f in
-                ("runtime/bin/apfelkern", "metal/kernel/ikernel", "metal/kernel/ikernel-dual",
+                ("runtime/bin/tuxintosh", "runtime/bin/apfelkern",
+                 "metal/kernel/ikernel", "metal/kernel/ikernel-dual",
                  "runtime/kernel/ikernel")}
     system = os.fsencode(root.resolve() / "System") + b"/"
     for item in proc.iterdir():
@@ -463,8 +492,17 @@ def main():
         note("The desktop is already running.")
         return 1
     if already_running(HERE.parents[1], DEFAULT_ROOT):
-        note("Close the existing Apfelkern session before changing graphics mode.")
+        note("Close the existing Tuxintosh session before changing graphics mode.")
         return 1
+    # The same lock covers setup and both session profiles. Leave custom names alone.
+    helper = HERE / "bin/fwprep"
+    prefs = DEFAULT_ROOT / "Library/Preferences/SystemConfiguration/preferences.plist"
+    if helper.is_file() and prefs.is_file():
+        try:
+            subprocess.run([helper, "host-name", "-root", DEFAULT_ROOT, "-migrate-default"],
+                           timeout=5, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            note("Computer name migration skipped. Existing preferences retained.")
     return supervise(args, monitor, lock)
 
 
@@ -528,10 +566,11 @@ def run_desktop(args, monitor, lock, previous):
     env = dict(os.environ, QT_QPA_PLATFORM=platform)
     for key in ("TUX_DUAL_DISPLAY","TUX_CAPTURE_PIPE","TUX_MAC_ROOT","TUX_LINUX_MOUNT","TUX_BRIDGE_DIR"):
         env.pop(key, None)
+    env.pop("APFELKERN_SOFTWARE", None)
     if args.software:
-        env["APFELKERN_SOFTWARE"] = "1"
+        env["TUXINTOSH_SOFTWARE"] = "1"
     else:
-        env.pop("APFELKERN_SOFTWARE", None)
+        env.pop("TUXINTOSH_SOFTWARE", None)
         env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
     cmd = [APP, "--scratch", SCRATCH, "--shutdown-on-close",
            "--panel", args.size, "--refresh", str(args.rate)]
@@ -569,7 +608,7 @@ def run_desktop(args, monitor, lock, previous):
             try:
                 portals = STATE / ("portals-" + secrets.token_hex(6))
                 if len(os.fsencode(portals / "2147483647.sock.out")) > 107:
-                    portals = Path("/tmp") / f"apfelkern-portals-{os.getuid()}-{secrets.token_hex(6)}"
+                    portals = Path("/tmp") / f"tuxintosh-portals-{os.getuid()}-{secrets.token_hex(6)}"
                 portals.mkdir(mode=0o700, parents=True)
                 portals.chmod(0o700)
                 portal_dir = portals
@@ -589,7 +628,7 @@ def run_desktop(args, monitor, lock, previous):
                     shutil.rmtree(portal_dir, ignore_errors=True)
                     portal_dir = None
         if not (args.display_only or args.software):
-            addr = "@apfelkern-" + secrets.token_hex(16)
+            addr = "@tuxintosh-" + secrets.token_hex(16)
             try:
                 if not Path(ICD).is_file():
                     raise RuntimeError("NVIDIA Vulkan driver unavailable")
@@ -603,7 +642,7 @@ def run_desktop(args, monitor, lock, previous):
                 cmd.extend(["--root", DEFAULT_ROOT, "--kernel", kernel, "--kernel-arg=--gpu", "--kernel-arg=" + addr])
                 cmd.extend(mac_heap_defaults())
                 try:
-                    # Apfelkern: keep the Intel compatibility identifier intact.
+                    # Tuxintosh: keep the Intel compatibility identifier intact.
                     # Supply the native inventory to the matching Metal kernel.
                     pc = runpy.run_path(str(HERE / "bin/pc-inventory.py"))
                     randr_name = monitor if platform != "wayland" else None
@@ -657,14 +696,14 @@ def run_desktop(args, monitor, lock, previous):
             # Keep safe mode on the same installation even when Qt has no
             # saved root. First-run app setup can still choose a location.
             cmd.extend(["--root", DEFAULT_ROOT, "--kernel", kernel])
-        player = HERE / "bin/apfelkern-audio"
+        player = HERE / "bin/tuxintosh-audio"
         if player.is_file() and host is not None:
             try:
                 # Both ends share a fresh private directory, never a network port.
                 base = os.environ.get("XDG_RUNTIME_DIR")
                 if not base or not os.path.isabs(base) or len(os.fsencode(base)) > 65:
                     base = "/tmp"
-                speaker_dir = tempfile.TemporaryDirectory(prefix="apfelkern-", dir=base)
+                speaker_dir = tempfile.TemporaryDirectory(prefix="tuxintosh-", dir=base)
                 socket_path = os.path.join(speaker_dir.name, "speaker")
                 cmd.extend(["--kernel-arg=--speaker-socket", "--kernel-arg=" + socket_path])
                 audio = SpeakerClient(player, socket_path)
@@ -716,7 +755,7 @@ def run_desktop(args, monitor, lock, previous):
                 note(f"Disk image support unavailable: {exc}")
         # The Qt child and forked Mac processes inherit this process-local policy.
         # The GPU host was configured independently. Leave fallback modes alone.
-        if host is not None and os.environ.get("APFELKERN_DEFAULT_PAGES") != "1":
+        if host is not None and not default_pages():
             try:
                 libc = c.CDLL(None, use_errno=True)
                 if libc.prctl(41, 1, 0, 0, 0) or libc.prctl(42, 0, 0, 0, 0) != 1:

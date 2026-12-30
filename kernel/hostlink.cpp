@@ -2,7 +2,7 @@
 
 #include "signals.h"
 #include "hostlink.h"
-// Apfelkern: optional BGRX updates on the desktop panel link.
+// Tuxintosh: optional BGRX updates on the desktop panel link.
 #include "../link/panel_link.h"
 #include "panel_damage.h"
 #include "panel_transport.h"
@@ -50,10 +50,10 @@ namespace idroid::hostlink {
 static pid_t g_audio_owner = 0;  // the process that opened the speaker (audiomxd)
 int g_port = kDefaultPort;
 bool g_dual_panel = false;
-bool g_unpaced = false;  // Apfelkern: optional throughput measurements.
-int g_refresh_hz = kPanelDefaultHz;  // Apfelkern: shared with the shell.
+bool g_unpaced = false;  // Tuxintosh: optional throughput measurements.
+int g_refresh_hz = kPanelDefaultHz;  // Tuxintosh: shared with the shell.
 
-// Apfelkern: copied before the first guest program. No truncation or
+// Tuxintosh: copied before the first guest program. No truncation or
 // fallback to a TCP listener when the caller requested a private endpoint.
 static sockaddr_un g_speaker_address{};
 bool set_speaker_socket(const char* path) {
@@ -65,7 +65,7 @@ bool set_speaker_socket(const char* path) {
   return true;
 }
 
-// Apfelkern: an absolute deadline avoids adding each sleep's overshoot to
+// Tuxintosh: an absolute deadline avoids adding each sleep's overshoot to
 // every subsequent frame. A signal does not move the deadline.
 void PanelPacer::wait(int hz) {
   timespec ts{};
@@ -84,7 +84,7 @@ constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
-constexpr uint32_t kPointerMagic = 0x52504449;  // 'IDPR' (Apfelkern): x, y (floats, 0..1), buttons
+constexpr uint32_t kPointerMagic = 0x52504449;  // 'IDPR' (Tuxintosh): x, y (floats, 0..1), buttons
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
@@ -106,8 +106,8 @@ struct PanelClient {
   std::atomic<uint32_t> right_epoch{0};
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
-  bool relative_query = false;  // Apfelkern: reply from the sender thread, between frames
-  bool bgrx = false;  // Apfelkern: this connection requested native updates (under g_lock)
+  bool relative_query = false;  // Tuxintosh: reply from the sender thread, between frames
+  bool bgrx = false;  // Tuxintosh: this connection requested native updates (under g_lock)
   bool dual = false;  // Only negotiated clients receive the right display.
 };
 std::atomic<InputSink> g_sink{nullptr};
@@ -207,7 +207,7 @@ void* touch_main(void* arg) {
       continue;
 #ifdef __x86_64__
     } else if (magic == kPanelBgrx) {
-      // Apfelkern: wake this sender even if the screen has not changed since its RGBA frame.
+      // Tuxintosh: wake this sender even if the screen has not changed since its RGBA frame.
       if (!w[0] && w[1] == kPanelRelative && !w[2] && !w[3]) {
         pthread_mutex_lock(&g_lock);
         client->relative_query = true;
@@ -243,7 +243,7 @@ void* touch_main(void* arg) {
   return nullptr;
 }
 
-// Apfelkern: the caller holds the scanout for either path. The original RGBA path
+// Tuxintosh: the caller holds the scanout for either path. The original RGBA path
 // remains available to older clients and for floating-point scanouts.
 uint64_t scan(const Picture& p, std::vector<uint8_t>* out) {
   out->resize(static_cast<size_t>(p.width) * p.height * 4);
@@ -458,9 +458,9 @@ void* serve_client(void* arg) {
       sent_power = g_power;
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
-      hdr[2] = static_cast<uint32_t>(panelRefreshHz());  // Apfelkern: guest timing.
+      hdr[2] = static_cast<uint32_t>(panelRefreshHz());  // Tuxintosh: guest timing.
 #ifdef __x86_64__
-      hdr[3] = kPanelBgrx;  // Apfelkern: an offer only. A silent client still gets IDFB.
+      hdr[3] = kPanelBgrx;  // Tuxintosh: an offer only. A silent client still gets IDFB.
 #endif
     } else if (relative_reply) {
       client.relative_query = false;
@@ -750,7 +750,7 @@ int listen_unix(const char* path, const char* name) {
 
 constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 
-// Apfelkern: the launcher creates a private per-boot directory. A driver
+// Tuxintosh: the launcher creates a private per-boot directory. A driver
 // service may restart in that same boot, leaving a stale socket. Never
 // remove a non-socket, a different user's node or an active listener.
 struct SpeakerSocket {
@@ -765,7 +765,7 @@ struct SpeakerSocket {
            current.st_dev == original.st_dev && current.st_ino == original.st_ino;
   }
 
-  // Apfelkern: release even a partially initialized endpoint before retrying.
+  // Tuxintosh: release even a partially initialized endpoint before retrying.
   // Drop the lock after cleanup, including when a fork inherited the dir fd.
   void reset() {
     if (dir < 0) return;
@@ -814,7 +814,7 @@ struct SpeakerSocket {
 void* audio_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   int ls = -1;
-  // Apfelkern: use only the selected transport.
+  // Tuxintosh: use only the selected transport.
   const bool local = g_speaker_address.sun_family == AF_UNIX;
   SpeakerSocket endpoint;
   if (!local && g_port > 0 && g_port < 65535) {
@@ -825,7 +825,7 @@ void* audio_main(void* arg) {
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_port = htons(static_cast<uint16_t>(g_port + 1));
-    // Apfelkern: the desktop audio player is local, even if the user has
+    // Tuxintosh: the desktop audio player is local, even if the user has
     // explicitly allowed a remote panel. Never expose the mix on the LAN.
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
@@ -847,7 +847,7 @@ void* audio_main(void* arg) {
     client = -1;
     out.clear();
   };
-  // Apfelkern: a new HAL may open the device before the previous one has
+  // Tuxintosh: a new HAL may open the device before the previous one has
   // released the socket. Keep draining cycles and retain the format while
   // waiting. A monotonic deadline works even if the HAL never goes idle.
   auto now_ms = []() -> uint64_t {
@@ -911,7 +911,7 @@ void* audio_main(void* arg) {
       ssize_t r = recv(client, &byte, 1, MSG_DONTWAIT);
       if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) drop_client();
     }
-    // Apfelkern: rebuild just the failed listener. A connected client can
+    // Tuxintosh: rebuild just the failed listener. A connected client can
     // continue receiving the stream, as can the next one after rebind.
     if (local && (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
       if (!(fds[1].revents & POLLNVAL)) close(ls);
@@ -921,7 +921,7 @@ void* audio_main(void* arg) {
     } else if (fds[1].revents & POLLIN) {
       int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
       if (fd >= 0 && local) {
-        // Apfelkern: the launcher and audio server share the same Linux UID.
+        // Tuxintosh: the launcher and audio server share the same Linux UID.
         ucred cred{};
         socklen_t size = sizeof cred;
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) != 0 ||
