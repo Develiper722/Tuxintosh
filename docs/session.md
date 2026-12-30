@@ -35,7 +35,7 @@ Repeat after rebuilding the helper. Remove those two copies to use the installed
 
 ## Monitor selection
 
-Each time the login controller starts macOS, it reads active outputs from its own compositor. It allows about a second for a second display to appear and chooses the leftmost compatible output first. With exactly two unmirrored, unrotated displays at scale 1 and equal pixel dimensions, it arranges them side by side. It waits for two matching reports of their positions, sizes and refresh rates before enabling both guest displays. Both physical displays stay on their preferred modes.
+Each time the login controller starts macOS, it reads active outputs from its own compositor. It allows about a second for a second display to appear and chooses the leftmost compatible output first. With exactly two unmirrored, unrotated displays at scale 1 and equal pixel dimensions, it arranges them side by side. It waits for two matching reports of their positions, sizes and refresh rates before enabling both guest displays. Both physical displays stay on their preferred modes. For one screen, the controller also checks the size and refresh rate twice after applying the preferred mode. If a second screen appears during this check, it stays out of the current Mac boot. The next boot checks both screens again.
 
 The guest uses the detected size from 320 through 4095 pixels on each axis. The virtual refresh rate rounds to whole hertz and uses the lower rate for a pair. The virtual display clock can cap it below the physical rate, including a ceiling of 300 Hz. With missing or incompatible reports, extra outputs, a missing dual build or failed alignment, the controller requests one guest display. If no supported mode is available it requests 1920×1080 at 60 Hz.
 

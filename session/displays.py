@@ -175,6 +175,18 @@ class Layout:
             # A transient alignment failure only affects this guest boot.
             self.log("Could not confirm dual layout, retrying on next boot")
             self._default_layout()
-            selected = select_outputs(self.outputs(), self.primary, single=True)
+        if loaded or len(selected) == 2:
+            # A preferred-mode reload can also change a lone output. Keep
+            # the selected connector if present, and never promote a late
+            # second display during an explicitly single guest boot.
+            primary = selected[0].name if len(selected) == 1 else self.primary
+            previous = selected = ()
+            for _ in range(6):
+                time.sleep(.2)
+                current = select_outputs(self.outputs(), primary, self.secondary, single=True)
+                if current and current == previous:
+                    selected = current
+                    break
+                previous = current
         self.log("Using one detected display" if selected else "Using fallback guest mode")
         return arguments(selected)
