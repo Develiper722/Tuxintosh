@@ -8,8 +8,44 @@
 #include <cstdio>
 #include <random>
 
+// A window with stable interior rows, interrupted by one expansion at each
+// edge. Old pixels in the margins and scanout padding must never be sent.
+static void moving_window(uint32_t padding) {
+  using namespace idroid::hostlink;
+  constexpr uint32_t w = 1920, h = 32;
+  const uint32_t stride = w * 4 + padding;
+  std::vector<uint8_t> src(stride * h), scratch;
+  Picture frame{src.data(), w, h, stride, false};
+  PanelDamage damage;
+  assert(damage.capture(frame));
+  for (uint32_t step = 0; step < 3; ++step) {
+    const uint32_t left = 200 - step * 100, end = 1720 + step * 100;
+    for (uint32_t row = 0; row < h; ++row) {
+      auto* p = src.data() + row * stride;
+      memset(p + w * 4, 0x80 + step, padding);
+      if (row < 2 || row > 29 || row == 15) continue;
+      const uint32_t a = row == 12 ? left : 240;
+      const uint32_t b = row == 22 ? end : 1680;
+      memset(p + a * 4, step + 1, (b - a) * 4);
+    }
+    assert(damage.capture(frame));
+    assert(damage.x == left && damage.width == end - left);
+    assert(damage.y == 2 && damage.height == 28);
+    auto present = damage.rows(scratch);
+    const auto saved = src;
+    memset(src.data(), 0xff, src.size());
+    for (uint32_t i = 0; i < damage.height; ++i)
+      assert(!memcmp(present.pixels + i * present.stride,
+                     saved.data() + (i + damage.y) * stride + left * 4, damage.width * 4));
+    std::copy(saved.begin(), saved.end(), src.begin());
+    assert(!damage.capture(frame));
+  }
+}
+
 int main() {
   using namespace idroid::hostlink;
+  moving_window(0);
+  moving_window(128);
   std::mt19937 random(0x49444258);
   PanelDamage damage;
   std::vector<uint8_t> scratch;

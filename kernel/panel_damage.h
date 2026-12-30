@@ -44,7 +44,13 @@ class PanelDamage {
       const uint8_t* src = p.pixels + i * p.bytes_per_row;
       uint8_t* last = image_.data() + i * stride;
       if (!memcmp(src, last, stride)) continue;
-      if (x || right < p.width) {
+      // Most changed rows of a moving window fit inside the horizontal
+      // range we already owe the client. If both margins still match the
+      // snapshot, copying that range cannot change any unsent byte.
+      const size_t left_bytes = size_t{x} * 4, end_bytes = size_t{right} * 4;
+      if (x >= right ||
+          (x && memcmp(src, last, left_bytes)) ||
+          (right < p.width && memcmp(src + end_bytes, last + end_bytes, stride - end_bytes))) {
         // The Intel scanout has no producer fence. Calculate bounds and update
         // the snapshot from the same copy, even if the guest repaints this row.
         memcpy(row_.data(), src, stride);
