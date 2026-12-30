@@ -131,7 +131,7 @@ class Services:
         if env.get('DBUS_SESSION_BUS_ADDRESS'):
             self.env['DBUS_SESSION_BUS_ADDRESS']=env['DBUS_SESSION_BUS_ADDRESS']
         self.idle=0
-        self.playback.prepare(env,self.env,native=native)
+        # Start the sink alongside the tray worker. Either can be ready first.
         self.tick(time.monotonic(),starting=True)
         p=self.tray.process
         if p and not self.tray.ready:
@@ -139,6 +139,10 @@ class Services:
             try:select.select([p.stdout],[],[],.45)
             except (ValueError,OSError):pass
             self.tick(time.monotonic(),starting=True)
+        # Choose the app's route only after the wait. The reader can appear
+        # or disappear during startup, and tick() can close these services.
+        if self.env is not None:
+            self.playback.prepare(env,self.env,native=native)
 
     def add(self,inst):
         token=getattr(inst,'service_token',None)
