@@ -156,17 +156,49 @@ def client_graphics_env(base):
     return env
 
 
+def command_index(argv):
+    """Find the program after an optional desktop entry env prefix."""
+    pos=0
+    if argv and Path(argv[0]).name=="env":
+        pos=1
+        while pos<len(argv) and (argv[pos]=="--" or re.match(r"^[a-zA-Z_][a-zA-Z_0-9]*=",argv[pos])):
+            pos+=1
+    return pos
+
+
 def flatpak_launcher(argv):
-    """Recognize the Flatpak executable, including env-wrapped desktop files."""
-    if not argv:
-        return False
-    if Path(argv[0]).name != "env":
-        return Path(argv[0]).name == "flatpak"
-    for arg in argv[1:]:
-        if arg == "--" or re.match(r"^[a-zA-Z_][a-zA-Z_0-9]*=", arg):
-            continue
-        return Path(arg).name == "flatpak"
-    return False
+    pos=command_index(argv)
+    return pos<len(argv) and Path(argv[pos]).name=="flatpak"
+
+
+def snap_launcher(argv,try_exec=""):
+    pos=command_index(argv)
+    if pos>=len(argv):return False
+    exe=Path(argv[pos])
+    dirs=(Path("/snap/bin"),Path("/var/lib/snapd/snap/bin"))
+    return (exe.parent in dirs or Path(try_exec or "").parent in dirs
+            or (exe.name=="snap" and argv[pos+1:pos+2]==["run"]))
+
+
+def route_command(argv,env,session,snap):
+    # A desktop file's env assignments run *after* Popen has set the
+    # environment. Keep display and bus selection under bridge control.
+    reserved={"DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","XAUTHORITY","XDG_RUNTIME_DIR"}
+    if session:reserved.update(("DBUS_SESSION_BUS_ADDRESS","DBUS_STARTER_ADDRESS","DBUS_STARTER_BUS_TYPE"))
+    if snap and env.get("DISPLAY"):
+        # Strict snaps cannot see the compositor's private /tmp directory.
+        # Use this app's Xwayland satellite, never the host's X server.
+        env.pop("WAYLAND_DISPLAY",None)
+        env.pop("WAYLAND_SOCKET",None)
+        forced=dict(GDK_BACKEND="x11",QT_QPA_PLATFORM="xcb",SDL_VIDEODRIVER="x11",
+                    MOZ_ENABLE_WAYLAND="0",DISABLE_WAYLAND="1",ELECTRON_OZONE_PLATFORM_HINT="x11")
+        env.update(forced)
+        reserved.update(forced)
+        argv=["--ozone-platform=x11" if a=="--ozone-platform=wayland" else a for a in argv]
+    pos=command_index(argv)
+    if pos:
+        argv=[arg for arg in argv[:pos] if arg.partition("=")[0] not in reserved]+argv[pos:]
+    return argv
 
 
 def configure_media_runtime(env, real_rt):
@@ -2244,10 +2276,13 @@ class Manager:
                       (" on the login bus" if service.shared_login else " on the isolated bus"))
             return
         try:
-            if "_argv" in meta:argv=meta["_argv"]
-            else:
+            argv = meta.get("_argv")
+            if argv is None:
                 argv = parse_exec(meta.get("exec", ""), name, meta.get("desktop_path", ""), meta.get("icon", ""),meta.get("_file"))
-                argv = wayland_argv(meta, argv)
+            is_snap = snap_launcher(argv,meta.get("try_exec"))
+            if "_argv" not in meta:
+                if not (is_snap and app_env.get("DISPLAY")):
+                    argv = wayland_argv(meta, argv)
                 if Path(argv[0]).name=="kitty":
                     argv[1:1]=["-o","hide_window_decorations=yes","-o","linux_display_server=wayland"]
         except ValueError as exc:
@@ -2283,6 +2318,8 @@ class Manager:
                     app_env.pop(old,None)
             app_env.pop("XDG_ACTIVATION_TOKEN",None)
             app_env.pop("DESKTOP_STARTUP_ID",None)
+        if not meta.get("terminal"):
+            argv=route_command(argv,app_env,self.session_portals is not None,is_snap)
         cwd = Path(meta.get("path") or str(Path.home()))
         if not cwd.is_dir():
             cwd = Path.home()
@@ -2313,7 +2350,8 @@ class Manager:
                     run_fd=actions["confirmedFD"](info)
                     exec_options.update(executable="/proc/self/fd/"+str(run_fd),pass_fds=(run_fd,))
             self.services.prepare(inst, app_env, native=not is_flatpak)
-            high = 0 if is_flatpak or exec_options else app_memory_high()
+            # Snap, like Flatpak, needs to create its own application scope.
+            high = 0 if is_flatpak or is_snap or exec_options else app_memory_high()
             client, scoped = spawn_client(
                 cmd, high, **exec_options, stdin=subprocess.DEVNULL, stdout=app_log, stderr=subprocess.STDOUT,
                 env=app_env, cwd=str(cwd), start_new_session=True, close_fds=True)
@@ -2338,7 +2376,7 @@ class Manager:
             return ""
 
     @staticmethod
-    def _request_pid(path):
+    def _request_pid(path, expected=None):
         # A PID here is a correlation tag only. Never signal a guest PID.
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
@@ -2346,22 +2384,25 @@ class Manager:
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096:
                 raise OSError("invalid request")
             data = os.read(fd, 16)
+            owner = int(data) if re.fullmatch(rb"[1-9][0-9]{0,9}\n?", data) else None
+            if expected is not None and expected != owner:
+                return None
             current = os.lstat(path)
             if not os.path.samestat(info, current):
                 raise OSError("request replaced")
             os.unlink(path)
-            return int(data) if re.fullmatch(rb"[1-9][0-9]{0,9}\n?", data) else None
+            return owner
         finally:
             os.close(fd)
 
-    def _handle_requests(self):
+    def _handle_requests(self, defer_starts=False):
         starts = []
         stops = []
         try:
             with os.scandir(self.support) as entries:
                 for entry in entries:
                     name = entry.name
-                    if name.endswith(".start"):
+                    if name.endswith(".start") and not defer_starts:
                         ident = name[:-6]
                         if ident.isdigit():
                             starts.append((int(ident), entry.path))
@@ -2371,6 +2412,18 @@ class Manager:
                             stops.append((int(ident), entry.path))
         except OSError:
             return
+        # A host can quit while the portal starts. Cancel only its own
+        # pending launch, never a new host's request with the same app ID.
+        remaining=[]
+        for ident, path in sorted(stops):
+            try:
+                owner = self._request_pid(path)
+            except OSError:
+                continue
+            if owner is not None:
+                try:self._request_pid(self.support/f"{ident}.start", expected=owner)
+                except OSError:pass
+            remaining.append((str(ident),owner))
         for ident, path in sorted(starts):
             try:
                 owner = self._request_pid(path)
@@ -2394,12 +2447,7 @@ class Manager:
                 self._raise(previous)
             else:
                 self._launch(key, meta, owner)
-        for ident, path in sorted(stops):
-            try:
-                owner = self._request_pid(path)
-            except OSError:
-                continue
-            key = str(ident)
+        for key,owner in remaining:
             if key==DIALOG_ID: continue
             inst = self.instances.get(key)
             if inst is not None:
@@ -2515,7 +2563,11 @@ class Manager:
                     try:self.actions.pump()
                     except (OSError,ValueError,RuntimeError) as exc:self._log("File request failed: "+type(exc).__name__)
                 self.services.tick(time.monotonic())
-                self._handle_requests()
+                # Leave .start files intact until the portal has acquired its
+                # name. Still honour teardown and advance all service probes.
+                defer = use_session and (not self.session_portals.ready if self.session_portals
+                                         else self.dialog_retries < 3)
+                self._handle_requests(defer_starts=defer)
                 now = time.monotonic()
                 for inst in list(self.instances.values()):
                     self._check_instance(inst, now)

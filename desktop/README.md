@@ -136,4 +136,8 @@ Focused fullscreen desktops request capture automatically on the first usable fr
 
 The dedicated Tuxintosh login can isolate service windows with a login-owned D-Bus session and a shared auxiliary Wayland display. Each service window gets its own AppKit window. This requires the login controller, the GTK 3 and Hyprland desktop portals, dbus-run-session, Python GObject and Cairo bindings. Launching from another desktop leaves its existing portal configuration alone.
 
+The bridge checks the login leader even when the desktop runs in a separate systemd memory scope. It queues app launches while the portal processes register. Links, file dialogs and app choosers opened through the managed portal use the Mac dialog display. Only the screen capture backend needs to see the physical displays. The chooser configuration is temporary and local to the portal process. A Snap launched through the bridge can use its own nested XWayland display when its sandbox hides the Wayland socket.
+
+Restart the Mac once after upgrading the bridge. Run `/usr/bin/python3 -IB desktop/tests/test_session_portals.py` for offline tests of login ownership, portal startup, app routing and cancellation.
+
 The GTK chooser reads the screen, workspace and window lists supplied by the Hyprland backend. You can also select part of a display. The chooser has no live preview and grants nothing on cancellation. A window inside a Mac display is only a separate source if the host advertises it. Protected Linux authentication and recovery stay on the host. Software which forces an external display or reuses an external process can still show a window there.
