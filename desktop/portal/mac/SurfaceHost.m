@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <limits.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <stdarg.h>
 #include <errno.h>
 #include <string.h>
@@ -247,33 +248,57 @@ static void forwardScroll(unsigned key, NSEvent *e, NSPoint p, NSSize extent, do
         input(key,"scroll120 %d %d %d %d",dx,dy,px,py);
 }
 #include "selection.inc"
-static NSData *loadFile(NSString *path, NSUInteger limit, id<MTLBuffer> storage) {
+static NSUInteger uploadPitch(NSUInteger width) {
+    return (4*width+255)&~(NSUInteger)255;
+}
+// Scatter a packed file into a padded Metal allocation. Recompute the first
+// row and offset after each read, including short reads in the middle of a row.
+static ssize_t readRows(int fd,void *dst,NSUInteger w,NSUInteger h,NSUInteger done) {
+    struct iovec rows[128];
+    NSUInteger bytes=4*w,pitch=uploadPitch(w);
+    NSUInteger y=done/bytes,x=done%bytes;
+    int count=0;
+    for(;y<h && count<128;++y,x=0)
+        rows[count++]=(struct iovec){(char*)dst+y*pitch+x,bytes-x};
+    return readv(fd,rows,count);
+}
+// Set width only for a packed BGRA file of exactly limit bytes. An upload
+// borrowed from Metal includes the row padding in the returned byte length.
+static NSData *loadFile(NSString *path, NSUInteger limit, id<MTLBuffer> storage, NSUInteger width) {
+    if(width && (width>4096 || limit%(4*width) || limit/(4*width)>4096))return nil;
     int fd=open(path.fileSystemRepresentation,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if(fd<0)return nil;
     struct stat st;
     if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<=0||(NSUInteger)st.st_size>limit){close(fd);return nil;}
-    if(storage && ((NSUInteger)st.st_size!=limit || storage.length<limit)){close(fd);return nil;}
+    if(width && (NSUInteger)st.st_size!=limit){close(fd);return nil;}
+    NSUInteger height=width ? limit/(4*width) : 0;
+    NSUInteger span=uploadPitch(width)*height;
+    if(storage && (!width || storage.length<span)){close(fd);return nil;}
     void *dst=storage.contents;
+    BOOL padded=dst && span>limit;
     NSMutableData *data=dst ? nil : [NSMutableData dataWithLength:st.st_size];
     if(!dst)dst=data.mutableBytes;
     if(!dst){close(fd);return nil;}
     for(ssize_t n=0;n<st.st_size;) {
-        ssize_t k=read(fd,(char*)dst+n,st.st_size-n);
+        ssize_t k=padded ? readRows(fd,dst,width,height,n) : read(fd,(char*)dst+n,st.st_size-n);
         if(k<0&&errno==EINTR)continue;
         // A driver may support CPU writes but reject a read into mapped pages.
-        if(k<0 && errno==EFAULT && storage){close(fd);return loadFile(path,limit,nil);}
+        if(k<0 && storage && (errno==EFAULT || (padded &&
+            (errno==EINVAL || errno==ENOSYS || errno==ENOTSUP)))){
+            close(fd);return loadFile(path,limit,nil,width);
+        }
         if(k<=0){close(fd);return nil;}
         n+=k;
     }
     close(fd);
     if(data)return data;
     // Borrow this buffer only for the current synchronous scan and submission.
-    return [[NSData alloc] initWithBytesNoCopy:dst length:limit deallocator:^(void *p,NSUInteger len){
+    return [[NSData alloc] initWithBytesNoCopy:dst length:span deallocator:^(void *p,NSUInteger len){
         (void)p;(void)len;(void)storage;
     }];
 }
 static NSData *load(NSString *path, NSUInteger limit) {
-    return loadFile(path,limit,nil);
+    return loadFile(path,limit,nil,0);
 }
 static NSSize logicalSize(NSDictionary *d){
     CGFloat scale=MAX(1,[d[@"scale"] integerValue]);
@@ -755,25 +780,28 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     return NO;
 }
 // Only a completed, same-size SHM upload has reusable CPU storage. First
-// frames, resizes and padded rows retain the ordinary packed-file path.
+// frames and resizes retain the ordinary packed-file path.
 - (id<MTLBuffer>)packedStorage:(NSSize)size {
-    if(_pending || !NSEqualSizes(size,extent) || ((NSUInteger)size.width%64))return nil;
-    return staging.length>=4UL*(NSUInteger)size.width*(NSUInteger)size.height ? staging : nil;
+    if(_pending || !NSEqualSizes(size,extent))return nil;
+    // For short rows the extra vector work costs more than the saved copy.
+    if((NSUInteger)size.width%64 && size.width<384)return nil;
+    return staging.length>=uploadPitch(size.width)*(NSUInteger)size.height ? staging : nil;
 }
 - (id<MTLCommandBuffer>)submit:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token {
-    NSUInteger w=size.width,h=size.height,row=(4*w+255)&~(NSUInteger)255;
+    NSUInteger w=size.width,h=size.height,row=uploadPitch(w);
     if(token && (!portalID || w<16 || token==failedToken))return nil;
-    if(!token && pixels.length!=4UL*w*h)return nil;
+    BOOL staged=!token && staging && pixels.bytes==staging.contents;
+    if(!token && pixels.length!=(staged?row*h:4UL*w*h))return nil;
+    if(staged && staging.length<row*h)return nil;
     extent=size;
     if(!CGSizeEqualToSize(metal.drawableSize,size))metal.drawableSize=size;
-    if(!token) {
+    if(!token && !staged) {
         if(!staging || staging.length<row*h)staging=[gpu newBufferWithLength:row*h options:MTLResourceStorageModeShared];
         void *dst=staging.contents;
         const void *src=pixels.bytes;
         if(!dst || !src)return nil;
-        if(row==4*w){
-            if(dst!=src)memcpy(dst,src,row*h);
-        }else for(NSUInteger y=0;y<h;y++)memcpy((char*)dst+y*row,(const char*)src+y*4*w,4*w);
+        if(row==4*w)memcpy(dst,src,row*h);
+        else for(NSUInteger y=0;y<h;y++)memcpy((char*)dst+y*row,(const char*)src+y*4*w,4*w);
     }
     id<CAMetalDrawable> drawable=[metal nextDrawable];
     id<MTLTexture> target=drawable.texture;
@@ -1052,8 +1080,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             NSSize size=NSMakeSize(w,h);
             BOOL dma=[d[@"transport"] isEqual:@"dma"];
             NSData *pixels=dma ? nil : loadFile([path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bgra"],
-                                                 4UL*w*h,[view packedStorage:size]);
-            if((!dma && pixels.length!=4UL*w*h) || ![json isEqualToData:load(path,16384)]){retry=YES;continue;}
+                                                 4UL*w*h,[view packedStorage:size],w);
+            if((!dma && !pixels) || ![json isEqualToData:load(path,16384)]){retry=YES;continue;}
             if(!view) {
                 if(windows.count>=64)continue;
                 if(splash){splash.delegate=nil;[splash close];splash=nil;}

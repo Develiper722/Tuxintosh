@@ -7,10 +7,11 @@
 #import <stdint.h>
 #import <limits.h>
 #import <stdio.h>
+#import <sys/uio.h>
 
-enum Failure { Normal, Interrupt, Short, EarlyEOF, BadMap, Stale, IOError };
+enum Failure { Normal, Interrupt, Short, EarlyEOF, BadMap, Stale, IOError, Unsupported, BadAfterPartial };
 static enum Failure failure;
-static unsigned directReads, submitted;
+static unsigned directReads, vectorReads, submitted;
 static unsigned char *region;
 static char json[PATH_MAX],replacement[PATH_MAX],bgra[PATH_MAX];
 static ssize_t probeRead(int fd,void *dst,size_t count) {
@@ -24,14 +25,42 @@ static ssize_t probeRead(int fd,void *dst,size_t count) {
         case Short:failure=Normal;return read(fd,dst,13);
         case EarlyEOF:return read(fd,dst,13);
         case Stale:failure=Normal;assert(!rename(replacement,json));break;
+        case Unsupported:case BadAfterPartial:assert(0);break;
         case Normal:break;
     }
     return read(fd,dst,count);
 }
+static ssize_t probeReadv(int fd,const struct iovec *rows,int count) {
+    ++vectorReads;
+    assert(count>=1 && count<=128);
+    if(rows[0].iov_base!=region){
+        if(failure==EarlyEOF){failure=Normal;return 0;}
+        if(failure==BadAfterPartial){failure=Normal;errno=EFAULT;return -1;}
+        return readv(fd,rows,count);
+    }
+    switch(failure){
+        case Interrupt:failure=Normal;errno=EINTR;return -1;
+        case BadMap:failure=Normal;errno=EFAULT;return -1;
+        case Unsupported:failure=Normal;errno=EINVAL;return -1;
+        case IOError:failure=Normal;errno=EIO;return -1;
+        case Stale:failure=Normal;assert(!rename(replacement,json));break;
+        case Short:case EarlyEOF:case BadAfterPartial:{
+            assert(count>1 && rows[1].iov_len>13);
+            struct iovec part[2]={rows[0],rows[1]};
+            part[1].iov_len=13;
+            if(failure==Short)failure=Normal;
+            return readv(fd,part,2);
+        }
+        case Normal:break;
+    }
+    return readv(fd,rows,count);
+}
 #define read probeRead
+#define readv probeReadv
 #define main unusedPortalMain
 #include "../mac/SurfaceHost.m"
 #undef main
+#undef readv
 #undef read
 
 @interface TestStorage : NSObject
@@ -57,11 +86,13 @@ static BOOL borrowed;
     assert(!owner && [d[@"id"] isEqual:@42]);
 }
 - (id<MTLCommandBuffer>)submit:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token {
-    assert(!token && !self.pending && [pixels isEqualToData:expected]);
+    assert(!token && !self.pending);
     assert((pixels.bytes==region)==borrowed);
+    NSUInteger stride=(4*(NSUInteger)size.width+255)&~(NSUInteger)255;
+    assert(pixels.length==(borrowed ? stride*(NSUInteger)size.height : expected.length));
+    if(!borrowed)assert([pixels isEqualToData:expected]);
     // Exercise the production contiguous and padded-row staging branches.
     assert(!metal && !gpu && !queue && ![super submit:pixels size:size dmaSequence:token]);
-    NSUInteger stride=(4*(NSUInteger)size.width+255)&~(NSUInteger)255;
     for(NSUInteger row=0;row<(NSUInteger)size.height;++row)
         assert(!memcmp(region+row*stride,(const char*)expected.bytes+row*4*(NSUInteger)size.width,4*(NSUInteger)size.width));
     ++submitted;
@@ -102,11 +133,13 @@ int main(void) {
         NSSize size=NSMakeSize(128,4);
         TestHost *host=[TestHost new];
         TestStorage *buffer=[TestStorage new];
-        buffer.data=[NSMutableData dataWithLength:4096];
+        buffer.data=[NSMutableData dataWithLength:8192];
         region=buffer.data.mutableBytes;
         TestSurface *surface=[[TestSurface alloc]initWithFrame:NSMakeRect(0,0,128,4)];
         surface.key=42;surface.session=53;
         assert(![surface packedStorage:size]);
+        [surface stage:buffer size:NSMakeSize(121,4)];
+        assert(![surface packedStorage:NSMakeSize(121,4)]);
         [surface stage:buffer size:size];
         [host install:surface];
         meta(json,1,128);expected=pattern(1,128);put(bgra,expected);borrowed=YES;
@@ -142,11 +175,37 @@ int main(void) {
         puts("PASS interrupted read, split read, full replacement and mapped-memory fallback");
         meta(json,4,64);expected=pattern(4,64);put(bgra,expected);
         [host tick:nil];assert(submitted==5 && directReads==8);
-        meta(json,5,121);expected=pattern(5,121);put(bgra,expected);
-        [host tick:nil];[host tick:nil];assert(submitted==7 && directReads==8);
+        meta(json,5,421);expected=pattern(5,421);put(bgra,expected);
+        [host tick:nil];assert(submitted==6 && !vectorReads);
+        memset(region,0x7b,8192);
+        borrowed=YES;
+        [host tick:nil];assert(submitted==7 && directReads==8 && vectorReads==1);
+        assert(![surface packedStorage:NSMakeSize(421,5)]);
+        surface.pending=4;
+        [host tick:nil];assert(submitted==7 && vectorReads==1);
+        surface.pending=0;
+        failure=EarlyEOF;[host tick:nil];assert(submitted==7 && vectorReads==3);
+        failure=IOError;[host tick:nil];assert(submitted==7 && vectorReads==4);
+        meta(replacement,6,421);
+        failure=Stale;[host tick:nil];assert(submitted==7 && vectorReads==5);
+        expected=pattern(6,421);put(bgra,expected);
+        failure=Short;[host tick:nil];assert(submitted==8 && vectorReads==7);
+        failure=Interrupt;[host tick:nil];assert(submitted==9 && vectorReads==9);
+        borrowed=NO;
+        failure=BadMap;[host tick:nil];assert(submitted==10 && vectorReads==10);
+        failure=Unsupported;[host tick:nil];assert(submitted==11 && vectorReads==11);
+        memset(region,0x7b,8192);
+        failure=BadAfterPartial;[host tick:nil];assert(submitted==12 && vectorReads==13);
+        assert(directReads==8);
+        for(unsigned y=0;y<4;++y)
+            for(unsigned i=421*4;i<1792;++i)assert(region[y*1792+i]==0x7b);
+        for(unsigned i=4*1792;i<8192;++i)assert(region[i]==0x7b);
+        puts("PASS padded vector reads, short row, interrupted, stale, pending, errors, fallback and untouched padding");
+        buffer.data.length=421*4*4;
+        assert(![surface packedStorage:NSMakeSize(421,4)]);
         assert(!rename(bgra,replacement) && !symlink(replacement,bgra));[host tick:nil];
-        assert(submitted==7 && !unlink(bgra) && !unlink(replacement) && !unlink(json) && !rmdir(folder));
-        puts("PASS first-use, resized and padded row fallbacks, symlink refusal");
+        assert(submitted==12 && !unlink(bgra) && !unlink(replacement) && !unlink(json) && !rmdir(folder));
+        puts("PASS first-use, resized and undersized storage fallbacks, symlink refusal");
         puts("probe passed");
     }
     return 0;
