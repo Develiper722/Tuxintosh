@@ -132,40 +132,49 @@ class Layout:
             return []
         return rows if isinstance(rows, list) else []
 
-    def restore(self):
-        self.single = True
+    def _default_layout(self):
         self.write(())
         self.ctl("reload")
+
+    def restore(self):
+        # An explicit Ctrl+Alt+Home persists for the rest of this login.
+        self.single = True
+        self._default_layout()
         self.log("Requested default output layout and one display on next boot")
 
     def launch_args(self, allow_dual):
         # Query again on every guest boot, including after a cable change.
-        # A cold compositor may report the first output before its neighbor.
+        # Two identical reports of just the first output can arrive before
+        # its neighbor. Give the pair a full second unless single was requested.
+        single = self.single or not allow_dual
         previous = ()
-        for _ in range(5):
-            rows = self.outputs()
-            current = select_outputs(rows, self.primary, self.secondary)
-            if current and current == previous:
+        for attempt in range(6):
+            if attempt:
+                time.sleep(.2)
+            selected = select_outputs(self.outputs(), self.primary, self.secondary, single)
+            if selected and selected == previous and (single or len(selected) == 2):
                 break
-            previous = current
-            time.sleep(.2)
-        selected = select_outputs(rows, self.primary, self.secondary, self.single or not allow_dual)
+            previous = selected
         self.write(selected)
         loaded = self.ctl("reload") is not None
         if len(selected) == 2:
             left, right = selected
-            expected = (left._replace(x=0, y=0), right._replace(x=left.width, y=0))
             if loaded:
-                consecutive = 0
+                # The preferred mode may change the refresh rate. Use the
+                # settled pair, never rates from before the compositor reload.
+                previous = ()
                 for _ in range(6):
                     time.sleep(.2)
                     current = select_outputs(self.outputs(), left.name, right.name)
-                    consecutive = consecutive + 1 if current == expected else 0
-                    if consecutive == 2:
+                    if (len(current) == 2 and current == previous and
+                            (current[0].x, current[0].y) == (0, 0) and
+                            (current[1].x, current[1].y) == (current[0].width, 0)):
                         self.log("Verified two aligned outputs")
                         return arguments(current)
-            self.log("Could not confirm dual layout")
-            self.restore()
+                    previous = current
+            # A transient alignment failure only affects this guest boot.
+            self.log("Could not confirm dual layout, retrying on next boot")
+            self._default_layout()
             selected = select_outputs(self.outputs(), self.primary, single=True)
         self.log("Using one detected display" if selected else "Using fallback guest mode")
         return arguments(selected)

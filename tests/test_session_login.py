@@ -101,8 +101,60 @@ class Cases(unittest.TestCase):
             self.assertEqual(item.args[0][:3], ["/usr/bin/hyprctl", "-i", "private_1234"])
         ctl.side_effect = [pair, pair, "ok", pair] + ["[]"] * 5 + ["ok", "[]"]
         self.assertNotIn("--secondary", layout.launch_args(True))
-        self.assertTrue(layout.single)
+        self.assertFalse(layout.single)
         self.assertNotIn("DP-2", layout.path.read_text())
+        ctl.side_effect = [pair, pair, "ok", pair, pair]
+        self.assertIn("--secondary", layout.launch_args(True))
+
+    @patch.object(displays.time, "sleep")
+    def test_late_neighbor_and_settled_refresh(self, sleep):
+        layout = displays.Layout(self.base, Mock(), {})
+        one, pair = json.dumps(self.rows[:1]), json.dumps(self.rows)
+        preferred = json.dumps([{**s, "refreshRate": 72} for s in self.rows])
+        # The second connector appears after several identical single reports.
+        # An unstable sample after the reload must reset the confirmation.
+        layout.ctl = Mock(side_effect=[one] * 4 + [pair, pair, "ok", preferred, one,
+                                               pair, preferred, preferred])
+        self.assertEqual(layout.launch_args(True),
+                         ["--primary", "DP-2", "--size", "1920x1080", "--rate", "72",
+                          "--secondary", "HDMI-A-1"])
+        self.assertEqual(sleep.call_count, 10)
+
+    @patch.object(displays.time, "sleep")
+    def test_bounded_single_and_new_pair_on_next_boot(self, sleep):
+        layout = displays.Layout(self.base, Mock(), {})
+        one, pair = json.dumps(self.rows[:1]), json.dumps(self.rows)
+        layout.ctl = Mock(side_effect=[one] * 6 + ["ok"])
+        self.assertNotIn("--secondary", layout.launch_args(True))
+        self.assertEqual(sleep.call_count, 5)
+        layout.ctl.side_effect = [pair, pair, None, "ok", one]
+        self.assertNotIn("--secondary", layout.launch_args(True))
+        self.assertNotIn("HDMI-A-1", layout.path.read_text())
+        layout.ctl.side_effect = [pair, pair, "ok", pair, pair]
+        self.assertIn("--secondary", layout.launch_args(True))
+
+    @patch.object(displays.time, "sleep")
+    def test_manual_reset_and_explicit_single_stay_single(self, sleep):
+        pair = json.dumps(self.rows)
+        for config in ({}, {"single": True}):
+            layout = displays.Layout(self.base, Mock(), config)
+            layout.ctl = Mock(return_value="ok")
+            if not config:
+                layout.restore()
+            for allow_dual in (False, True, True):
+                layout.ctl.side_effect = [pair, pair, "ok"]
+                self.assertNotIn("--secondary", layout.launch_args(allow_dual))
+                self.assertTrue(layout.single)
+                self.assertNotIn("HDMI-A-1", layout.path.read_text())
+
+    @patch.object(displays.time, "sleep")
+    def test_one_boot_fallback_keeps_detection(self, sleep):
+        layout = displays.Layout(self.base, Mock(), {})
+        pair = json.dumps(self.rows)
+        layout.ctl = Mock(side_effect=[pair, pair, "ok"])
+        self.assertNotIn("--secondary", layout.launch_args(False))
+        layout.ctl.side_effect = [pair, pair, "ok", pair, pair]
+        self.assertIn("--secondary", layout.launch_args(True))
 
     def test_user_install_recovery_update_and_remove(self):
         root, old, dest = self.build("Current build"), self.build("Older build"), self.base / "local"

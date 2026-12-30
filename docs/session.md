@@ -35,7 +35,7 @@ Repeat after rebuilding the helper. Remove those two copies to use the installed
 
 ## Monitor selection
 
-At each Mac boot the controller reads active outputs from its own compositor. It uses the leftmost compatible output first. With exactly two unmirrored, unrotated displays at scale 1 and equal pixel dimensions, it arranges them side by side and checks their positions before asking for a second guest display. Both physical displays stay on their preferred modes.
+Each time the login controller starts macOS, it reads active outputs from its own compositor. It allows about a second for a second display to appear and chooses the leftmost compatible output first. With exactly two unmirrored, unrotated displays at scale 1 and equal pixel dimensions, it arranges them side by side. It waits for two matching reports of their positions, sizes and refresh rates before enabling both guest displays. Both physical displays stay on their preferred modes.
 
 The guest uses the detected size from 320 through 4095 pixels on each axis. The virtual refresh rate rounds to whole hertz and uses the lower rate for a pair. The virtual display clock can cap it below the physical rate, including a ceiling of 300 Hz. With missing or incompatible reports, extra outputs, a missing dual build or failed alignment, the controller requests one guest display. If no supported mode is available it requests 1920×1080 at 60 Hz.
 
@@ -59,7 +59,7 @@ To override the order, rerun the user installer with the connector names. The fo
 ./scripts/install-session.py --previous /path/to/another/built/checkout
 ```
 
-A missing requested connector falls back to one available display. **Ctrl + Alt + Home** restores the compositor's automatic layout and requests a single guest display on the next Mac boot in this login. Restart macOS through recovery after changing cables. Live guest reconfiguration is unsupported.
+A missing connector or failed alignment limits only that startup to one display. The next normal startup through the controller tries again. **Ctrl + Alt + Home** restores the compositor's automatic layout and keeps subsequent guest starts on one display until you log out. The installer's `--single` option persists across logins. Changing cables never triggers a restart. After reconnecting a display, use **Ctrl + Alt + Escape** and choose **Restart macOS** to detect it again. Live guest reconfiguration is unsupported.
 
 ## Display responsiveness under load
 
