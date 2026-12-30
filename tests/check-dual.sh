@@ -17,6 +17,8 @@ trap 'rm -rf "$out"' EXIT
 )
 "${CXX:-c++}" -std=c++20 -Ikernel -Ikernel/arch/x86_64 tests/session_video.cpp -o "$out/video"
 "$out/video"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror tests/window_backdrop.cpp -o "$out/backdrop"
+"$out/backdrop"
 for test in dual_registry panel_pair; do
   "${CXX:-c++}" -std=c++20 -O0 -pthread -Ikernel -Ikernel/arch/x86_64 \
     -ffunction-sections -fdata-sections -Wl,--gc-sections -fno-exceptions -fno-rtti \

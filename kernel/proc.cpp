@@ -23,6 +23,7 @@
 #include "guest_tcp.h"
 #include "socket_owner.h"
 #include "gpu.h"
+#include "window_backdrop.h"
 #include "hostlink.h"
 #include "identity.h"
 #include "iokit.h"
@@ -493,10 +494,10 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 17): the --system-env
-// ones, the --guest-env ones unless --only names other programs (some daemons do not survive
-// a changed environment), and the panel's, which every program gets. Returns how many.
-int guest_env(const char* gpath, const char** out) {
+// One slot per environment option, one for the panel, one for the
+// compositor. Keep both exec paths sized for the full option table.
+using AddedEnvironment = const char*[sizeof(g_guest_env) / sizeof(g_guest_env[0]) + 2];
+int guest_env(const char* gpath, AddedEnvironment& out) {
   int n = 0;
   const bool traced = only_matches(gpath);
   for (int i = 0; i < g_nguest_env; ++i) {
@@ -511,6 +512,9 @@ int guest_env(const char* gpath, const char** out) {
     if (!replaced) out[n++] = g_guest_env[i];
   }
   if (g_panel_env) out[n++] = g_panel_env;
+  if (const char* backdrop = tuxintosh::display::backdrop_default(
+          gpath, gpu::glass(), getenv("TUX_REFRESH_BACKDROPS"), out, n))
+    out[n++] = backdrop;
   return n;
 }
 
@@ -1389,7 +1393,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   auto argv = copy_args(a[3], script_line, script_path);
-  const char* added[17];
+  AddedEnvironment added;
   const int nadded = guest_env(gpath, added);
   auto envp = copy_strings(reinterpret_cast<const char* const*>(a[4]), added, nadded);
   if (!argv || !envp) return trap::Sys::fail(d::ENOMEM_);
@@ -1781,7 +1785,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
   auto argv = copy_args(a[1], script_line, script_path);
-  const char* added[17];
+  AddedEnvironment added;
   const int nadded = guest_env(gpath, added);
   auto envp = copy_strings(reinterpret_cast<const char* const*>(a[2]), added, nadded);
   if (!argv || !envp) return trap::Sys::fail(d::ENOMEM_);
