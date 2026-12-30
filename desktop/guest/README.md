@@ -42,9 +42,18 @@ On Intel guests, a working screen preview can still lead to a stalled video stre
 
 The kernel selects the packaged video helper for the Discord renderer in `/Applications/Discord.app` and its versioned per-user installation under `Library/Application Support/discord/app-MAJOR.MINOR.PATCH`. The browser, updater, generic helper and other applications keep their existing encoder selection. The helper also supports Skydive.
 
-The original request runs first. On a matching H.264 parameter error the helper retries without the unsupported low-latency rate control option. Hardware-only requests and explicitly selected encoders retain their original behavior. If the Discord renderer omits a frame duration, the retry uses the encoder’s expected frame rate when available. This leaves supplied durations and presentation timestamps intact. Retried sessions flush through each accepted timestamp, including the last frame on a still screen. This can use additional CPU. Apple's software encoder may be selected.
+Apple gets the original request first. The scoped helper retries H.264 setup on errors -12902 and -12903 when the app requests low-latency rate control. The retry removes that unsupported option. Explicit encoder selection and hardware requirements stay intact.
 
-Use `tests/check-dual.sh` to check program selection. For a live check, compare capture rate, codec, encoded frames, packet loss and available bitrate over the same moving scene. The helper leaves resolution, frame rate, screen permissions, network routing and congestion control to the app and system. Limited upload speed or packet loss can still reduce playback quality.
+* Software retries still flush accepted frames. When Discord leaves a duration blank, the retry uses the expected frame rate if available. Supplied durations and presentation timestamps remain intact.
+* Hardware retries retain normal frame scheduling. Forcing a flush after each frame made every picture a keyframe in the NVIDIA test. For a frame exceeding the 3,600 macroblock limit of H.264 level 3.1, the retry maps a High or Baseline 3.1 request to the same profile with automatic level selection. A receiver limited to level 3.1 can still require a smaller picture.
+
+### Intel hardware video
+
+During setup, `fwprep metal` verifies the bundled Metal driver and seeds the guest AppleGVA preference only when absent. The kernel requires the supported bundle files, the exact generated preference and a live host with compatible H.264 encode and decode capabilities. A custom vendor driver, an edited preference or an incompatible host leaves software playback available. To opt out for a boot, set `TUX_NATIVE_H264=0` in the launcher environment. This uses the existing system driver and never rewrites global preferences.
+
+For host tests run `tests/check-dual.sh` and `tests/check-h264.sh`. Test the installed runtime with hardware-required encode **and** decode, inspect frame contents, then check the GPU service for completed NVENC writes and NVDEC output. A listed codec alone can be misleading. The test machine used an RTX 2070. Other hardware remains unverified.
+
+Local WebRTC peers exchanged moving 1080p video. Startup loss and occasional stalls remain. Check actual viewer frame rate, sound, packet loss and available upload bandwidth during a live share. The helper leaves network routing, bitrate, resolution, frame rate and screen permissions to the app and system.
 
 ## Apple Account support
 

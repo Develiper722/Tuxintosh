@@ -84,6 +84,8 @@ build/host/fwprep metal -root "$root" -bundle graphics/guest/reims-graphics.bund
 build/host/fwprep audio -root "$root" -driver build/guest-audio-mac/ApfelkernAudio.driver
 ```
 
+After verifying the Intel driver, `fwprep metal` can create `/Library/Preferences/com.apple.AppleGVA.plist` in the guest with `gvaForceAMDKE` enabled. It leaves any existing file intact and warns if it cannot create the preference. Add `-skip-gva` to leave AppleGVA settings alone. To opt in later, rerun the same Metal command without that flag while the guest is shut down. See [Intel hardware video](desktop/guest/README.md#intel-hardware-video) for compatibility and checks.
+
 When upgrading a guest created by an older Tuxintosh build, also update the bundled login helper while the desktop is closed.
 
 ```sh

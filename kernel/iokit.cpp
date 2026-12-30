@@ -32,6 +32,7 @@
 #include "battery.h"
 #include "commpage.h"
 #include "gpu.h"
+#include "h264_registry.h"
 #include "hostlink.h"
 #include "iosurface.h"
 #include "ipc.h"
@@ -565,6 +566,7 @@ void add_virtual_services() {
     ports.bits = 32;
     n.props.dict.emplace_back("DisplayPortCount", ports);
     n.props.dict.emplace_back("CFBundleIdentifier", str("ai.aneesiqbal.ReimsGraphics"));
+    if (gpu::native_h264()) tuxintosh::h264::publish(n.props, str);
   }
   publish(std::move(n));
 }

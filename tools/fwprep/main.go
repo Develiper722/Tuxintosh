@@ -16,7 +16,7 @@
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
 //	fwprep cacheinfo FILE                                     Tuxintosh: a shared cache's header
 //	fwprep intel -root DIR PKG                                Tuxintosh: a root from the Intel installer package
-//	fwprep metal -root DIR -bundle PATH                       Tuxintosh: install the Intel Metal driver
+//	fwprep metal -root DIR -bundle PATH [-skip-gva]           Tuxintosh: install the Intel Metal driver
 //	fwprep audio -root DIR -driver PATH                       Tuxintosh: install the Intel audio output
 //	fwprep app -root DIR IMAGE.dmg|ARCHIVE.xip                Tuxintosh: the applications of a disk image or a .xip archive into the root
 //
@@ -96,7 +96,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL] [-arch x86_64]
        fwprep wallpaper -root DIR -picture NAME.heic
-       fwprep metal -root DIR -bundle PATH
+       fwprep metal -root DIR -bundle PATH [-skip-gva]
        fwprep audio -root DIR (-driver PATH | -remove)
        fwprep host-name -root DIR -name NAME
        fwprep host-session -root DIR -session PATH

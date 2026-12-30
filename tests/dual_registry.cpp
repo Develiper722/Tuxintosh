@@ -16,6 +16,7 @@ uint32_t g_log_mask;
 void logf(const char*, ...) {}
 namespace gpu {
 bool present() { return true; }
+bool native_h264() { return false; }
 bool compositor() { return true; }
 bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { abort(); }
 bool glass() { return true; }

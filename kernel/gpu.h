@@ -31,6 +31,8 @@ bool use_record(const char* host_path);
 bool use_host(const char* socket_path);
 // Whether there is a device: the registry has the accelerator only then.
 bool present();
+// Native x86 H.264 registration requires a verified driver and live host, checked before fork.
+bool native_h264();
 // Tuxintosh: a live display client for Intel WindowServer, opt-in during boot.
 void enable_glass();
 bool compositor();

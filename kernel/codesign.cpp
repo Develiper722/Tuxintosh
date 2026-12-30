@@ -301,6 +301,18 @@ void capture_signature(int fd, const struct stat& file, const char* path) {
   proc::publish_signature(g_current.image);
 }
 
+// Check the pinned graphics bundle without adding a second hash implementation.
+bool matches_digest(const uint8_t* data, size_t len, const char* expected) {
+  if (!expected || strlen(expected) != 64) return false;
+  uint8_t sum[32]{};
+  sha256(data, len, sum);
+  constexpr char digits[] = "0123456789abcdef";
+  for (size_t i = 0; i < sizeof sum; ++i)
+    if (expected[2*i] != digits[sum[i] >> 4] || expected[2*i+1] != digits[sum[i] & 15])
+      return false;
+  return true;
+}
+
 // Tuxintosh: pin the complete login executable from the prepared Intel
 // firmware. Unknown revisions are ineligible until verified independently.
 bool measured_login(int fd) {

@@ -28,7 +28,16 @@ __attribute__((constructor)) static void privateSelection(void) {
 // invalidation or address reuse. Other sessions keep Apple's scheduling.
 static _Atomic(VTCompressionSessionRef) streams[32];
 
+// The WebRTC path can select an H.264 level limited to 3600 macroblocks
+// per frame and then submit 1080p. VT accepts the property while the first
+// hardware encode rejects it. Keep this separate from software pacing.
+static _Atomic(VTCompressionSessionRef) large[32];
+
 static void forget(VTCompressionSessionRef session) {
+    for (size_t i = 0; i < sizeof large / sizeof *large; ++i) {
+        VTCompressionSessionRef old = session;
+        atomic_compare_exchange_strong(&large[i], &old, NULL);
+    }
     for (size_t i = 0; i < sizeof streams / sizeof *streams; ++i) {
         VTCompressionSessionRef old = session;
         atomic_compare_exchange_strong(&streams[i], &old, NULL);
@@ -55,7 +64,10 @@ static OSStatus createRealtime(CFAllocatorRef allocator, int32_t width, int32_t 
     OSStatus rc = VTCompressionSessionCreate(allocator, width, height, codec, spec, attributes,
                                               buffers, callback, context, out);
     if (rc == noErr && out && *out) forget(*out);
-    if (rc != kVTParameterErr || codec != kCMVideoCodecType_H264 || !spec || !out ||
+    // Intel AppleGVA can reject this unsupported option with InvalidSession
+    // at creation, before returning a session. Keep all explicit constraints.
+    if ((rc != kVTParameterErr && rc != kVTInvalidSessionErr) ||
+        codec != kCMVideoCodecType_H264 || !spec || !out ||
         CFDictionaryGetValue(spec,kVTVideoEncoderSpecification_EnableLowLatencyRateControl) != kCFBooleanTrue ||
         CFDictionaryGetValue(spec,kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder) == kCFBooleanTrue ||
         CFDictionaryContainsKey(spec,kVTVideoEncoderSpecification_EncoderID)) return rc;
@@ -71,9 +83,37 @@ static OSStatus createRealtime(CFAllocatorRef allocator, int32_t width, int32_t 
     CFRelease(compatible);
     if (retry != noErr || !alternate) return rc;
     forget(alternate);
-    remember(alternate);
+    // AppleGVA treats CompleteFrames as the end of a prediction group.
+    // Flushing that path every frame turns the entire stream into IDRs.
+    CFTypeRef value = NULL;
+    OSStatus property = VTSessionCopyProperty(alternate,
+        kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+        kCFAllocatorDefault, &value);
+    bool accelerated = property == noErr && value == kCFBooleanTrue;
+    if (value) CFRelease(value);
+    if (!accelerated) remember(alternate);
+    else if (width > 0 && height > 0 && ((width + 15LL) / 16) * ((height + 15LL) / 16) > 3600) {
+        for (size_t i = 0; i < sizeof large / sizeof *large; ++i) {
+            VTCompressionSessionRef empty = NULL;
+            if (atomic_compare_exchange_strong(&large[i], &empty, alternate)) break;
+        }
+    }
     *out = alternate;
     return noErr;
+}
+
+static OSStatus property(VTSessionRef session, CFStringRef key, CFTypeRef value) {
+    if (session && key && value && CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
+        for (size_t i = 0; i < sizeof large / sizeof *large; ++i) {
+            if (atomic_load(&large[i]) != session) continue;
+            if (CFEqual(value, kVTProfileLevel_H264_High_3_1))
+                value = kVTProfileLevel_H264_High_AutoLevel;
+            else if (CFEqual(value, kVTProfileLevel_H264_Baseline_3_1))
+                value = kVTProfileLevel_H264_Baseline_AutoLevel;
+            break;
+        }
+    }
+    return VTSessionSetProperty(session,key,value);
 }
 
 static void invalidate(VTCompressionSessionRef session) {
@@ -122,3 +162,5 @@ static OSStatus submit(VTCompressionSessionRef session, CVImageBufferRef image,
 BIND(createRealtime, VTCompressionSessionCreate);
 BIND(submit, VTCompressionSessionEncodeFrame);
 BIND(invalidate, VTCompressionSessionInvalidate);
+
+BIND(property, VTSessionSetProperty);
