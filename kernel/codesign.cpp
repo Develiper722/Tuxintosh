@@ -14,6 +14,10 @@
 #include <string_view>
 
 #include "darwin.h"
+#ifdef __x86_64__
+#include "hostlink.h"
+#include "login_display.h"
+#endif
 #include "image_signature.h"
 #include "loader.h"
 #include "macho.h"
@@ -243,7 +247,14 @@ const Sig* sig_of(const char* path, const proc::ImageSignature& image) {
 
   char host[path::kMax];
   if (path::resolve(path, true, host)) return nullptr;
+#ifdef __x86_64__
+  // The session loader can select a packaged login helper instead of the
+  // guest file. Reopen that same image for WindowServer's peer queries.
+  // Still require the mapped file identity and signature below.
+  int fd = loader::open_session_image(path, host, hostlink::g_dual_panel, true);
+#else
   int fd = open(host, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+#endif
   if (fd < 0) return nullptr;
   struct stat st;
   Sig candidate{};
