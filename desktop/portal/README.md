@@ -20,13 +20,26 @@ For X11 applications, install Xwayland 23.1 or newer, XCB and xcb-util-cursor de
 
 The [satellite patch](satellite-output-focus.patch) is under the upstream MPL 2.0 license. It allows the Qt compositor’s xdg_wm_base version 1 and permits keyboard focus when an older Wayland output lacks a name. It includes tests for unnamed outputs, focus before an output enter event and the xdg-output name fallback. Older shell versions have limited popup repositioning. The build installs the upstream license beside the executable.
 
+## Offscreen GPU check
+
+From the repository root, compile the standalone DMA-BUF test. Choose an accessible render node and set its matching vendor to `amd` or `nvidia`.
+
+```sh
+mkdir -p build
+c++ -std=c++20 -O1 $(pkg-config --cflags libdrm vulkan) \
+  desktop/portal/tests/gpu-roundtrip.cpp -o build/gpu-roundtrip $(pkg-config --libs vulkan)
+TUX_GPU_VENDOR=amd TUXINTOSH_RENDER_NODE=/dev/dri/renderD128 build/gpu-roundtrip
+```
+
+The test compares a synthetic image byte for byte after direct and staged transfers on each eligible single-plane modifier. It needs no Mac session or physical display. Test full window presentation separately.
+
 ## Rendering and input
 
 Native Wayland clients negotiate a seat up to version 5 on Qt 6.4, so programs such as Electron receive the end of each mouse wheel update. The packaged Xwayland satellite retains its version 4 adapter. A client must reconnect to renegotiate its seat. Reopen existing Linux windows after upgrading.
 
 Focus changes release abandoned drags and reconcile button and modifier state. The bridge checks its event pipe when reconnecting and drains queued fallback events before resuming direct delivery.
 
-* The broker and compositor select an NVIDIA render node through Vulkan. To request a particular node, set `TUXINTOSH_RENDER_NODE` to the corresponding DRM device path. The accelerated path requires a compatible NVIDIA driver.
+* The broker and compositor share the Metal host's NVIDIA or AMD RADV render node. To request a particular node, set `TUXINTOSH_RENDER_NODE` to its DRM device path. For 32-bit games on distributions with separate Vulkan manifests, install the matching i686 driver package alongside the x86-64 driver.
 * Eligible single-plane DMA-BUF frames stay alive until the receiver finishes a GPU transfer. AppKit presents the resulting Metal texture. Other supported layouts use GPU staging, with up to three frames per surface and 256 MiB total per broker. Shared-memory clients can supply pixels without DMA-BUF.
 * Relative mouse input needs a focused window, a pointer lock or confinement request, and active input capture. Losing focus or missing a heartbeat releases capture.
 * A confirmed camera lock hides the macOS pointer. In a confined menu the native pointer follows the game's clipped coordinates. An explicit invisible cursor lets a game draw its own. Releasing the lock, switching apps or closing the window restores normal cursor handling. A stale portal loses its cursor lease after one second. This uses Wayland pointer signals, including those translated from X11. A game that never signals a mode change may need separate handling.

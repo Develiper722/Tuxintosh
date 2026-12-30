@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -21,7 +22,13 @@ inline std::optional<PortalDevice> portalDevice(VkPhysicalDevice device) {
     info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     info.pNext = &drm;
     vkGetPhysicalDeviceProperties2(device, &info);
-    if (info.properties.vendorID != 0x10de || !drm.hasRender)
+    const auto vendor = info.properties.vendorID;
+    if (!drm.hasRender || (vendor != 0x10de && vendor != 0x1002))
+        return std::nullopt;
+    // Match the Reims host even when multiple ICDs are visible. Both
+    // directions of an opaque-fd transfer must use the same adapter.
+    const char *selected = std::getenv("TUX_GPU_VENDOR");
+    if (selected && *selected && std::strcmp(selected, vendor == 0x1002 ? "amd" : "nvidia"))
         return std::nullopt;
     const dev_t render = makedev(drm.renderMajor, drm.renderMinor);
     if (const char *path = std::getenv("TUXINTOSH_RENDER_NODE"); path && *path) {

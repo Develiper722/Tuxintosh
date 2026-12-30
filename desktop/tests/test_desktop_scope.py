@@ -88,7 +88,13 @@ def reject(*args, **kwargs):
     raise AssertionError("unexpected external launch")
 subprocess.Popen = reject
 worker.__globals__["desktop_scope"] = check
-args = types.SimpleNamespace(display_only=False, software=False, primary=None, secondary=None,
+# Reach the accelerated launch branch even on a machine with no GPU or guest.
+api = worker.__globals__
+api["select_gpu"] = lambda mode, node: dict(TUX_GPU_VENDOR="amd", TUX_GPU_ICD="/fixture.json")
+bundle = api["DEFAULT_ROOT"] / "System/Library/Extensions" / api["BUNDLE"] / "Contents/MacOS"
+bundle.mkdir(parents=True)
+(bundle / "reims-graphics").touch()
+args = types.SimpleNamespace(display_only=False, software=False, gpu="auto", primary=None, secondary=None,
                              size="1920x1080", rate=72, diagnostic=False)
 assert worker(args, None, open("lock","a")) == 77
 """

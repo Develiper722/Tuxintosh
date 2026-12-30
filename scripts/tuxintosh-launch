@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Tuxintosh with a private Reims Vulkan service for the Intel Metal driver."""
+"""Launch Tuxintosh with Reims on Mesa RADV or NVIDIA Vulkan."""
 import argparse
 import ctypes as c
 import re
@@ -47,7 +47,10 @@ def installation_root():
 
 DEFAULT_ROOT = installation_root()
 BUNDLE = "reims-graphics.bundle"
-ICD = "/usr/share/vulkan/icd.d/nvidia_icd.json"
+ICD_DIRS = tuple(Path(base) / "vulkan/icd.d" for base in ("/etc", "/usr/local/share", "/usr/share"))
+ICD_NAMES = {"amd": ("radeon_icd.x86_64.json", "radeon_icd.json"),
+             "nvidia": ("nvidia_icd.x86_64.json", "nvidia_icd.json")}
+VENDORS = {0x1002: "amd", 0x10de: "nvidia"}
 STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 LEGACY_STATE = STATE_HOME / "apfelkern-metal"
 STATE = (LEGACY_STATE if LEGACY_STATE.is_dir() or DEFAULT_ROOT.parent.name == "Apfelkern"
@@ -145,12 +148,90 @@ def gpu_page_policy():
             note("Could not restore the launcher's page policy.")
 
 
-def begin_gpu(addr, verbose, portal_dir=None):
+def select_gpu(preference, requested_node=None, *, drm=Path("/sys/class/drm"),
+               dev=Path("/dev/dri"), dirs=ICD_DIRS):
+    """Match a native 64-bit ICD to a usable render node. Ignore VFIO devices."""
+    manifests = {}
+    for vendor, names in ICD_NAMES.items():
+        for directory in dirs:
+            match = next((directory / name for name in names if (directory / name).is_file()), None)
+            if match:
+                manifests[vendor] = str(match)
+                break
+    requested = Path(requested_node).resolve() if requested_node else None
+    choices = []
+    for render in sorted(drm.glob("renderD[0-9]*")):
+        node = dev / render.name
+        if requested and node != requested:
+            continue
+        device = render / "device"
+        try:
+            vendor = VENDORS.get(int((device / "vendor").read_text(), 16))
+            if vendor not in manifests or preference not in ("auto", vendor):
+                continue
+            if not os.access(node, os.R_OK | os.W_OK):
+                continue
+            pci = device.resolve().name
+            boot = device / "boot_vga"
+            preferred = boot.is_file() and boot.read_text().strip() == "1"
+        except (OSError, ValueError):
+            continue
+        choices.append((not preferred, vendor != "nvidia", str(node), vendor, pci))
+    if choices:
+        _, _, node, vendor, pci = min(choices)
+        selected = dict(TUX_GPU_VENDOR=vendor, TUX_GPU_ICD=manifests[vendor],
+                        TUXINTOSH_RENDER_NODE=node)
+        if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", pci):
+            # Reims and Mesa both understand DRI_PRIME's PCI selector. Avoid
+            # picking a different card for shared images on multi-GPU hosts.
+            selected["DRI_PRIME"] = "pci-" + pci.replace(":", "_").replace(".", "_")
+        return selected
+    # Proprietary NVIDIA Vulkan can work without nvidia-drm modesetting.
+    if (not requested and preference in ("auto", "nvidia") and "nvidia" in manifests
+            and os.access(dev.parent / "nvidiactl", os.R_OK | os.W_OK)):
+        return dict(TUX_GPU_VENDOR="nvidia", TUX_GPU_ICD=manifests["nvidia"])
+    raise RuntimeError(f"No usable Vulkan GPU for {requested or preference} (Mesa RADV or NVIDIA required)")
+
+
+def portal_available(selected):
+    # NVIDIA can expose Vulkan through /dev/nvidiactl alone. The broker needs
+    # a DRM device to identify both ends of each DMA-BUF handoff.
+    if not selected.get("TUXINTOSH_RENDER_NODE"):
+        note("No accessible DRM render node. Starting Metal without the Linux desktop bridge.")
+        return False
+    return True
+
+
+def graphics_environment(source, selected):
+    """Avoid inherited offload settings overriding the chosen device."""
+    env = source.copy()
+    for key in ("DRI_PRIME", "MESA_VK_DEVICE_SELECT", "VK_LOADER_DEVICE_SELECT",
+                "MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE", "TUXINTOSH_RENDER_NODE"):
+        env.pop(key, None)
+    if selected["TUX_GPU_VENDOR"] == "amd":
+        for key in ("__GLX_VENDOR_LIBRARY_NAME", "__EGL_VENDOR_LIBRARY_FILENAMES",
+                    "__EGL_VENDOR_LIBRARY_DIRS", "__NV_PRIME_RENDER_OFFLOAD",
+                    "__NV_PRIME_RENDER_OFFLOAD_PROVIDER", "__VK_LAYER_NV_optimus"):
+            env.pop(key, None)
+    else:
+        env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
+    env.update(selected)
+    env.update(VK_DRIVER_FILES=selected["TUX_GPU_ICD"], VK_ICD_FILENAMES=selected["TUX_GPU_ICD"])
+    return env
+
+
+def use_default_heap(selected):
+    # Keep the standard host and guest allocators on RADV. Finder repeatedly
+    # exited during login on Tahoe 26.7.3 with the custom heap settings.
+    return os.getenv("TUX_DEFAULT_HEAP", "1" if selected["TUX_GPU_VENDOR"] == "amd" else "0") == "1"
+
+
+def begin_gpu(addr, verbose, selected, portal_dir=None):
     home = STATE / "driver"
     home.mkdir(exist_ok=True, mode=0o700)
-    env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
-               VK_DRIVER_FILES=ICD, VK_ICD_FILENAMES=ICD, REIMS_VGPU_LOG="info")
-    if os.getenv("TUX_DEFAULT_HEAP") != "1":
+    env = graphics_environment(os.environ, selected)
+    env.update(HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"), REIMS_VGPU_LOG="info")
+    if not use_default_heap(selected):
         env.setdefault("MALLOC_ARENA_MAX", "8")
         env.setdefault("MALLOC_MMAP_THRESHOLD_", "262144")
     if portal_dir is not None:
@@ -161,8 +242,6 @@ def begin_gpu(addr, verbose, portal_dir=None):
                    TUXINTOSH_PORTAL_DIR=str(portal_dir))
         if verbose:
             env["TUXINTOSH_PORTAL_TRACE"] = "1"
-    for name in ("DRI_PRIME", "MESA_VK_DEVICE_SELECT", "VK_LOADER_DEVICE_SELECT"):
-        env.pop(name, None)
     cmd = [HERE / "bin/gpu-host", *(["-v"] if verbose else []), "--surface-ram", str(SURFACE_MB), addr]
     log = STATE / "gpu.log"
     if log.is_file():
@@ -445,8 +524,8 @@ def metal_kernel(args, env):
     return KERNEL
 
 
-def mac_heap_defaults():
-    if os.getenv("TUX_DEFAULT_HEAP") == "1":
+def mac_heap_defaults(selected):
+    if use_default_heap(selected):
         return []
     values = ("MallocNanoMaxMagazines=1", "MallocMaxMagazines=1", "MallocMaxMediumMagazines=1",
               "MallocLargeExpandedCacheThreshold=34359738368")
@@ -457,8 +536,10 @@ def mac_heap_defaults():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--display-only", action="store_true", help="use the original kernel with NVIDIA display scaling")
+    mode.add_argument("--display-only", action="store_true", help="use the original kernel with host OpenGL display scaling")
     mode.add_argument("--software", action="store_true", help="use the original kernel and software display")
+    parser.add_argument("--gpu", choices=("auto", "amd", "nvidia"), default="auto",
+                        help="Vulkan driver for Metal (default: auto, AMD uses Mesa RADV)")
     parser.add_argument("--diagnostic", action="store_true", help="include per-client GPU timings for this run")
     parser.add_argument("--apps-only", action="store_true", help="use Metal in apps and software desktop composition")
     parser.add_argument("--rate", type=int, choices=range(10,301), metavar="HZ", default=None,
@@ -567,11 +648,21 @@ def run_desktop(args, monitor, lock, previous):
     for key in ("TUX_DUAL_DISPLAY","TUX_CAPTURE_PIPE","TUX_MAC_ROOT","TUX_LINUX_MOUNT","TUX_BRIDGE_DIR"):
         env.pop(key, None)
     env.pop("APFELKERN_SOFTWARE", None)
+    selected = None
     if args.software:
         env["TUXINTOSH_SOFTWARE"] = "1"
     else:
         env.pop("TUXINTOSH_SOFTWARE", None)
-        env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
+        try:
+            gpu = select_gpu(args.gpu, os.getenv("TUXINTOSH_RENDER_NODE"))
+            env = graphics_environment(env, gpu)
+            if not args.display_only:
+                if not (DEFAULT_ROOT / "System/Library/Extensions" / BUNDLE / "Contents/MacOS/reims-graphics").is_file():
+                    raise RuntimeError("Metal driver missing from the Mac")
+                selected = gpu
+        except (OSError, RuntimeError) as exc:
+            if not args.display_only:
+                note(f"{exc}. Using the original display mode.")
     cmd = [APP, "--scratch", SCRATCH, "--shutdown-on-close",
            "--panel", args.size, "--refresh", str(args.rate)]
     if dedicated and args.primary:
@@ -595,16 +686,17 @@ def run_desktop(args, monitor, lock, previous):
         signal.signal(sig, request_close)
     signal.pthread_sigmask(signal.SIG_SETMASK, previous)
     try:
-        if not (closing or args.display_only or args.software):
+        if not closing and selected:
             scoped = desktop_scope()
             if args.diagnostic:
                 note(f"Desktop resource scope confirmed={int(scoped)}")
         if closing:
             return 1
         manager = HERE / "bin/linux-apps"
-        if (not (args.display_only or args.software) and manager.is_file()
+        if (selected and manager.is_file()
                 and (DEFAULT_ROOT / "Library/TuxMetadata").is_file()
-                and os.environ.get("TUX_DESKTOP", "1") != "0"):
+                and os.environ.get("TUX_DESKTOP", "1") != "0"
+                and portal_available(selected)):
             try:
                 portals = STATE / ("portals-" + secrets.token_hex(6))
                 if len(os.fsencode(portals / "2147483647.sock.out")) > 107:
@@ -627,20 +719,18 @@ def run_desktop(args, monitor, lock, previous):
                 if portal_dir is not None:
                     shutil.rmtree(portal_dir, ignore_errors=True)
                     portal_dir = None
-        if not (args.display_only or args.software):
+        if selected:
             addr = "@tuxintosh-" + secrets.token_hex(16)
             try:
-                if not Path(ICD).is_file():
-                    raise RuntimeError("NVIDIA Vulkan driver unavailable")
-                if not (DEFAULT_ROOT / "System/Library/Extensions" / BUNDLE / "Contents/MacOS/reims-graphics").is_file():
-                    raise RuntimeError("Metal driver missing from the Mac")
-                host = begin_gpu(addr, args.diagnostic, portal_dir)
+                if args.diagnostic:
+                    note(f"Vulkan selection: {selected}")
+                host = begin_gpu(addr, args.diagnostic, selected, portal_dir)
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
             else:
                 kernel = metal_kernel(args, env)
                 cmd.extend(["--root", DEFAULT_ROOT, "--kernel", kernel, "--kernel-arg=--gpu", "--kernel-arg=" + addr])
-                cmd.extend(mac_heap_defaults())
+                cmd.extend(mac_heap_defaults(selected))
                 try:
                     # Tuxintosh: keep the Intel compatibility identifier intact.
                     # Supply the native inventory to the matching Metal kernel.
@@ -651,10 +741,10 @@ def run_desktop(args, monitor, lock, previous):
                     panel = pc["panel_identity"](monitor.replace("HDMI-A-", "HDMI-", 1) if monitor else None)
                     if panel:
                         cmd.extend(["--kernel-arg=--pc-monitor", "--kernel-arg=" + panel])
-                    card = pc["video_device"]()
+                    card = pc["video_device"](env=env)
                     if card:
                         cmd.extend(["--kernel-arg=--pc-vram", f"--kernel-arg={card[1]},{card[0]}"])
-                except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                     note(f"PC inventory partially unavailable: {exc}")
                 if args.diagnostic:
                     cmd.extend(["--kernel-arg=--log", "--kernel-arg=frames"])
@@ -667,7 +757,8 @@ def run_desktop(args, monitor, lock, previous):
                     cmd.append("--kernel-arg=--gpu-glass")
                 for name in GPU_EXCLUDE:
                     cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + name])
-                note("Metal via Reims and NVIDIA Vulkan is ready. Metal excluded for ChatGPT graphics helpers.")
+                driver = "AMD RADV" if selected["TUX_GPU_VENDOR"] == "amd" else "NVIDIA"
+                note(f"Metal via Reims and {driver} Vulkan is ready. Metal excluded for ChatGPT graphics helpers.")
                 if portal_dir is not None and manager.is_file():
                     if os.environ.get("TUX_LINUX_FILES","1")!="0":
                         try:
@@ -687,7 +778,7 @@ def run_desktop(args, monitor, lock, previous):
                              "--root", str(DEFAULT_ROOT), "--package", str(HERE.parent),
                              "--socket-dir", str(portal_dir), "--panel", args.size,
                              "--rate", str(args.rate), "--watch-pid", str(os.getpid())],
-                            env=dict(os.environ,TUX_SESSION_DIR=str(desktop.run) if desktop else "",
+                            env=dict(graphics_environment(os.environ, selected), TUX_SESSION_DIR=str(desktop.run) if desktop else "",
                                 TUX_LINUX_MOUNT=str(desktop.mount) if desktop else ""),
                             stdin=subprocess.DEVNULL)
                     except OSError as exc:
