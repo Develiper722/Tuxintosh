@@ -100,6 +100,8 @@ If setup finds an earlier installation, it reuses the existing system and lock d
 
 Keep a copy of the prior build and back up the guest before upgrading. Never run two versions against the same guest at once.
 
+New Tahoe installs include Apple’s **Apps** icon in the default Dock when available. Upgrades preserve your layout. To add it yourself, press **Shift-Command-G** in Finder, enter `/System/Applications`, then drag **Apps** to the app side of the Dock. You can also [open the Apps view in Spotlight](https://support.apple.com/guide/mac-help/open-apps-in-spotlight-mh35840/mac) with **Command-Space**, then **Command-1**.
+
 ### 3. Add Linux apps, Finder and Spotlight
 
 Read the [dependencies and file access notes](desktop/README.md) first. Keep the guest closed. The SDK must include Intel framework stubs. Apple software and SDKs are supplied separately and remain subject to Apple's license terms.

@@ -1234,6 +1234,34 @@ func sealMacSystemFiles(root string) error {
 	return nil
 }
 
+const macAppsPath = "System/Applications/Apps.app"
+
+// Apps is Tahoe's Spotlight launcher. Leave the old Dock defaults alone on
+// images without Apple's launcher, including partial installations.
+func hasMacAppsLauncher(root string) bool {
+	system, err := os.OpenRoot(root)
+	if err != nil {
+		return false
+	}
+	defer system.Close()
+	const contents = macAppsPath + "/Contents/"
+	exe, err := system.Stat(contents + "MacOS/Apps")
+	if err != nil || !exe.Mode().IsRegular() || exe.Size() == 0 || exe.Mode()&0o111 == 0 {
+		return false
+	}
+	meta, err := system.Stat(contents + "Info.plist")
+	if err != nil || !meta.Mode().IsRegular() || meta.Size() > 1<<20 {
+		return false
+	}
+	raw, err := system.ReadFile(contents + "Info.plist")
+	if err != nil {
+		return false
+	}
+	var app struct{ CFBundleIdentifier, CFBundleExecutable string }
+	_, err = plist.Unmarshal(raw, &app)
+	return err == nil && app.CFBundleIdentifier == "com.apple.apps.launcher" && app.CFBundleExecutable == "Apps"
+}
+
 // prepareMacOSData initializes a macOS root extracted from an IPSW so it boots directly to the
 // macOS LoginWindow and Aqua desktop for user "darwin" (password "darwin").
 func prepareMacOSData(root string) error {
@@ -1428,6 +1456,9 @@ func prepareMacOSData(root string) error {
 		{"Calculator", "file:///System/Applications/Calculator.app"},
 		{"Activity Monitor", "file:///System/Applications/Utilities/Activity%20Monitor.app"},
 		{"System Settings", "file:///System/Applications/System%20Settings.app"},
+	}
+	if hasMacAppsLauncher(root) {
+		dockApps = append(dockApps, [2]string{"Apps", "file:///" + macAppsPath})
 	}
 	tiles := make([]any, 0, len(dockApps))
 	for i, a := range dockApps {
