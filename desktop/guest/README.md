@@ -10,6 +10,7 @@ The Mac UI uses Apple's Spotlight panel and Finder. These guest components work 
 | `AccountEvents` | Registers the native account and catalog services for a GUI login and retries on relevant app activations. |
 | `TuxMetadata` | Answers a subset of metadata queries for Spotlight, Finder and `mdfind` through the agent. Uses the guest's MetadataUtilities framework. |
 | Disk image helpers | The optional [disk opener](../../guest/disk-opener/) supplies the Finder app and read-only command-line client. The installer expects both in the driver directory when enabled. |
+| `TuxRealtimeVideo.dylib` | Retries a failed low-latency H.264 encoder request for the Mac Discord renderer and Skydive. |
 | `TuxLauncherGL.dylib` | Lets the Minecraft launcher read a real OpenGL version when its first pixel format is unavailable. |
 
 ## Build and registration
@@ -31,6 +32,16 @@ desktop/guest/install.py --root "$HOME/.local/share/Apfelkern/root" \
 The installer derives a job cache from the active guest cache and leaves the firmware backup untouched. It refuses to replace an existing metadata service or unknown files in a target bundle. Updates go through staged copies with rollback on errors. Re-running against an unchanged installation leaves the files in place. If a later firmware preparation regenerates the job cache, repeat registration after preparation.
 
 The Linux application manager generates the login script that registers the Finder components and starts TuxIndex. This installer does not manage login preferences or Finder favorites. To pin Linux, open `/Volumes` in Finder and drag Linux to Favorites.
+
+## Real-time H.264
+
+On Intel guests, a working screen preview can still lead to a stalled video stream. Discord can capture 30 frames each second and then fail to create its VideoToolbox encoder with `-12902`. A switch to VP8 can cost frames on a busy screen when the available upload rate falls.
+
+The kernel selects the packaged video helper for the Discord renderer in `/Applications/Discord.app` and its versioned per-user installation under `Library/Application Support/discord/app-MAJOR.MINOR.PATCH`. The browser, updater, generic helper and other applications keep their existing encoder selection. The helper also supports Skydive.
+
+The original request runs first. On a matching H.264 parameter error the helper retries without the unsupported low-latency rate control option. Hardware-only requests and explicitly selected encoders retain their original behavior. If the Discord renderer omits a frame duration, the retry uses the encoder’s expected frame rate when available. This leaves supplied durations and presentation timestamps intact. Retried sessions flush through each accepted timestamp, including the last frame on a still screen. This can use additional CPU. Apple's software encoder may be selected.
+
+Use `tests/check-dual.sh` to check program selection. For a live check, compare capture rate, codec, encoded frames, packet loss and available bitrate over the same moving scene. The helper leaves resolution, frame rate, screen permissions, network routing and congestion control to the app and system. Limited upload speed or packet loss can still reduce playback quality.
 
 ## Apple Account support
 

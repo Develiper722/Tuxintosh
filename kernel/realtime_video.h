@@ -16,19 +16,42 @@ inline constexpr char kVideoBinding[] =
 inline constexpr char kGLBinding[] =
     "DYLD_INSERT_LIBRARIES=/Library/Application Support/Apfelkern/TuxLauncherGL.dylib";
 
+// The Mac client runs voice and screen sharing in the renderer. Its
+// self-updater puts the active bundle in app-MAJOR.MINOR.PATCH. Match only
+// that executable, never the updater, browser, GPU or generic helper.
+inline bool discordRenderer(const char* bundle) {
+  return !strcmp(bundle, "/Discord.app/Contents/Frameworks/"
+                          "Discord Helper (Renderer).app/Contents/MacOS/Discord Helper (Renderer)");
+}
+
+inline bool discordUpdateRenderer(const char* tail) {
+  constexpr char prefix[] = "/Library/Application Support/discord/app-";
+  if (strncmp(tail, prefix, sizeof prefix - 1)) return false;
+  const char* p = tail + sizeof prefix - 1;
+  for (unsigned part = 0; part < 3; ++part) {
+    if (part != 0 && *p++ != '.') return false;
+    if (*p < '0' || *p > '9') return false;
+    do { ++p; } while (*p >= '0' && *p <= '9');
+  }
+  return discordRenderer(p);
+}
+
 inline Driver driverFor(const char* exe) {
-  // The game, Java, Chromium helpers and native updater never inherit the
-  // bootstrap's renderer policy.
   if (!strcmp(exe, "/Applications/Minecraft.app/Contents/MacOS/launcher")) return Driver::launcherGL;
   // ChatGPT ships a nested companion and may refresh its independent
   // copy. Select only the main executable in either location, never a
   // staging directory, the updater, or the background helper.
   if (!strcmp(exe, "/Applications/ChatGPT.app/Contents/Resources/Skydive.app/Contents/MacOS/Skydive"))
     return Driver::realtime;
+  constexpr char apps[] = "/Applications";
+  if (!strncmp(exe, apps, sizeof apps - 1) && discordRenderer(exe + sizeof apps - 1))
+    return Driver::realtime;
   constexpr char suffix[] = "/.codex/skydive/Skydive.app/Contents/MacOS/Skydive";
   if (strncmp(exe, "/Users/", 7)) return Driver::none;
-  const char* tail = strchr(exe + 7, '/');
-  return tail && tail != exe + 7 && !strcmp(tail, suffix) ? Driver::realtime : Driver::none;
+  const char* user = exe + 7;
+  const char* tail = strchr(user, '/');
+  if (!tail || tail == user || !strncmp(user, "./", 2) || !strncmp(user, "../", 3)) return Driver::none;
+  return !strcmp(tail, suffix) || discordUpdateRenderer(tail) ? Driver::realtime : Driver::none;
 }
 
 // A guest copy is optional. Accept only this kernel package's exact build,

@@ -33,7 +33,7 @@ link=("$ld" -arch x86_64 -platform_version macos 13.0 "$version" -syslibroot "$s
       -adhoc_codesign -no_fixup_chains -lSystem -lobjc -framework Foundation)
 "${cc[@]}" -fno-objc-arc -c RealtimeVideo.c -o "$stage/RealtimeVideo.o"
 "$ld" -arch x86_64 -platform_version macos 13.0 "$version" -syslibroot "$sdk" \
-    -adhoc_codesign -no_fixup_chains -lSystem -framework CoreFoundation -framework VideoToolbox \
+    -adhoc_codesign -no_fixup_chains -lSystem -framework CoreFoundation -framework VideoToolbox -framework CoreMedia \
     -dylib -install_name @rpath/TuxRealtimeVideo.dylib -o "$stage/TuxRealtimeVideo.dylib" "$stage/RealtimeVideo.o"
 install -m755 "$stage/TuxRealtimeVideo.dylib" "$driver/TuxRealtimeVideo.dylib"
 "${cc[@]}" -fno-objc-arc -c LauncherGL.m -o "$stage/LauncherGL.o"

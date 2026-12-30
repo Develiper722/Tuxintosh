@@ -1,18 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <CoreFoundation/CoreFoundation.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <mach-o/dyld.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool discordRenderer;
 
 // The compatibility selection is for this executable alone.
 __attribute__((constructor)) static void privateSelection(void) {
     const char *selection = getenv("DYLD_INSERT_LIBRARIES");
     if (selection && !strcmp(selection, "/Library/Application Support/Apfelkern/TuxRealtimeVideo.dylib"))
         unsetenv("DYLD_INSERT_LIBRARIES");
+    char executable[1024];
+    uint32_t capacity = sizeof executable;
+    if (!_NSGetExecutablePath(executable, &capacity)) {
+        const char *name = strrchr(executable, '/');
+        discordRenderer = name && !strcmp(name + 1, "Discord Helper (Renderer)");
+    }
 }
 
 #include <stdatomic.h>
-#include <stdbool.h>
 
 // Keep no retained sessions or frame data. Only streams created by the
 // fallback need flushing. Slots are never dereferenced and are cleared on
@@ -72,9 +81,29 @@ static void invalidate(VTCompressionSessionRef session) {
     VTCompressionSessionInvalidate(session);
 }
 
+// WebRTC can submit a valid presentation timestamp and kCMTimeInvalid
+// duration. Under congestion the gaps between submitted frames may be
+// several times the requested interval. Give the fallback encoder the
+// negotiated frame period for rate control, never change presentation time.
+static CMTime frameDuration(VTCompressionSessionRef session, CMTime duration) {
+    if (CMTIME_IS_VALID(duration)) return duration;
+    CFTypeRef value = NULL;
+    OSStatus status = VTSessionCopyProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate,
+                                             kCFAllocatorDefault, &value);
+    if (!value) return duration;
+    double hz = 0;
+    if (!status && CFGetTypeID(value) == CFNumberGetTypeID() &&
+        CFNumberGetValue(value, kCFNumberDoubleType, &hz) && hz >= 1 && hz <= 240)
+        duration = CMTimeMake(1000, (int32_t)(hz * 1000.0 + 0.5));
+    CFRelease(value);
+    return duration;
+}
+
 static OSStatus submit(VTCompressionSessionRef session, CVImageBufferRef image,
                        CMTime pts, CMTime duration, CFDictionaryRef options,
                        void *frame, VTEncodeInfoFlags *flags) {
+    if (discordRenderer && CMTIME_IS_NUMERIC(pts) && realtime(session))
+        duration = frameDuration(session, duration);
     OSStatus rc = VTCompressionSessionEncodeFrame(session, image, pts, duration,
                                                   options, frame, flags);
     // The standard encoder can keep the last six frames indefinitely on a
