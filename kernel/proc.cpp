@@ -51,6 +51,7 @@
 #include "darwin.h"
 #include "ipc.h"
 #include "kevent.h"
+#include "image_signature.h"
 #include "loader.h"
 #include "log.h"
 #include "path.h"
@@ -80,6 +81,7 @@ namespace {
 namespace d = idroid::darwin;
 
 pid_t fork_guest(apfelkern::host_pid::Identity& binding) {  // Apfelkern
+  trap::signatures_before_fork();
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();
@@ -111,6 +113,7 @@ pid_t fork_guest(apfelkern::host_pid::Identity& binding) {  // Apfelkern
   hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
+  trap::signatures_after_fork();
   errno = saved_errno;
   return child;
 }
@@ -137,6 +140,7 @@ struct Proc {
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
   uint64_t self_kill;             // Apfelkern: outstanding self-KILL token, under table lock
+  ImageSignature signature;
   char path[512];
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
@@ -754,7 +758,11 @@ int task_of_pid(int32_t pid) {
       ids.svgid = ids.egid;
     }
   }
-  snprintf(self().path, sizeof self().path, "%s", path_buf);
+  {
+    shm::Hold h(g->lock);
+    self().signature = {};
+    snprintf(self().path, sizeof self().path, "%s", path_buf);
+  }
   set_comm(self(), path_buf);
   if (g->app_trace) {
     AppEvent old, image;
@@ -1698,6 +1706,7 @@ trap::Sys fork() {
     memcpy(p.container, self().container, sizeof p.container);
     p.responsible = self().responsible;
     p.task = slot;
+    p.signature = self().signature;  // A plain fork keeps the mapped executable.
     snprintf(p.path, sizeof p.path, "%s", self().path);
     memcpy(p.comm, self().comm, sizeof p.comm);
     self().forks++;
@@ -2724,6 +2733,20 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
     shm::wake_all(&g->events);
   }
   return trap::Sys::ok();
+}
+
+void publish_signature(const ImageSignature& image) {
+  shm::Hold h(g->lock);
+  self().signature = image;
+}
+
+bool image_of(int32_t pid, char* out, size_t cap, ImageSignature& image) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return false;
+  snprintf(out, cap, "%s", p->path);
+  image = p->signature;
+  return true;
 }
 
 bool path_of(int32_t pid, char* out, size_t cap) {

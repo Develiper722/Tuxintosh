@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "image_signature.h"
 #include "loader.h"
 #include "identity.h"
 
@@ -1218,6 +1219,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (mh && filetype == 2 && platform == 1)
     out->accounting_login = apfelkern::accounting::image(fd, guest_path, host);
 #endif
+  // Use exactly the open Mach-O that supplied the executable mappings.
+  // A later path lookup can name a different build after an atomic update.
+  if (mh && filetype == 2) trap::capture_signature(fd, st, guest_path);
   close(fd);
   if (!mh) return 8;
   out->mh = mh;

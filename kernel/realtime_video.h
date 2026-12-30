@@ -20,6 +20,11 @@ inline Driver driverFor(const char* exe) {
   // The game, Java, Chromium helpers and native updater never inherit the
   // bootstrap's renderer policy.
   if (!strcmp(exe, "/Applications/Minecraft.app/Contents/MacOS/launcher")) return Driver::launcherGL;
+  // ChatGPT ships a nested companion and may refresh its independent
+  // copy. Select only the main executable in either location, never a
+  // staging directory, the updater, or the background helper.
+  if (!strcmp(exe, "/Applications/ChatGPT.app/Contents/Resources/Skydive.app/Contents/MacOS/Skydive"))
+    return Driver::realtime;
   constexpr char suffix[] = "/.codex/skydive/Skydive.app/Contents/MacOS/Skydive";
   if (strncmp(exe, "/Users/", 7)) return Driver::none;
   const char* tail = strchr(exe + 7, '/');

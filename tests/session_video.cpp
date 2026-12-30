@@ -22,6 +22,12 @@ int main() {
   assert(driverFor("/Applications/Other.app/Contents/MacOS/launcher") == Driver::none);
   assert(driverFor("/Applications/Minecraft.app/Contents/MacOS/launcher-Helper") == Driver::none);
   assert(driverFor("/Users/test/.codex/skydive/Skydive.app/Contents/MacOS/Skydive") == Driver::realtime);
+  assert(driverFor("/Applications/ChatGPT.app/Contents/Resources/Skydive.app/Contents/MacOS/Skydive") == Driver::realtime);
+  assert(driverFor("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT") == Driver::none);
+  assert(driverFor("/Users/test/.codex/skydive/.refresh-a/Skydive.app/Contents/MacOS/Skydive") == Driver::none);
+  assert(driverFor("/Users/test/.codex/skydive/Skydive.app/Contents/SharedSupport/SkydiveHelper.app/"
+                   "Contents/MacOS/SkydiveHelper") == Driver::none);
+  assert(driverFor("/tmp/Skydive.app/Contents/MacOS/Skydive") == Driver::none);
   assert(driverFor("/Users/test/Library/Java/bin/java") == Driver::none);
   char gl[128] = "/test/metal/kernel/ikernel-dual";
   assert(packageVideoPath(gl, sizeof gl, Driver::launcherGL));
