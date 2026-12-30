@@ -61,7 +61,7 @@ mod tests;
 /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
 /// history.
 // Tuxintosh: reserve the AP range so the fork cannot reuse upstream lowerings.
-pub const SEMANTICS_VERSION: u32 = 0x4150_0003;
+pub const SEMANTICS_VERSION: u32 = 0x4150_0004;
 
 /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
 /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
