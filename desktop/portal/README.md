@@ -42,6 +42,8 @@ After the first GPU buffer has been negotiated, the compositor can submit anothe
 
 AppKit watches for completed frame metadata appearing in the app’s private surface directory. The refresh timer remains available for dropped notifications, clipboard work and incomplete frames. Each surface submits one frame at a time. A worker waits for Metal while the main thread handles pointer and window events. If several frames arrive during the wait, the renderer reads the newest one when it can reuse the upload buffer. If a GPU command fails, the app requests a fresh copy of the current frame once. The compositor ignores stale requests and shared-memory frames.
 
+For shared-memory windows, the reader can fill an existing shared Metal buffer directly when the width is a multiple of 64 pixels. The previous upload must have finished and the size must match. The reader checks the frame description again before submission. New windows, resizes and padded rows use a temporary buffer. The same fallback handles drivers that reject a direct read into mapped memory. This change leaves DMA-BUF imports alone.
+
 A new pointer constraint is checked after the current group of Wayland requests. A short series of retries allows for capture negotiation before returning to the normal heartbeat. Movement after an idle period can wake a pending request. Input still requires host confirmation for the focused surface.
 
 The [frame scheduling check](tests/frame-coalescing.m) holds a simulated Metal command until the main queue responds. It checks frame replacement, failure recovery and a late completion after the window has closed. Build it on macOS from this directory with the same SDK as SurfaceHost.
@@ -51,6 +53,15 @@ clang -fobjc-arc -fblocks -fno-modules tests/frame-coalescing.m -o frame-check \
   -framework AppKit -framework Foundation -framework CoreFoundation -framework ImageIO \
   -framework QuartzCore -framework Metal -framework CoreGraphics
 ./frame-check
+```
+
+The [shared-memory upload check](tests/shm-staging.m) simulates Metal storage and interrupts reads to check that a partial or obsolete frame cannot reach submission. Keep assertions enabled.
+
+```sh
+clang -fobjc-arc -fblocks -fno-modules tests/shm-staging.m -o shm-check \
+  -framework AppKit -framework Foundation -framework CoreFoundation -framework ImageIO \
+  -framework QuartzCore -framework Metal -framework CoreGraphics
+./shm-check
 ```
 
 ## Audio and screen sharing

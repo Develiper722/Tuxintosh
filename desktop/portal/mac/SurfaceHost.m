@@ -247,19 +247,33 @@ static void forwardScroll(unsigned key, NSEvent *e, NSPoint p, NSSize extent, do
         input(key,"scroll120 %d %d %d %d",dx,dy,px,py);
 }
 #include "selection.inc"
-static NSData *load(NSString *path, NSUInteger limit) {
+static NSData *loadFile(NSString *path, NSUInteger limit, id<MTLBuffer> storage) {
     int fd=open(path.fileSystemRepresentation,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if(fd<0)return nil;
     struct stat st;
     if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<=0||(NSUInteger)st.st_size>limit){close(fd);return nil;}
-    NSMutableData *data=[NSMutableData dataWithLength:st.st_size];
-    for (ssize_t n=0;n<st.st_size;) {
-        ssize_t k=read(fd,(char*)data.mutableBytes+n,st.st_size-n);
+    if(storage && ((NSUInteger)st.st_size!=limit || storage.length<limit)){close(fd);return nil;}
+    void *dst=storage.contents;
+    NSMutableData *data=dst ? nil : [NSMutableData dataWithLength:st.st_size];
+    if(!dst)dst=data.mutableBytes;
+    if(!dst){close(fd);return nil;}
+    for(ssize_t n=0;n<st.st_size;) {
+        ssize_t k=read(fd,(char*)dst+n,st.st_size-n);
         if(k<0&&errno==EINTR)continue;
+        // A driver may support CPU writes but reject a read into mapped pages.
+        if(k<0 && errno==EFAULT && storage){close(fd);return loadFile(path,limit,nil);}
         if(k<=0){close(fd);return nil;}
         n+=k;
     }
-    close(fd);return data;
+    close(fd);
+    if(data)return data;
+    // Borrow this buffer only for the current synchronous scan and submission.
+    return [[NSData alloc] initWithBytesNoCopy:dst length:limit deallocator:^(void *p,NSUInteger len){
+        (void)p;(void)len;(void)storage;
+    }];
+}
+static NSData *load(NSString *path, NSUInteger limit) {
+    return loadFile(path,limit,nil);
 }
 static NSSize logicalSize(NSDictionary *d){
     CGFloat scale=MAX(1,[d[@"scale"] integerValue]);
@@ -303,6 +317,7 @@ static NSSize logicalSize(NSDictionary *d){
 @property(nonatomic,strong) NSData *lastMetadata;
 @property(nonatomic) BOOL metadataPresented;
 - (void)apply:(NSDictionary *)d parent:(Surface *)owner;
+- (id<MTLBuffer>)packedStorage:(NSSize)size;
 @property(nonatomic,strong) NSWindow *shell;
 - (void)open:(NSSize)size index:(int)index;
 - (id<MTLCommandBuffer>)submit:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token;
@@ -739,6 +754,12 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     }
     return NO;
 }
+// Only a completed, same-size SHM upload has reusable CPU storage. First
+// frames, resizes and padded rows retain the ordinary packed-file path.
+- (id<MTLBuffer>)packedStorage:(NSSize)size {
+    if(_pending || !NSEqualSizes(size,extent) || ((NSUInteger)size.width%64))return nil;
+    return staging.length>=4UL*(NSUInteger)size.width*(NSUInteger)size.height ? staging : nil;
+}
 - (id<MTLCommandBuffer>)submit:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token {
     NSUInteger w=size.width,h=size.height,row=(4*w+255)&~(NSUInteger)255;
     if(token && (!portalID || w<16 || token==failedToken))return nil;
@@ -746,12 +767,13 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     extent=size;
     if(!CGSizeEqualToSize(metal.drawableSize,size))metal.drawableSize=size;
     if(!token) {
-    if(!staging || staging.length<row*h)staging=[gpu newBufferWithLength:row*h options:MTLResourceStorageModeShared];
-    if(!staging.contents)return nil;
-    void *dst=staging.contents;
-    const void *src=pixels.bytes;
-    if(row==4*w)memcpy(dst,src,row*h);
-    else for(NSUInteger y=0;y<h;y++)memcpy((char*)dst+y*row,(const char*)src+y*4*w,4*w);
+        if(!staging || staging.length<row*h)staging=[gpu newBufferWithLength:row*h options:MTLResourceStorageModeShared];
+        void *dst=staging.contents;
+        const void *src=pixels.bytes;
+        if(!dst || !src)return nil;
+        if(row==4*w){
+            if(dst!=src)memcpy(dst,src,row*h);
+        }else for(NSUInteger y=0;y<h;y++)memcpy((char*)dst+y*row,(const char*)src+y*4*w,4*w);
     }
     id<CAMetalDrawable> drawable=[metal nextDrawable];
     id<MTLTexture> target=drawable.texture;
@@ -1029,7 +1051,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             if(view.pending)continue;
             NSSize size=NSMakeSize(w,h);
             BOOL dma=[d[@"transport"] isEqual:@"dma"];
-            NSData *pixels=dma ? nil : load([path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bgra"],4*w*h);
+            NSData *pixels=dma ? nil : loadFile([path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bgra"],
+                                                 4UL*w*h,[view packedStorage:size]);
             if((!dma && pixels.length!=4UL*w*h) || ![json isEqualToData:load(path,16384)]){retry=YES;continue;}
             if(!view) {
                 if(windows.count>=64)continue;
