@@ -3,6 +3,7 @@
 #include "identity.h"
 #include "iokit.h"
 #include "mac_context.h"
+#include "registry_search.h"
 #ifdef __x86_64__
 #include "pc_hardware.h"  // Tuxintosh: validated physical monitor dimensions.
 #endif
@@ -3013,8 +3014,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       const Value* v = nullptr;
       Value snapshot;
-      for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1)
+      tuxintosh::registry::search(g_nodes, node, g_dt_root, plane, options, [&](int c) {
+        if (g_nodes[c].cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
         v = node_properties(c, snapshot).get(nm.c_str());
+        return v != nullptr;
+      });
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
