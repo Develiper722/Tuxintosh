@@ -23,7 +23,15 @@ Tuxintosh is an experimental project to run the full x86-64 macOS Tahoe desktop 
 
 You can open Tuxintosh fullscreen from your application menu or choose **Tuxintosh** at the Linux login screen. Both modes use the same Mac installation. The optional [login session](docs/session.md) adds monitor detection, two-display support and recovery if the Mac desktop exits.
 
-**Experimental · NVIDIA only for acceleration.** The development system uses x86-64 Linux, an RTX 2070 and Qt's XCB backend. AMD and Intel GPU support is planned.
+**Experimental acceleration for AMD and NVIDIA.** This fork adds Mesa RADV support to the upstream [Tuxintosh](https://github.com/snooped-xl/Tuxintosh) graphics path. Automatic selection is enabled by default. After [installing the Metal driver](#2-enable-accelerated-graphics-and-audio), use the launcher to select a GPU explicitly.
+
+| Linux graphics driver | Launch command |
+| --- | --- |
+| Automatic | `./scripts/tuxintosh-launch` |
+| AMD with Mesa RADV | `./scripts/tuxintosh-launch --gpu amd` |
+| NVIDIA proprietary Vulkan | `./scripts/tuxintosh-launch --gpu nvidia` |
+
+Add `--diagnostic` to see which driver and render node the launcher selected. For multiple GPUs, see [GPU selection and testing](graphics/README.md#gpu-selection-and-testing).
 
 The [readiness score](docs/desktop-readiness.md) estimates how usable Tuxintosh is as an everyday desktop across ten equally weighted areas. Working features earn partial credit while broader testing continues. The [verification checklist](docs/desktop-readiness.md#verification-checklist) tracks completed tests separately.
 
@@ -57,12 +65,16 @@ The base build includes the setup assistant. The optional Linux desktop componen
 
 ### 1. Build the base desktop
 
-Install CMake, Ninja, a C++20 compiler, Git, Python 3.9 or newer, Go 1.26, Clang and LLVM tools including `ld64.lld`, Rust 1.99.1 via rustup and the Android NDK. Install the development packages for Qt 6 Widgets, Network, OpenGL and OpenGLWidgets, XCB including XInput, Vulkan and PulseAudio. You'll also need `pkg-config`, X11 or XWayland, `xrandr` and NVIDIA's Vulkan driver. The launcher uses Linux process descriptors to supervise shutdown. The optional desktop integration needs Python 3.12 or newer.
+Install CMake, Ninja, a C++20 compiler, Git, Python 3.9 or newer, Go 1.26, Clang and LLVM tools including `ld64.lld`, Rust 1.99.1 via rustup and the Android NDK. Install the development packages for Qt 6 Widgets, Network, OpenGL and OpenGLWidgets, XCB including XInput, Vulkan and PulseAudio. You'll also need `pkg-config`, X11 or XWayland, `xrandr` and either Mesa RADV for AMD or the NVIDIA Vulkan driver. Install `vulkaninfo` for optional Radeon memory reporting. The launcher uses Linux process descriptors to supervise shutdown. The optional desktop integration needs Python 3.12 or newer.
 
 ```sh
-git clone https://github.com/snooped-xl/Tuxintosh.git
+git clone https://github.com/Develiper722/Tuxintosh.git
 cd Tuxintosh
 export ANDROID_NDK=/absolute/path/to/android-ndk
+# On NDK r30, keep the kernel's entry code independent of libc during startup.
+cmake -S kernel -B build/kernel -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-33 -DCMAKE_C_FLAGS=-ffreestanding
 ./scripts/build-tuxintosh.sh
 ./scripts/install-desktop.py
 ```

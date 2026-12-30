@@ -1,6 +1,28 @@
 # Graphics
 
-The macOS guest submits Metal work through Reims. The Linux GPU service translates it for Vulkan. The display window presents completed frames through Qt and OpenGL. The supported accelerated configuration currently uses NVIDIA. See the [build instructions](../README.md) for the complete driver and host build.
+The macOS guest submits Metal work through Reims. The Linux GPU service translates it for Vulkan. The display window presents completed frames through Qt and OpenGL. This fork supports Mesa RADV and NVIDIA Vulkan. See the [build instructions](../README.md) for the complete driver and host build.
+
+## GPU selection and testing
+
+`--gpu auto` looks for an accessible DRM render node with a matching 64-bit Vulkan driver. It prefers the boot GPU, then NVIDIA on a tie. `--gpu amd` and `--gpu nvidia` restrict selection to one vendor. Set `TUXINTOSH_RENDER_NODE` to the path of a specific render node on a multi-GPU system. The launcher applies the selection to Reims and the Linux app portal for this session.
+
+If NVIDIA exposes only `/dev/nvidiactl`, the Metal host can still start. The Linux app portal needs a DRM render node. Missing drivers or a failed GPU startup leave the launcher in its original display mode.
+
+The Radeon RX 9060 XT passed the host and transfer tests below. NVIDIA selection, including a system without an NVIDIA DRM node, was tested with simulated devices. Physical NVIDIA hardware was unavailable for this fork's tests.
+
+Run these checks from the repository root after building. For the last three commands, set `VK_DRIVER_FILES` to the installed driver manifest. The example uses the Arch Linux RADV path.
+
+```sh
+python3 -IB tests/test_gpu_selection.py
+python3 -IB tests/test_amd_inventory.py
+python3 -IB desktop/tests/test_portal_gpu.py
+c++ -std=c++20 -pthread -O2 desktop/portal/tests/gpu-roundtrip.cpp \
+  $(pkg-config --cflags --libs libdrm vulkan) -o build/gpu-roundtrip
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json
+python3 graphics/linux-host/smoke.py
+python3 graphics/linux-host/smoke.py --no-surfaces
+build/gpu-roundtrip
+```
 
 ## Texture levels
 

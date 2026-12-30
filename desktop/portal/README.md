@@ -26,7 +26,7 @@ Native Wayland clients negotiate a seat up to version 5 on Qt 6.4, so programs s
 
 Focus changes release abandoned drags and reconcile button and modifier state. The bridge checks its event pipe when reconnecting and drains queued fallback events before resuming direct delivery.
 
-* The broker and compositor select an NVIDIA render node through Vulkan. To request a particular node, set `TUXINTOSH_RENDER_NODE` to the corresponding DRM device path. The accelerated path requires a compatible NVIDIA driver.
+* The broker and compositor use the same AMD RADV or NVIDIA render node as Reims. Set `TUXINTOSH_RENDER_NODE` to a DRM render node path to select one explicitly. See [GPU selection](../../graphics/README.md#gpu-selection-and-testing).
 * Eligible single-plane DMA-BUF frames stay alive until the receiver finishes a GPU transfer. AppKit presents the resulting Metal texture. Other supported layouts use GPU staging, with up to three frames per surface and 256 MiB total per broker. Shared-memory clients can supply pixels without DMA-BUF.
 * Relative mouse input needs a focused window, a pointer lock or confinement request, and active input capture. Losing focus or missing a heartbeat releases capture.
 * A confirmed camera lock hides the macOS pointer. In a confined menu the native pointer follows the game's clipped coordinates. An explicit invisible cursor lets a game draw its own. Releasing the lock, switching apps or closing the window restores normal cursor handling. A stale portal loses its cursor lease after one second. This uses Wayland pointer signals, including those translated from X11. A game that never signals a mode change may need separate handling.
