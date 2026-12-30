@@ -22,6 +22,7 @@
 #include "Configuration.h"
 #include "ConfigurationDialog.h"
 #include "MainWindow.h"
+#include "ReplugWatch.h"
 #include "panel_link.h"
 
 namespace {
@@ -278,6 +279,9 @@ int main(int argc, char** argv) {
   if (o.fullscreen) {
     if (window.rightWindow()) showFullscreen(*window.rightWindow(), otherScreen);
     showFullscreen(window, mainScreen);
+    if (mainScreen && otherScreen && app.screens().size() == 2 &&
+        tuxintosh::display::canRepair(o.dual, o.fullscreen, app.platformName().toStdString(), qgetenv))
+      new tuxintosh::display::ReplugWatch(window, *window.rightWindow(), mainScreen, otherScreen);
   } else {
     window.resize(1100, 860);
     window.show();

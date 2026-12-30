@@ -7,6 +7,8 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/tux-dual.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/display_layout.c -o "$out/layout"
 "$out/layout"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror tests/display_repair.cpp -o "$out/repair"
+"$out/repair"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror tests/login_display.cpp -o "$out/login"
 (
   cd "$out"

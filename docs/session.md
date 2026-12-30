@@ -59,7 +59,9 @@ To override the order, rerun the user installer with the connector names. The fo
 ./scripts/install-session.py --previous /path/to/another/built/checkout
 ```
 
-A missing connector or failed alignment limits only that startup to one display. The next normal startup through the controller tries again. **Ctrl + Alt + Home** restores the compositor's automatic layout and keeps subsequent guest starts on one display until you log out. The installer's `--single` option persists across logins. Changing cables never triggers a restart. After reconnecting a display, use **Ctrl + Alt + Escape** and choose **Restart macOS** to detect it again. Live guest reconfiguration is unsupported.
+A missing connector or failed alignment limits only that startup to one display. The next normal startup through the controller tries again. **Ctrl + Alt + Home** restores the compositor's automatic layout and keeps subsequent guest starts on one display until you log out. The installer's `--single` option persists across logins. Changing cables never triggers a restart.
+
+When the right monitor reconnects during a dual-display XWayland login, the shell checks whether both fullscreen windows have landed on the left. If the left monitor stayed connected and both original sizes, positions, scale factors and refresh rates return, the shell can move the second window back. This leaves both guest displays active throughout, so the mouse and windows can still cross onto the disconnected display. A replacement primary, a new layout, an extra monitor or a native Wayland login requires a fresh check. If the windows do not return to the right displays, use **Ctrl + Alt + Escape** and choose **Restart macOS**.
 
 ## Display responsiveness under load
 
