@@ -10,7 +10,7 @@ The Mac UI uses Apple's Spotlight panel and Finder. These guest components work 
 | `AccountEvents` | Registers the native account and catalog services for a GUI login and retries on relevant app activations. |
 | `TuxMetadata` | Answers a subset of metadata queries for Spotlight, Finder and `mdfind` through the agent. Uses the guest's MetadataUtilities framework. |
 | Disk image helpers | The optional [disk opener](../../guest/disk-opener/) supplies the Finder app and read-only command-line client. The installer expects both in the driver directory when enabled. |
-| `TuxRealtimeVideo.dylib` | Retries a failed low-latency H.264 encoder request for the Mac Discord renderer and Skydive. |
+| `TuxRealtimeVideo.dylib` | Handles rejected low-latency H.264 encoder requests for media clients. |
 | `TuxLauncherGL.dylib` | Lets the Minecraft launcher read a real OpenGL version when its first pixel format is unavailable. |
 
 ## Build and registration
@@ -38,14 +38,16 @@ The Linux application manager generates the login script that registers the Find
 
 ## Real-time H.264
 
-On Intel guests, a working screen preview can still lead to a stalled video stream. Discord can capture 30 frames each second and then fail to create its VideoToolbox encoder with `-12902`. A switch to VP8 can cost frames on a busy screen when the available upload rate falls.
+A working screen preview can still lead to a stalled stream. Intel VideoToolbox can reject the low-latency rate controller before it creates an encoder. An application may then fall back to a slower codec.
 
-The kernel selects the packaged video helper for the Discord renderer in `/Applications/Discord.app` and its versioned per-user installation under `Library/Application Support/discord/app-MAJOR.MINOR.PATCH`. The browser, updater, generic helper and other applications keep their existing encoder selection. The helper also supports Skydive.
+Tuxintosh chooses compatibility by the executable’s media dependencies and renderer role. It recognizes VideoToolbox, ScreenCaptureKit, WebRTC and LiveKitWebRTC clients, including Electron and Chromium renderers. It checks the selected Intel executable and the installed helper against the packaged copy. It leaves privileged callers and explicit loader overrides alone.
 
-Apple gets the original request first. The scoped helper retries H.264 setup on errors -12902 and -12903 when the app requests low-latency rate control. The retry removes that unsupported option. Explicit encoder selection and hardware requirements stay intact.
+For a client that loads all media frameworks dynamically, set `TUX_REALTIME_VIDEO=1` just for that executable. Use `TUX_REALTIME_VIDEO=0` to disable the helper. Neither setting grants screen or microphone access.
 
-* Software retries still flush accepted frames. When Discord leaves a duration blank, the retry uses the expected frame rate if available. Supplied durations and presentation timestamps remain intact.
-* Hardware retries retain normal frame scheduling. Forcing a flush after each frame made every picture a keyframe in the NVIDIA test. For a frame exceeding the 3,600 macroblock limit of H.264 level 3.1, the retry maps a High or Baseline 3.1 request to the same profile with automatic level selection. A receiver limited to level 3.1 can still require a smaller picture.
+* Apple receives the original request first. Only H.264 setup errors `-12902` and `-12903` with low-latency rate control enabled qualify for a retry. The retry omits that option. A required hardware encoder or an explicit encoder ID prevents a retry.
+* A software retry can fill a missing duration from the expected frame rate and drain frames on a static screen. Supplied durations and presentation timestamps stay intact.
+* Hardware keeps its normal prediction groups. For frames larger than the 3,600 macroblock limit of H.264 level 3.1, the retry maps High, Main or Baseline 3.1 to the same profile with automatic level selection. A receiver restricted to 3.1 may need a smaller picture.
+* On NVIDIA, one Intel controller sequence could jump from quantizer 51 to 12 after its first keyframe. This can queue seconds of data at startup. The host limits that jump for up to six predicted frames. Once it sees that startup pattern and the controller settles, it also limits bursts on low-QP refresh frames. The limit relaxes over the next 63 pictures. It preserves the requested keyframes and resolution and reports the actual encoded size. Quantization and picture quality can change briefly. The wire does not identify live streams, so an export with the same controller pattern can also qualify.
 
 ### Intel hardware video
 
@@ -53,7 +55,21 @@ During setup, `fwprep metal` verifies the bundled Metal driver and seeds the gue
 
 For host tests run `tests/check-dual.sh` and `tests/check-h264.sh`. Test the installed runtime with hardware-required encode **and** decode, inspect frame contents, then check the GPU service for completed NVENC writes and NVDEC output. A listed codec alone can be misleading. The test machine used an RTX 2070. Other hardware remains unverified.
 
-Local WebRTC peers exchanged moving 1080p video. Startup loss and occasional stalls remain. Check actual viewer frame rate, sound, packet loss and available upload bandwidth during a live share. The helper leaves network routing, bitrate, resolution, frame rate and screen permissions to the app and system.
+After building Reims, run `tests/check-video-startup.sh` with the release `deps` directory and the same Rust compiler. The test covers startup, refresh, inherited settings, failed reconfiguration and unrelated modes. For video checks, count unique decoded pictures on a receiver and measure startup separately from steady playback. For audio, decode the resulting file and check channel identity and synchronization. A local test cannot establish remote playback quality. Available bandwidth, application bitrate, frame rate, screen permissions and the selected audio sources still matter.
+
+### Capture checks
+
+Use the [screenshot shortcuts](../README.md#clipboard) with a moving test pattern. For the recording checks, decode the saved movie. A playable container can still hold a frozen picture. The [guest encoder regression](../../tests/intel_realtime_video.c) uses generated pixels, checks every compressed output timestamp and needs no capture permission.
+
+* In an isolated Intel desktop on an RTX 2070, Apple’s full-screen and area tools produced the expected images. The toolbar saved moving H.264 video with floating previews off. Apple’s command-line tool saved a PNG and a moving H.264 movie with the desktop metadata service running.
+* After screen recording permission was granted through System Settings, QuickTime Player’s New Screen Recording saved a 7.1-second H.264 movie to Desktop. All 338 decoded frames had valid markers, with 332 changes in position. The longest frame interval was 42 ms.
+* ScreenCaptureKit saved silent and stereo recordings. In one five-second run the stereo signal had 53.8 dB channel separation and 90% of the measured audio offsets were within 24 ms of the video marker.
+* The latest ScreenCaptureKit test passed 14 display, window and application cases with two synthetic sound sources. It also excluded the recorder’s own stereo test tone while retaining the other two. One earlier run briefly lost the selected window’s audio. The checks cover the Mac audio path with synthetic inputs. Live Linux routing and remote playback need separate checks.
+* The hardware loopback encoded and decoded all 150 generated 1080p frames. A separate software-only test used both supplied and missing durations. With the retry, the encoder returned all 24 frames in each case.
+* In a 6½-minute local WebRTC run at 1080p60 with the normal refresh interval, the receiver matched 23,276 of 23,280 source frames after the first two seconds. It measured 59.99 unique fps with no duplicates. Submission to receiver callback took 24 ms at the 95th percentile. The longest gap was 95 ms. The earlier 30-minute run with startup correction alone reached a 627 ms gap. The shorter run does not establish 30-minute stability.
+* Through the standalone 72 Hz launcher, the [generated-frame test](../../tests/intel_realtime_video.c) returned 24 of 24 outputs before the final flush with automatic encoder selection, and 24 of 24 with software requested.
+* A local WebRTC test requested a keyframe every six seconds during a generated 1080p60 pan with a 6 Mbps ceiling. After a two-second warm-up, the receiver identified 2,570 of 2,580 frames, up from 2,544 with startup correction alone. The longest callback gap fell from 559 to 233 ms. The 95th percentile from frame submission to the receiver callback fell from 439 to 147 ms. Sampled luma PSNR on common frames fell by 0.61 dB. This exercise deliberately stresses the encoder. It does not measure an Internet call.
+* The dual-display build delivered 300 and 299 of 300 frames in two five-second 1080p60 scenes after warm-up. At 550 kbps, a 720p30 pan delivered 150 of 150 and a high-motion scene delivered only 49 of 150. Low bandwidth can still cause substantial frame loss.
 
 ## Apple Account support
 

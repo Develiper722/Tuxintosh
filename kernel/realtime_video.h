@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -16,42 +17,60 @@ inline constexpr char kVideoBinding[] =
 inline constexpr char kGLBinding[] =
     "DYLD_INSERT_LIBRARIES=/Library/Application Support/Apfelkern/TuxLauncherGL.dylib";
 
-// The Mac client runs voice and screen sharing in the renderer. Its
-// self-updater puts the active bundle in app-MAJOR.MINOR.PATCH. Match only
-// that executable, never the updater, browser, GPU or generic helper.
-inline bool discordRenderer(const char* bundle) {
-  return !strcmp(bundle, "/Discord.app/Contents/Frameworks/"
-                          "Discord Helper (Renderer).app/Contents/MacOS/Discord Helper (Renderer)");
+// Decide from the selected Mach-O slice, never an app name or its install
+// location. Read only a bounded LC_LOAD_* dependency name. Electron places
+// WebRTC in its framework, so only its renderer needs this compatibility.
+enum class MediaLink : uint8_t { none, browser, direct };
+
+inline MediaLink mediaLink(uint32_t cmd, const uint8_t* bytes, uint32_t size) {
+  if ((cmd != 0xc && cmd != 0x80000018 && cmd != 0x80000023 &&
+       cmd != 0x8000001f && cmd != 0x20) || size < 25) return MediaLink::none;
+  uint32_t pos;
+  memcpy(&pos, bytes+8, sizeof pos);
+  if (pos < 24 || pos >= size) return MediaLink::none;
+  const char* start = reinterpret_cast<const char*>(bytes+pos);
+  const char* end = static_cast<const char*>(memchr(start, 0, size-pos));
+  if (!end) return MediaLink::none;
+  std::string_view path(start, end-start);
+  const size_t slash = path.rfind('/');
+  if (slash == path.npos) return MediaLink::none;
+  auto name = path.substr(slash+1);
+  if (name == "VideoToolbox" || name == "ScreenCaptureKit" ||
+      name == "WebRTC" || name == "LiveKitWebRTC") return MediaLink::direct;
+  if (name == "Electron Framework" || name == "Chromium Framework")
+    return MediaLink::browser;
+  return MediaLink::none;
 }
 
-inline bool discordUpdateRenderer(const char* tail) {
-  constexpr char prefix[] = "/Library/Application Support/discord/app-";
-  if (strncmp(tail, prefix, sizeof prefix - 1)) return false;
-  const char* p = tail + sizeof prefix - 1;
-  for (unsigned part = 0; part < 3; ++part) {
-    if (part != 0 && *p++ != '.') return false;
-    if (*p < '0' || *p > '9') return false;
-    do { ++p; } while (*p >= '0' && *p <= '9');
-  }
-  return discordRenderer(p);
-}
-
-inline Driver driverFor(const char* exe) {
+inline Driver driverFor(const char* exe, MediaLink links = MediaLink::none,
+                        int argc = 0, const char* const* argv = nullptr,
+                        const char* const* env = nullptr) {
   if (!strcmp(exe, "/Applications/Minecraft.app/Contents/MacOS/launcher")) return Driver::launcherGL;
-  // ChatGPT ships a nested companion and may refresh its independent
-  // copy. Select only the main executable in either location, never a
-  // staging directory, the updater, or the background helper.
-  if (!strcmp(exe, "/Applications/ChatGPT.app/Contents/Resources/Skydive.app/Contents/MacOS/Skydive"))
-    return Driver::realtime;
-  constexpr char apps[] = "/Applications";
-  if (!strncmp(exe, apps, sizeof apps - 1) && discordRenderer(exe + sizeof apps - 1))
-    return Driver::realtime;
-  constexpr char suffix[] = "/.codex/skydive/Skydive.app/Contents/MacOS/Skydive";
-  if (strncmp(exe, "/Users/", 7)) return Driver::none;
-  const char* user = exe + 7;
-  const char* tail = strchr(user, '/');
-  if (!tail || tail == user || !strncmp(user, "./", 2) || !strncmp(user, "../", 3)) return Driver::none;
-  return !strcmp(tail, suffix) || discordUpdateRenderer(tail) ? Driver::realtime : Driver::none;
+  // Dynamic-only clients may explicitly request the same narrowly scoped retry.
+  for (auto p = env; p && *p; ++p) {
+    if (!strcmp(*p, "TUX_REALTIME_VIDEO=0")) return Driver::none;
+    if (!strcmp(*p, "TUX_REALTIME_VIDEO=1")) return Driver::realtime;
+  }
+  if (links == MediaLink::direct) return Driver::realtime;
+  // A Chromium helper can load the browser framework only after launch.
+  // Check both the role and its nested helper layout in that case.
+  bool renderer = false, client = false;
+  constexpr std::string_view prefix = "--renderer-client-id=";
+  for (int i = 1; argv && i < argc && argv[i]; ++i) {
+    std::string_view arg(argv[i]);
+    if (arg == "--type=renderer") renderer = true;
+    if (arg.substr(0, prefix.size()) == prefix) {
+      auto id = arg.substr(prefix.size());
+      client = !id.empty() && id.size() <= 10 && id.find_first_not_of("0123456789") == id.npos;
+    }
+  }
+  if (!renderer) return Driver::none;
+  if (links == MediaLink::browser) return Driver::realtime;
+  if (client && exe[0] == '/') {
+    const char* nested = strstr(exe, ".app/Contents/Frameworks/");
+    if (nested && strstr(nested + 1, ".app/Contents/MacOS/")) return Driver::realtime;
+  }
+  return Driver::none;
 }
 
 // A guest copy is optional. Accept only this kernel package's exact build,
@@ -87,8 +106,7 @@ inline bool packageVideoPath(char* package, size_t capacity, Driver driver = Dri
   return true;
 }
 
-inline const char* driverBinding(const char* exe, const char* const* env) {
-  Driver driver = driverFor(exe);
+inline const char* driverBinding(Driver driver, const char* const* env) {
   if (driver == Driver::none) return nullptr;
   const char* binding = driver == Driver::launcherGL ? kGLBinding : kVideoBinding;
   constexpr size_t prefix = sizeof("DYLD_INSERT_LIBRARIES=") - 1;

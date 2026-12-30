@@ -22,34 +22,50 @@ int main() {
   assert(driverFor("/Applications/Minecraft.app/Contents/MacOS/launcher") == Driver::launcherGL);
   assert(driverFor("/Applications/Other.app/Contents/MacOS/launcher") == Driver::none);
   assert(driverFor("/Applications/Minecraft.app/Contents/MacOS/launcher-Helper") == Driver::none);
-  assert(driverFor("/Users/test/.codex/skydive/Skydive.app/Contents/MacOS/Skydive") == Driver::realtime);
-  assert(driverFor("/Applications/ChatGPT.app/Contents/Resources/Skydive.app/Contents/MacOS/Skydive") == Driver::realtime);
-  assert(driverFor("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT") == Driver::none);
-  assert(driverFor("/Users/test/.codex/skydive/.refresh-a/Skydive.app/Contents/MacOS/Skydive") == Driver::none);
-  assert(driverFor("/Users/test/.codex/skydive/Skydive.app/Contents/SharedSupport/SkydiveHelper.app/"
-                   "Contents/MacOS/SkydiveHelper") == Driver::none);
-  assert(driverFor("/tmp/Skydive.app/Contents/MacOS/Skydive") == Driver::none);
-  assert(driverFor("/Users/test/Library/Java/bin/java") == Driver::none);
-  const std::string renderer = "/Discord.app/Contents/Frameworks/Discord Helper (Renderer).app/"
-                               "Contents/MacOS/Discord Helper (Renderer)";
-  const std::string base = "/Users/test/Library/Application Support/discord/app-";
-  assert(driverFor(("/Applications" + renderer).c_str()) == Driver::realtime);
-  for (const char* ver : {"0.0.429", "1.2.3", "12.0.3456"})
-    assert(driverFor((base + ver + renderer).c_str()) == Driver::realtime);
-  for (const char* ver : {"", "1", "0.0", ".2.3", "0..1", "0.2.", "0.1.1.1", "-1.2.3", "1.2.x",
-                          "0.0.429-test", "0.0.429/", "0.0.429/..", "0.0.429/other"})
-    assert(driverFor((base + ver + renderer).c_str()) == Driver::none);
-  for (const char* folder : {"/tmp", "/Applications2", "/Users/test/Downloads",
-                              "/Users/../Library/Application Support/discord/app-0.0.429",
-                              "/Users//Library/Application Support/discord/app-0.0.429"})
-    assert(driverFor((folder + renderer).c_str()) == Driver::none);
-  assert(driverFor((base + "0.0.429" + renderer + " Other").c_str()) == Driver::none);
-  assert(driverFor((base + "0.0.429/Discord.app/Contents/MacOS/Discord").c_str()) == Driver::none);
-  assert(driverFor((base + "0.0.429/Discord.app/Contents/Frameworks/Discord Helper.app/"
-                    "Contents/MacOS/Discord Helper").c_str()) == Driver::none);
+  using idroid::video::MediaLink;
+  using idroid::video::mediaLink;
+  const char* client = "/Applications/Unrelated.app/Contents/MacOS/Encoder";
+  const char* renderer[] = {client, "--type=renderer"};
+  const char* other[] = {client, "--type=renderer-other"};
+  const char* dynamic[] = {"TUX_REALTIME_VIDEO=1", nullptr};
+  const char* disabled[] = {"TUX_REALTIME_VIDEO=0", nullptr};
+  assert(driverFor(client) == Driver::none);
+  assert(driverFor(client, MediaLink::none, 2, renderer) == Driver::none);
+  assert(driverFor(client, MediaLink::browser, 2, other) == Driver::none);
+  assert(driverFor(client, MediaLink::browser, 2, renderer) == Driver::realtime);
+  assert(driverFor(client, MediaLink::direct) == Driver::realtime);
+  assert(driverFor(client, MediaLink::direct, 0, nullptr, disabled) == Driver::none);
+  assert(driverFor(client, MediaLink::none, 0, nullptr, dynamic) == Driver::realtime);
+  assert(driverFor("/tmp/Discord Helper (Renderer)") == Driver::none);
+  const char* nested = "/Applications/Host.app/Contents/Frameworks/A.app/Contents/MacOS/Renderer";
+  const char* lazy[] = {nested, "--renderer-client-id=15", "--type=renderer"};
+  assert(driverFor(nested, MediaLink::none, 3, lazy) == Driver::realtime);
+  assert(driverFor(client, MediaLink::none, 3, lazy) == Driver::none);
+  lazy[1] = "--renderer-client-id=";
+  assert(driverFor(nested, MediaLink::none, 3, lazy) == Driver::none);
+  lazy[1] = "--renderer-client-id=1x";
+  assert(driverFor(nested, MediaLink::none, 3, lazy) == Driver::none);
+  uint8_t bytes[192] = {};
+  bytes[8] = 24;
+  for (const char* name : {"/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox",
+                           "/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit",
+                           "@rpath/LiveKitWebRTC.framework/LiveKitWebRTC", "@rpath/WebRTC.framework/WebRTC"}) {
+    strcpy(reinterpret_cast<char*>(bytes+24), name);
+    assert(mediaLink(0xc, bytes, sizeof bytes) == MediaLink::direct);
+    assert(mediaLink(0x80000018, bytes, sizeof bytes) == MediaLink::direct);
+    assert(mediaLink(0xc, bytes, 24+strlen(name)) == MediaLink::none);
+    assert(mediaLink(0xd, bytes, sizeof bytes) == MediaLink::none);
+  }
+  strcpy(reinterpret_cast<char*>(bytes+24), "@rpath/Electron Framework.framework/Electron Framework");
+  assert(mediaLink(0xc, bytes, sizeof bytes) == MediaLink::browser);
+  strcpy(reinterpret_cast<char*>(bytes+24), "@rpath/VideoToolboxHelper");
+  assert(mediaLink(0xc, bytes, sizeof bytes) == MediaLink::none);
+  bytes[8] = 255;
+  assert(mediaLink(0xc, bytes, sizeof bytes) == MediaLink::none);
+  assert(mediaLink(0xc, bytes, 20) == MediaLink::none);
   char gl[128] = "/test/metal/kernel/ikernel-dual";
   assert(packageVideoPath(gl, sizeof gl, Driver::launcherGL));
   assert(!strcmp(gl, "/test/metal/driver/TuxLauncherGL.dylib"));
   assert(!packageVideoPath(unknown, sizeof unknown, Driver::none));
-  puts("PASS single and dual video driver lookup, Discord renderer selection, unknown names and short buffers");
+  puts("PASS single and dual video driver lookup, media dependency selection, unknown names and short buffers");
 }

@@ -1130,6 +1130,10 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
     if (!size) { close(fd); return 8; }
+#ifdef __x86_64__
+    if (filetype == 2)
+      out->media_link = std::max(out->media_link, static_cast<uint8_t>(video::mediaLink(cmd, cmds + off, size)));
+#endif
     if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
       platform = rd<uint32_t>(cmds + off + 8);
     } else if (cmd == 0x24 /* LC_VERSION_MIN_MACOSX */ && size >= 16 && !platform) {
@@ -1309,7 +1313,11 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   // Keep this selection local to one Intel app's launch. Leave dyld policy,
   // explicit loader settings, and all other guest programs alone.
   std::vector<const char*> compatible;
-  const char* binding = exe.platform == 1 ? video::driverBinding(guest_path, envp) : nullptr;
+  const char* binding = nullptr;
+  if (exe.platform == 1) {
+    auto driver = video::driverFor(guest_path, static_cast<video::MediaLink>(exe.media_link), argc, argv, envp);
+    binding = video::driverBinding(driver, envp);
+  }
   if (binding) {
     for (auto p = envp; p && *p; ++p) compatible.push_back(*p);
     compatible.push_back(binding);

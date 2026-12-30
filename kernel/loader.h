@@ -44,6 +44,7 @@ void reset_and_map_shared_cache(const char* guest_dir);
 bool executable_slice(int fd, uint64_t& base, uint64_t& length);
 
 struct Image {
+  uint8_t media_link = 0;  // strongest media dependency of this Mach-O slice
   bool accounting_login = false;  // Tuxintosh: measured executable, never a process name
   uint64_t mh = 0;  // address of the image's mach_header_64
   uint64_t entry = 0;  // LC_UNIXTHREAD pc, slid

@@ -44,6 +44,7 @@ The [readiness score](docs/desktop-readiness.md) estimates how usable Tuxintosh 
 | [Spotlight](desktop/guest/) | Apple's search panel can launch Linux apps and find Mac and Linux files. A switch controls Linux file indexing. |
 | [Finder](desktop/volume/) | Browse your Linux home, copy and rename files, duplicate items and use Trash and Undo. Finder Services include opening a directory in Kitty. |
 | [Graphics](graphics/) | Metal-to-Vulkan translation and GPU compositing. The launcher detects the active display size and refresh rate within the virtual display's clock limits. |
+| [Screen recording and sharing](desktop/guest/README.md#real-time-h264) | Apple’s screenshot toolbar saved a movie with moving video. Compatible apps share an H.264 startup fix. Remote playback depends on the app and network. |
 | [Mouse capture](shell/RelativeInput.cpp) | Automatic capture follows Linux pointer speed and lets native Mac apps lock and recenter the cursor. The input queue retries missed notifications and combines motion during bursts. |
 | [ZIP extraction](tests/intel_zip.sh) | The Mac extractor can restore file and folder timestamps without failing on unused bytes in Darwin's timestamp fields. The fix preserves existing permission checks. |
 | [Steam for macOS](tests/intel_tcp_owner.c) | The native Mac client updated and reached the sign-in screen on a fresh install and a relaunch. Signing in and running games through the Mac client remain untested. |
