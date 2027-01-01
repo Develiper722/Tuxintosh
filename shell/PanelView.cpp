@@ -803,7 +803,7 @@ void PanelView::acquireInput() {
   setHostCursorHidden(true);
   if (showGrabHint_) {
     showGrabHint_ = false;
-    captureNotice(tr("macOS has control  ·  Hold F6 for 10 seconds to release"));
+    captureNotice(tr("macOS has control  ·  Hold F6 for 3 seconds to release"));
   }
 }
 

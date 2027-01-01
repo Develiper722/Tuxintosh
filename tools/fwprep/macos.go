@@ -999,6 +999,16 @@ func pruneMacLaunchd(root string) error {
 			delete(job, "KeepAlive")
 			delete(job, "LaunchEvents")
 		}
+		// An Intel root's loginwindow job runs the Tuxintosh session program instead of
+		// Apple's encrypted loginwindow (installIntelSession, intel_session.go). This
+		// cache is rebuilt from the pristine .orig on every prune, so re-apply that
+		// rewrite here or the next boot executes the encrypted binary (SIGILL, black
+		// screen). Only when the session program is actually installed in the root.
+		if _, err := os.Stat(filepath.Join(root, intelSessionProgram)); err == nil {
+			if job, ok := lds[loginwindowJob].(map[string]any); ok {
+				sessionJob(job)
+			}
+		}
 		// Register the Aqua desktop backdrop helper in launchd.plist with KeepAlive=true (same as
 		// UserEventAgent-Aqua) so launchd starts it immediately at Aqua session bootstrap instead
 		// of deferring it behind loginwindow's 60-second RunAtLoad / Login Items barrier.
@@ -1129,12 +1139,12 @@ func pruneMacLaunchd(root string) error {
 }
 
 func ensureMacPictures(root string) error {
-// Mkdir Users/darwin/Pictures 0700; IsExist -> nil; leaves user symlinks alone
-p := filepath.Join(root, "Users/darwin/Pictures")
-if _, err := os.Stat(p); os.IsNotExist(err) {
-	return os.MkdirAll(p, 0o700)
-}
-return nil
+	// Mkdir Users/darwin/Pictures 0700; IsExist -> nil; leaves user symlinks alone
+	p := filepath.Join(root, "Users/darwin/Pictures")
+	if _, err := os.Stat(p); os.IsNotExist(err) {
+		return os.MkdirAll(p, 0o700)
+	}
+	return nil
 }
 
 func macDesktopAgentSpec() map[string]any {

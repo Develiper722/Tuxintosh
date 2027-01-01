@@ -83,7 +83,7 @@ class PanelView : public QWidget, private QAbstractNativeEventFilter {
   void startRelative();
   void handleF6(QKeyEvent* event, bool down);
   void finishHold();
-  static constexpr int unlockMs = 10000;
+  static constexpr int unlockMs = 3000;
   QTimer captureTimer_, holdTimer_;
   QElapsedTimer f6Held_;
   quint32 f6Scan_ = 0, f6Time_ = 0;

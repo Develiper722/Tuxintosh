@@ -121,7 +121,7 @@ export MACSDK=/absolute/path/to/MacOSX.sdk
     --driver "$PWD/build/metal/driver"
 ```
 
-Reopen **Tuxintosh**. Try **Command–Space** to search or **Command–Shift–G** in Finder to visit `/Volumes/Linux/home`. Drag Linux from `/Volumes` to Finder Favorites to pin it. **F5** toggles the performance overlay. The focused desktop captures the keyboard and mouse automatically. Tap **F6** for the Mac key. Hold **F6 for ten seconds** to give Linux control. Tap **F6** in the window to capture again.
+Reopen **Tuxintosh**. Try **Command–Space** to search or **Command–Shift–G** in Finder to visit `/Volumes/Linux/home`. Drag Linux from `/Volumes` to Finder Favorites to pin it. **F5** toggles the performance overlay. The focused desktop captures the keyboard and mouse automatically. Tap **F6** for the Mac key. Hold **F6 for three seconds** to give Linux control. Tap **F6** in the window to capture again.
 
 With the desktop components installed, use **Command–Shift–3** for a screenshot, **Command–Shift–4** to select an area or window and **Command–Shift–5** to open Apple's toolbar for screenshots and recording. Add **Control** to 3 or 4 to copy the image. Command is the Super key. If you released capture, tap **F6** to re-enable it first. The toolbar still asks you to choose what to record.
 
