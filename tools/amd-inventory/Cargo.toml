@@ -1,0 +1,8 @@
+[package]
+name = "amd-inventory"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Tuxintosh: pair an unambiguous AMD GPU with its Vulkan name and dedicated VRAM (Rust port of scripts/pc-inventory.py _amd_video_device)"
+
+[dependencies]
