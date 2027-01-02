@@ -721,6 +721,17 @@ def run_desktop(args, monitor, lock, previous):
                 kernel = metal_kernel(args, env)
                 cmd.extend(["--root", DEFAULT_ROOT, "--kernel", kernel, "--kernel-arg=--gpu", "--kernel-arg=" + addr])
                 cmd.extend(mac_heap_defaults(selected))
+                # TUX_SHARE=HOSTDIR=GUESTPATH: ikernel --share maps one guest folder
+                # onto a host folder (e.g. $HOME/Pictures=/Users/darwin/Pictures), so
+                # both sides see the same files. Symlinks escaping the guest root do
+                # not work: ikernel resolves them inside the guest (kernel/path.cpp).
+                share = os.environ.get("TUX_SHARE", "")
+                if share:
+                    share_host, sep, share_guest = share.partition("=")
+                    if sep and share_host and share_guest:
+                        cmd.extend(["--kernel-arg=--share", "--kernel-arg=" + share_host,
+                                    "--kernel-arg=" + share_guest])
+                        note(f"Shared folder: {share_guest} -> {share_host}")
                 try:
                     # Tuxintosh: keep the Intel compatibility identifier intact.
                     # Supply the native inventory to the matching Metal kernel.
